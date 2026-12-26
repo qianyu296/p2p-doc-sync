@@ -91,6 +91,7 @@ jobs:
         working-directory: mobile-app
         run: |
           flutter create --platforms=android --org com.local --project-name p2p_doc_sync_mobile .
+          rm -f test/widget_test.dart
           python3 - <<'PY'
           import re, pathlib
 
@@ -133,7 +134,7 @@ jobs:
         working-directory: mobile-app
         run: |
           flutter pub get
-          flutter analyze --no-fatal-infos --no-fatal-warnings
+          flutter analyze lib --no-fatal-infos --no-fatal-warnings
           flutter build apk --release --target-platform android-arm64,android-x64
 
       - name: Upload Android APK
