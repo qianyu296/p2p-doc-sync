@@ -1,0 +1,606 @@
+import 'dart:convert';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'api_client.dart';
+import 'models.dart';
+import 'preview_page.dart';
+import 'qr_scan_page.dart';
+import 'rust_bridge.dart';
+
+void main() {
+  runApp(const P2pDocSyncApp());
+}
+
+class P2pDocSyncApp extends StatelessWidget {
+  const P2pDocSyncApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'P2P 文档同步',
+      theme: ThemeData(
+        useMaterial3: true,
+        colorSchemeSeed: const Color(0xFF0969DA),
+      ),
+      home: const HomePage(),
+    );
+  }
+}
+
+class HomePage extends StatefulWidget {
+  const HomePage({super.key});
+
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  int _tabIndex = 0;
+
+  final _serverUrlController =
+      TextEditingController(text: 'http://192.168.1.6:8080');
+  final _tokenController = TextEditingController(text: 'change-me-token');
+
+  String? _rustVersion;
+  bool _loadingCloud = false;
+  bool _loadingLan = false;
+  String? _cloudError;
+  String? _lanError;
+
+  QuotaStatus? _quota;
+  List<FileEntry> _cloudFiles = const [];
+  PeerStatus? _onlinePc;
+  bool _autoCleanup = false;
+
+  LanQrPayload? _pairedPc;
+  List<FileEntry> _lanFiles = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _rustVersion = RustBridge.getVersion();
+    _loadPrefs();
+  }
+
+  Future<void> _loadPrefs() async {
+    final prefs = await SharedPreferences.getInstance();
+    final savedUrl = prefs.getString('server_url');
+    final savedToken = prefs.getString('auth_token');
+    final savedPair = prefs.getString('paired_pc');
+
+    if (savedUrl != null && savedUrl.isNotEmpty) {
+      _serverUrlController.text = savedUrl;
+    }
+    if (savedToken != null && savedToken.isNotEmpty) {
+      _tokenController.text = savedToken;
+    }
+    if (savedPair != null && savedPair.isNotEmpty) {
+      try {
+        _pairedPc = LanQrPayload.fromJson(
+            jsonDecode(savedPair) as Map<String, dynamic>);
+      } catch (_) {}
+    }
+
+    if (mounted) setState(() {});
+    await _refreshCloud();
+  }
+
+  Future<void> _saveSettings() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('server_url', _serverUrlController.text.trim());
+    await prefs.setString('auth_token', _tokenController.text.trim());
+    _showSnack('服务器配置已保存');
+    await _refreshCloud();
+  }
+
+  ArchiveApiClient get _api => ArchiveApiClient(
+        baseUrl: _serverUrlController.text.trim(),
+        authToken: _tokenController.text.trim(),
+      );
+
+  Future<void> _refreshCloud() async {
+    setState(() {
+      _loadingCloud = true;
+      _cloudError = null;
+    });
+    try {
+      final results = await Future.wait([
+        _api.getQuota(),
+        _api.listFiles(),
+        _api.listPeers(),
+        _api.getCleanupSettings(),
+      ]);
+      final peers = results[2] as List<PeerStatus>;
+      final online = peers.where((p) => p.online).toList();
+      final cleanup = results[3] as CleanupSettings;
+      setState(() {
+        _quota = results[0] as QuotaStatus;
+        _cloudFiles = results[1] as List<FileEntry>;
+        _onlinePc = online.isNotEmpty ? online.first : null;
+        _autoCleanup = cleanup.autoCleanupEnabled;
+      });
+    } catch (e) {
+      setState(() => _cloudError = e.toString());
+    } finally {
+      if (mounted) setState(() => _loadingCloud = false);
+    }
+  }
+
+  Future<void> _toggleCleanup(bool enabled) async {
+    try {
+      final res = await _api.setCleanupSettings(enabled: enabled);
+      setState(() => _autoCleanup = res.autoCleanupEnabled);
+      _showSnack(res.autoCleanupEnabled
+          ? '已开启自动清理 3 天前文档（按 mtime）'
+          : '已关闭自动清理（默认永久存档）');
+    } catch (e) {
+      _showSnack('更新失败: $e');
+    }
+  }
+
+  Future<void> _deleteCloudFile(FileEntry file) async {
+    try {
+      final updated = await _api.deleteFile(file.relativePath);
+      setState(() {
+        _quota = updated;
+        _cloudFiles.removeWhere((f) => f.relativePath == file.relativePath);
+      });
+      _showSnack('已从服务器删除: ${file.fileName}');
+    } catch (e) {
+      _showSnack('删除失败: $e');
+    }
+  }
+
+  Future<void> _openCloudFile(FileEntry file) async {
+    final hasLan = _pairedPc != null;
+    final pcOnline = _onlinePc != null;
+    final route = _rustVersion != null
+        ? RustBridge.selectRoute(
+            hasLanPeer: hasLan,
+            pcOnline: pcOnline,
+            deviceId: _onlinePc?.deviceId ?? _pairedPc?.deviceName ?? '',
+            nodeId: _onlinePc?.irohNodeId ?? _pairedPc?.irohNodeId ?? '',
+          )
+        : (hasLan ? 'LanDirect' : (pcOnline ? 'WanP2p' : 'ServerArchive'));
+
+    final tempDir = await getTemporaryDirectory();
+    final destPath = '${tempDir.path}/${file.fileName}';
+
+    try {
+      _showSnack('正在下载 (${_routeLabel(route)})...');
+      String usedRoute = route;
+
+      if (_rustVersion != null && route == 'LanDirect' && _pairedPc != null) {
+        try {
+          await RustBridge.p2pDownloadFile(
+            nodeId: _pairedPc!.irohNodeId,
+            lanAddrs: _pairedPc!.lanAddrs,
+            token: _pairedPc!.token,
+            relativePath: file.relativePath,
+            destPath: destPath,
+          );
+        } catch (_) {
+          // Fallback to WAN P2P or Server Archive.
+          usedRoute = 'ServerArchive';
+          await _api.downloadFile(file.relativePath, destPath);
+        }
+      } else if (_rustVersion != null && route == 'WanP2p' && _onlinePc != null) {
+        try {
+          await RustBridge.p2pDownloadFile(
+            nodeId: _onlinePc!.irohNodeId,
+            lanAddrs: const [],
+            token: _tokenController.text.trim(),
+            relativePath: file.relativePath,
+            destPath: destPath,
+          );
+        } catch (_) {
+          usedRoute = 'ServerArchive';
+          await _api.downloadFile(file.relativePath, destPath);
+        }
+      } else {
+        usedRoute = 'ServerArchive';
+        await _api.downloadFile(file.relativePath, destPath);
+      }
+
+      if (!mounted) return;
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => PreviewPage(
+            title: file.fileName,
+            localPath: destPath,
+            routeLabel: _routeLabel(usedRoute),
+          ),
+        ),
+      );
+    } catch (e) {
+      _showSnack('下载/打开失败: $e');
+    }
+  }
+
+  String _routeLabel(String route) {
+    switch (route) {
+      case 'LanDirect':
+        return '局域网直连 (P2P)';
+      case 'WanP2p':
+        return '跨网 P2P 直连';
+      default:
+        return '服务器 10GB 存档';
+    }
+  }
+
+  Future<void> _scanAndPairLan() async {
+    final raw = await Navigator.push<String>(
+      context,
+      MaterialPageRoute(builder: (_) => const QrScanPage()),
+    );
+    if (raw == null || raw.isEmpty) return;
+
+    try {
+      final payload = _rustVersion != null
+          ? RustBridge.parseQr(raw)
+          : LanQrPayload.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('paired_pc', jsonEncode(payload.toJson()));
+      if (payload.serverUrl != null && payload.serverUrl!.isNotEmpty) {
+        _serverUrlController.text = payload.serverUrl!;
+        await prefs.setString('server_url', payload.serverUrl!);
+      }
+
+      setState(() => _pairedPc = payload);
+      _showSnack('已配对电脑: ${payload.deviceName}');
+      await _refreshLanFiles();
+    } catch (e) {
+      _showSnack('配对失败: $e');
+    }
+  }
+
+  Future<void> _refreshLanFiles() async {
+    final pc = _pairedPc;
+    if (pc == null) return;
+    setState(() {
+      _loadingLan = true;
+      _lanError = null;
+    });
+    try {
+      final files = await RustBridge.p2pListFiles(
+        nodeId: pc.irohNodeId,
+        lanAddrs: pc.lanAddrs,
+        token: pc.token,
+      );
+      files.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
+      setState(() => _lanFiles = files);
+    } catch (e) {
+      setState(() => _lanError = e.toString());
+    } finally {
+      if (mounted) setState(() => _loadingLan = false);
+    }
+  }
+
+  Future<void> _openLanFile(FileEntry file) async {
+    final pc = _pairedPc;
+    if (pc == null) return;
+    final tempDir = await getTemporaryDirectory();
+    final destPath = '${tempDir.path}/${file.fileName}';
+    try {
+      _showSnack('正在通过局域网 P2P 下载...');
+      await RustBridge.p2pDownloadFile(
+        nodeId: pc.irohNodeId,
+        lanAddrs: pc.lanAddrs,
+        token: pc.token,
+        relativePath: file.relativePath,
+        destPath: destPath,
+      );
+      if (!mounted) return;
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => PreviewPage(
+            title: file.fileName,
+            localPath: destPath,
+            routeLabel: '局域网直连 (P2P)',
+          ),
+        ),
+      );
+    } catch (e) {
+      _showSnack('P2P 下载失败: $e');
+    }
+  }
+
+  Future<void> _uploadToPc() async {
+    final pc = _pairedPc;
+    if (pc == null) return;
+    final picked = await FilePicker.platform.pickFiles();
+    if (picked == null || picked.files.single.path == null) return;
+
+    final localPath = picked.files.single.path!;
+    try {
+      _showSnack('正在上传至电脑 MobileUploads/ ...');
+      final saved = await RustBridge.p2pUploadFile(
+        nodeId: pc.irohNodeId,
+        lanAddrs: pc.lanAddrs,
+        token: pc.token,
+        localPath: localPath,
+      );
+      _showSnack('上传成功: $saved');
+      await _refreshLanFiles();
+    } catch (e) {
+      _showSnack('上传失败: $e');
+    }
+  }
+
+  void _showSnack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('P2P 文档同步'),
+        actions: [
+          if (_tabIndex == 0)
+            IconButton(
+              icon: const Icon(Icons.refresh),
+              onPressed: _refreshCloud,
+            ),
+          if (_tabIndex == 1 && _pairedPc != null)
+            IconButton(
+              icon: const Icon(Icons.refresh),
+              onPressed: _refreshLanFiles,
+            ),
+        ],
+      ),
+      body: IndexedStack(
+        index: _tabIndex,
+        children: [
+          _buildCloudTab(),
+          _buildLanTab(),
+          _buildSettingsTab(),
+        ],
+      ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _tabIndex,
+        onDestinationSelected: (idx) => setState(() => _tabIndex = idx),
+        destinations: const [
+          NavigationDestination(
+              icon: Icon(Icons.cloud_done_outlined), label: '文档库'),
+          NavigationDestination(
+              icon: Icon(Icons.qr_code_scanner), label: '局域网'),
+          NavigationDestination(icon: Icon(Icons.settings), label: '设置'),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCloudTab() {
+    final quota = _quota;
+    final barColor = quota == null
+        ? Colors.blue
+        : quota.isFull
+            ? Colors.red
+            : quota.warningReached
+                ? Colors.amber
+                : Colors.green;
+
+    return RefreshIndicator(
+      onRefresh: _refreshCloud,
+      child: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        _onlinePc != null ? Icons.computer : Icons.cloud_queue,
+                        color: _onlinePc != null ? Colors.green : Colors.grey,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _onlinePc != null
+                              ? '电脑在线 (${_onlinePc!.deviceId}) · 优先走 P2P'
+                              : '电脑离线 · 从 10GB 服务器存档下载',
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  if (quota != null) ...[
+                    LinearProgressIndicator(
+                      value: quota.ratio,
+                      color: barColor,
+                      minHeight: 8,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      '服务器空间: ${(quota.usedBytes / (1024 * 1024)).toStringAsFixed(2)} MB / ${(quota.limitBytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB'
+                      '${quota.isFull ? '（已满）' : quota.warningReached ? '（超过 90%）' : ''}',
+                      style: TextStyle(fontSize: 12, color: barColor),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          if (_cloudError != null)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              child: Text('连接服务器失败: $_cloudError',
+                  style: const TextStyle(color: Colors.red)),
+            ),
+          if (_loadingCloud && _cloudFiles.isEmpty)
+            const Padding(
+              padding: EdgeInsets.all(32),
+              child: Center(child: CircularProgressIndicator()),
+            ),
+          if (!_loadingCloud && _cloudFiles.isEmpty && _cloudError == null)
+            const Padding(
+              padding: EdgeInsets.all(32),
+              child: Center(child: Text('服务器暂无存档文档')),
+            ),
+          for (final file in _cloudFiles)
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.insert_drive_file_outlined),
+                title: Text(file.fileName),
+                subtitle: Text('${file.relativePath} · ${file.formattedSize}'),
+                trailing: IconButton(
+                  icon: const Icon(Icons.delete_outline, color: Colors.red),
+                  onPressed: () => _deleteCloudFile(file),
+                ),
+                onTap: () => _openCloudFile(file),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLanTab() {
+    final pc = _pairedPc;
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  pc == null ? '未配对电脑（无网局域网模式）' : '已配对: ${pc.deviceName}',
+                  style: const TextStyle(
+                      fontSize: 16, fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 6),
+                if (pc != null)
+                  Text(
+                    '局域网地址: ${pc.lanAddrs.join(', ')}\nNodeId: ${pc.irohNodeId.substring(0, pc.irohNodeId.length > 20 ? 20 : pc.irohNodeId.length)}...',
+                    style: const TextStyle(fontSize: 12, color: Colors.grey),
+                  ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.icon(
+                      icon: const Icon(Icons.qr_code_scanner),
+                      label: Text(pc == null ? '扫码配对电脑' : '重新扫码'),
+                      onPressed: _scanAndPairLan,
+                    ),
+                    if (pc != null)
+                      OutlinedButton.icon(
+                        icon: const Icon(Icons.upload_file),
+                        label: const Text('传文件到电脑'),
+                        onPressed: _uploadToPc,
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (_lanError != null)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            child: Text('P2P 错误: $_lanError',
+                style: const TextStyle(color: Colors.red)),
+          ),
+        if (_loadingLan)
+          const Padding(
+            padding: EdgeInsets.all(24),
+            child: Center(child: CircularProgressIndicator()),
+          ),
+        for (final file in _lanFiles)
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.folder_shared_outlined),
+              title: Text(file.fileName),
+              subtitle: Text('${file.relativePath} · ${file.formattedSize}'),
+              trailing: const Icon(Icons.download),
+              onTap: () => _openLanFile(file),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildSettingsTab() {
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('服务器连接设置',
+                    style:
+                        TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _serverUrlController,
+                  decoration: const InputDecoration(
+                    labelText: '服务器地址',
+                    hintText: 'http://192.168.1.6:8080',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _tokenController,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: '访问 Token',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                FilledButton(
+                  onPressed: _saveSettings,
+                  child: const Text('保存并连接'),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          child: SwitchListTile(
+            title: const Text('自动清理 3 天前文档'),
+            subtitle: const Text('按文件最后修改时间 (mtime) 清理服务器存档，不动电脑本地'),
+            value: _autoCleanup,
+            onChanged: _toggleCleanup,
+          ),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          child: ListTile(
+            leading: Icon(
+              _rustVersion != null ? Icons.verified : Icons.warning_amber,
+              color: _rustVersion != null ? Colors.green : Colors.orange,
+            ),
+            title: const Text('Rust Core (iroh P2P) 状态'),
+            subtitle: Text(_rustVersion ?? '未加载 libmobile_core.so'),
+          ),
+        ),
+      ],
+    );
+  }
+}

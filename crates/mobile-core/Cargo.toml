@@ -1,0 +1,16 @@
+[package]
+name = "mobile-core"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "mobile_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+shared-core = { path = "../shared-core" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+chrono.workspace = true

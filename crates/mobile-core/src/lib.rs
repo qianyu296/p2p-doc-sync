@@ -1,0 +1,317 @@
+use chrono::Utc;
+use serde::Serialize;
+use shared_core::{
+    p2p::{select_download_route, P2pNode},
+    LanQrPayload, PeerStatus,
+};
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+#[derive(Serialize)]
+struct FfiResult<T: Serialize> {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn ok_json<T: Serialize>(data: T) -> *mut c_char {
+    let payload = FfiResult {
+        ok: true,
+        data: Some(data),
+        error: None,
+    };
+    let s = serde_json::to_string(&payload).unwrap_or_else(|_| r#"{"ok":false,"error":"serialize error"}"#.into());
+    CString::new(s).unwrap().into_raw()
+}
+
+fn err_json(msg: impl Into<String>) -> *mut c_char {
+    let payload: FfiResult<()> = FfiResult {
+        ok: false,
+        data: None,
+        error: Some(msg.into()),
+    };
+    let s = serde_json::to_string(&payload).unwrap_or_else(|_| r#"{"ok":false,"error":"serialize error"}"#.into());
+    CString::new(s).unwrap().into_raw()
+}
+
+fn read_c_str(ptr: *const c_char) -> Result<String, String> {
+    if ptr.is_null() {
+        return Err("null string pointer".to_string());
+    }
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .map(|s| s.to_string())
+        .map_err(|e| format!("invalid utf-8: {e}"))
+}
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build tokio runtime for mobile-core")
+    })
+}
+
+fn p2p_node() -> Result<Arc<P2pNode>, String> {
+    static NODE: OnceLock<Result<Arc<P2pNode>, String>> = OnceLock::new();
+    NODE.get_or_init(|| {
+        runtime()
+            .block_on(P2pNode::bind())
+            .map(Arc::new)
+            .map_err(|e| e.to_string())
+    })
+    .clone()
+}
+
+/// Frees a C string previously returned by any `mobile_core_*` function.
+#[no_mangle]
+pub extern "C" fn mobile_core_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        unsafe {
+            let _ = CString::from_raw(ptr);
+        }
+    }
+}
+
+/// Returns version metadata for confirming the Rust core `.so` loaded properly.
+#[no_mangle]
+pub extern "C" fn mobile_core_version() -> *mut c_char {
+    ok_json(serde_json::json!({
+        "name": "mobile-core",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+/// Validates and parses a LAN pairing QR code JSON payload using `shared_core::LanQrPayload`.
+#[no_mangle]
+pub extern "C" fn mobile_core_parse_qr(qr_json: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let raw = match read_c_str(qr_json) {
+            Ok(s) => s,
+            Err(e) => return err_json(e),
+        };
+        match serde_json::from_str::<LanQrPayload>(&raw) {
+            Ok(payload) => ok_json(payload),
+            Err(e) => err_json(format!("二维码内容无效: {e}")),
+        }
+    })
+    .unwrap_or_else(|_| err_json("panic in mobile_core_parse_qr"))
+}
+
+/// Computes the preferred download route (`LanDirect` | `WanP2p` | `ServerArchive`).
+#[no_mangle]
+pub extern "C" fn mobile_core_select_route(
+    has_lan_peer: bool,
+    pc_online: bool,
+    device_id: *const c_char,
+    node_id: *const c_char,
+) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let dev = read_c_str(device_id).unwrap_or_default();
+        let nid = read_c_str(node_id).unwrap_or_default();
+        let status = if !nid.is_empty() {
+            Some(PeerStatus {
+                device_id: dev,
+                iroh_node_id: nid,
+                online: pc_online,
+                last_seen: Utc::now(),
+            })
+        } else {
+            None
+        };
+        let route = select_download_route(has_lan_peer, status.as_ref());
+        ok_json(route)
+    })
+    .unwrap_or_else(|_| err_json("panic in mobile_core_select_route"))
+}
+
+/// Lists files inside the PC's shared sandbox via `iroh` QUIC P2P.
+#[no_mangle]
+pub extern "C" fn mobile_core_p2p_list_files(
+    node_id: *const c_char,
+    lan_addrs_json: *const c_char,
+    token: *const c_char,
+) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let node_id = match read_c_str(node_id) {
+            Ok(s) => s,
+            Err(e) => return err_json(e),
+        };
+        let addrs_raw = match read_c_str(lan_addrs_json) {
+            Ok(s) => s,
+            Err(e) => return err_json(e),
+        };
+        let token = match read_c_str(token) {
+            Ok(s) => s,
+            Err(e) => return err_json(e),
+        };
+        let addrs: Vec<String> = serde_json::from_str(&addrs_raw).unwrap_or_default();
+
+        let node = match p2p_node() {
+            Ok(n) => n,
+            Err(e) => return err_json(format!("P2P 初始化失败: {e}")),
+        };
+
+        let result = runtime().block_on(async {
+            let session = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                node.connect(&node_id, &addrs),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("P2P 连接超时"))??;
+            session.list_files(&token).await
+        });
+
+        match result {
+            Ok(files) => ok_json(files),
+            Err(e) => err_json(e.to_string()),
+        }
+    })
+    .unwrap_or_else(|_| err_json("panic in mobile_core_p2p_list_files"))
+}
+
+/// Downloads a file from the PC via `iroh` QUIC P2P directly to `dest_path`.
+#[no_mangle]
+pub extern "C" fn mobile_core_p2p_download_file(
+    node_id: *const c_char,
+    lan_addrs_json: *const c_char,
+    token: *const c_char,
+    relative_path: *const c_char,
+    dest_path: *const c_char,
+) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let (Ok(node_id), Ok(addrs_raw), Ok(token), Ok(relative_path), Ok(dest_path)) = (
+            read_c_str(node_id),
+            read_c_str(lan_addrs_json),
+            read_c_str(token),
+            read_c_str(relative_path),
+            read_c_str(dest_path),
+        ) else {
+            return err_json("invalid arguments");
+        };
+        let addrs: Vec<String> = serde_json::from_str(&addrs_raw).unwrap_or_default();
+
+        let node = match p2p_node() {
+            Ok(n) => n,
+            Err(e) => return err_json(format!("P2P 初始化失败: {e}")),
+        };
+
+        let result = runtime().block_on(async {
+            let session = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                node.connect(&node_id, &addrs),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("P2P 连接超时"))??;
+            session
+                .download_file(&relative_path, &token, Path::new(&dest_path))
+                .await
+        });
+
+        match result {
+            Ok(bytes) => ok_json(serde_json::json!({
+                "dest_path": dest_path,
+                "size_bytes": bytes,
+            })),
+            Err(e) => err_json(e.to_string()),
+        }
+    })
+    .unwrap_or_else(|_| err_json("panic in mobile_core_p2p_download_file"))
+}
+
+/// Uploads a local phone file to the PC's fixed `MobileUploads/` directory via `iroh` QUIC P2P.
+#[no_mangle]
+pub extern "C" fn mobile_core_p2p_upload_file(
+    node_id: *const c_char,
+    lan_addrs_json: *const c_char,
+    token: *const c_char,
+    local_path: *const c_char,
+) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let (Ok(node_id), Ok(addrs_raw), Ok(token), Ok(local_path)) = (
+            read_c_str(node_id),
+            read_c_str(lan_addrs_json),
+            read_c_str(token),
+            read_c_str(local_path),
+        ) else {
+            return err_json("invalid arguments");
+        };
+        let addrs: Vec<String> = serde_json::from_str(&addrs_raw).unwrap_or_default();
+
+        let node = match p2p_node() {
+            Ok(n) => n,
+            Err(e) => return err_json(format!("P2P 初始化失败: {e}")),
+        };
+
+        let result = runtime().block_on(async {
+            let session = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                node.connect(&node_id, &addrs),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("P2P 连接超时"))??;
+            session
+                .upload_to_mobile_dir(Path::new(&local_path), &token)
+                .await
+        });
+
+        match result {
+            Ok(saved_path) => ok_json(serde_json::json!({
+                "saved_path": saved_path,
+            })),
+            Err(e) => err_json(e.to_string()),
+        }
+    })
+    .unwrap_or_else(|_| err_json("panic in mobile_core_p2p_upload_file"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_version_and_parse_qr_work() {
+        let ver_ptr = mobile_core_version();
+        let ver = unsafe { CStr::from_ptr(ver_ptr) }.to_str().unwrap().to_string();
+        mobile_core_free_string(ver_ptr);
+        assert!(ver.contains("\"ok\":true"));
+        assert!(ver.contains("mobile-core"));
+
+        let sample = CString::new(
+            r#"{"version":1,"device_name":"PC","iroh_node_id":"abc","lan_addrs":["192.168.1.6:4433"],"token":"tok"}"#,
+        )
+        .unwrap();
+        let out_ptr = mobile_core_parse_qr(sample.as_ptr());
+        let out = unsafe { CStr::from_ptr(out_ptr) }.to_str().unwrap().to_string();
+        mobile_core_free_string(out_ptr);
+        assert!(out.contains("\"ok\":true"));
+        assert!(out.contains("192.168.1.6:4433"));
+    }
+
+    #[test]
+    fn ffi_route_selection_prefers_lan_then_p2p_then_server() {
+        let dev = CString::new("PC").unwrap();
+        let nid = CString::new("node123").unwrap();
+
+        let r1 = mobile_core_select_route(true, true, dev.as_ptr(), nid.as_ptr());
+        let s1 = unsafe { CStr::from_ptr(r1) }.to_str().unwrap().to_string();
+        mobile_core_free_string(r1);
+        assert!(s1.contains("LanDirect"));
+
+        let r2 = mobile_core_select_route(false, true, dev.as_ptr(), nid.as_ptr());
+        let s2 = unsafe { CStr::from_ptr(r2) }.to_str().unwrap().to_string();
+        mobile_core_free_string(r2);
+        assert!(s2.contains("WanP2p"));
+
+        let r3 = mobile_core_select_route(false, false, dev.as_ptr(), nid.as_ptr());
+        let s3 = unsafe { CStr::from_ptr(r3) }.to_str().unwrap().to_string();
+        mobile_core_free_string(r3);
+        assert!(s3.contains("ServerArchive"));
+    }
+}

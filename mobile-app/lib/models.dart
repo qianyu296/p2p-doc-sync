@@ -1,0 +1,146 @@
+class FileEntry {
+  final String relativePath;
+  final int sizeBytes;
+  final DateTime modifiedAt;
+  final bool isDir;
+
+  FileEntry({
+    required this.relativePath,
+    required this.sizeBytes,
+    required this.modifiedAt,
+    this.isDir = false,
+  });
+
+  factory FileEntry.fromJson(Map<String, dynamic> json) {
+    return FileEntry(
+      relativePath: json['relative_path'] as String,
+      sizeBytes: (json['size_bytes'] as num).toInt(),
+      modifiedAt: DateTime.tryParse(json['modified_at']?.toString() ?? '') ??
+          DateTime.now(),
+      isDir: json['is_dir'] as bool? ?? false,
+    );
+  }
+
+  String get fileName {
+    final idx = relativePath.lastIndexOf('/');
+    return idx >= 0 ? relativePath.substring(idx + 1) : relativePath;
+  }
+
+  String get formattedSize {
+    if (sizeBytes < 1024) return '$sizeBytes B';
+    if (sizeBytes < 1024 * 1024) {
+      return '${(sizeBytes / 1024).toStringAsFixed(1)} KB';
+    }
+    if (sizeBytes < 1024 * 1024 * 1024) {
+      return '${(sizeBytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+    }
+    return '${(sizeBytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  }
+}
+
+class QuotaStatus {
+  final int usedBytes;
+  final int limitBytes;
+  final bool warningReached;
+  final bool isFull;
+
+  QuotaStatus({
+    required this.usedBytes,
+    required this.limitBytes,
+    required this.warningReached,
+    required this.isFull,
+  });
+
+  factory QuotaStatus.fromJson(Map<String, dynamic> json) {
+    return QuotaStatus(
+      usedBytes: (json['used_bytes'] as num).toInt(),
+      limitBytes: (json['limit_bytes'] as num).toInt(),
+      warningReached: json['warning_reached'] as bool? ?? false,
+      isFull: json['is_full'] as bool? ?? false,
+    );
+  }
+
+  double get ratio =>
+      limitBytes == 0 ? 1.0 : (usedBytes / limitBytes).clamp(0.0, 1.0);
+}
+
+class PeerStatus {
+  final String deviceId;
+  final String irohNodeId;
+  final bool online;
+  final DateTime lastSeen;
+
+  PeerStatus({
+    required this.deviceId,
+    required this.irohNodeId,
+    required this.online,
+    required this.lastSeen,
+  });
+
+  factory PeerStatus.fromJson(Map<String, dynamic> json) {
+    return PeerStatus(
+      deviceId: json['device_id'] as String? ?? '',
+      irohNodeId: json['iroh_node_id'] as String? ?? '',
+      online: json['online'] as bool? ?? false,
+      lastSeen: DateTime.tryParse(json['last_seen']?.toString() ?? '') ??
+          DateTime.now(),
+    );
+  }
+}
+
+class LanQrPayload {
+  final int version;
+  final String deviceName;
+  final String irohNodeId;
+  final List<String> lanAddrs;
+  final String token;
+  final String? serverUrl;
+
+  LanQrPayload({
+    required this.version,
+    required this.deviceName,
+    required this.irohNodeId,
+    required this.lanAddrs,
+    required this.token,
+    this.serverUrl,
+  });
+
+  factory LanQrPayload.fromJson(Map<String, dynamic> json) {
+    return LanQrPayload(
+      version: (json['version'] as num?)?.toInt() ?? 1,
+      deviceName: json['device_name'] as String? ?? 'Windows-PC',
+      irohNodeId: json['iroh_node_id'] as String? ?? '',
+      lanAddrs: (json['lan_addrs'] as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+      token: json['token'] as String? ?? '',
+      serverUrl: json['server_url'] as String?,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'version': version,
+        'device_name': deviceName,
+        'iroh_node_id': irohNodeId,
+        'lan_addrs': lanAddrs,
+        'token': token,
+        if (serverUrl != null) 'server_url': serverUrl,
+      };
+}
+
+class CleanupSettings {
+  final bool autoCleanupEnabled;
+  final int retentionDays;
+
+  CleanupSettings({
+    required this.autoCleanupEnabled,
+    required this.retentionDays,
+  });
+
+  factory CleanupSettings.fromJson(Map<String, dynamic> json) {
+    return CleanupSettings(
+      autoCleanupEnabled: json['auto_cleanup_enabled'] as bool? ?? false,
+      retentionDays: (json['retention_days'] as num?)?.toInt() ?? 3,
+    );
+  }
+}

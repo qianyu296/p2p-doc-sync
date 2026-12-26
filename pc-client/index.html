@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>P2P 文档同步助手</title>
+  <style>
+    body { font-family: "Segoe UI", sans-serif; margin: 20px; background: #f6f8fa; color: #1f2328; }
+    .card { background: #fff; border: 1px solid #d0d7de; border-radius: 10px; padding: 16px; margin-bottom: 14px; }
+    h1 { font-size: 20px; margin: 0 0 14px; }
+    h3 { margin: 0 0 10px; font-size: 15px; }
+    button { padding: 7px 13px; border-radius: 6px; border: 1px solid #d0d7de; background: #0969da; color: #fff; cursor: pointer; font-size: 13px; }
+    button.secondary { background: #f6f8fa; color: #1f2328; }
+    button.danger { background: #cf222e; border-color: #cf222e; color: #fff; padding: 4px 10px; font-size: 12px; }
+    input[type="text"], input[type="password"] { padding: 7px 10px; border: 1px solid #d0d7de; border-radius: 6px; width: 260px; margin-right: 6px; font-size: 13px; }
+    .row { margin-bottom: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .status { font-size: 13px; color: #57606a; margin: 6px 0 0; }
+    .warn { color: #9a6700; font-weight: 600; }
+    .danger-text { color: #cf222e; font-weight: 600; }
+    .bar-bg { width: 100%; height: 10px; background: #eaeef2; border-radius: 5px; overflow: hidden; margin-top: 8px; }
+    .bar-fill { height: 100%; background: #2da44e; width: 0%; transition: width 0.25s; }
+    .bar-fill.warn { background: #bf8700; }
+    .bar-fill.full { background: #cf222e; }
+    pre { background: #f6f8fa; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 13px; }
+    th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid #eaeef2; }
+    th { color: #57606a; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <h1>P2P 文档同步助手 (Windows)</h1>
+
+  <div class="card">
+    <h3>1. 服务器配置（10GB 存档）</h3>
+    <div class="row">
+      <input type="text" id="serverUrl" placeholder="服务器地址，如 http://192.168.1.6:8080" />
+      <input type="password" id="authToken" placeholder="访问 Token" />
+      <button id="saveServerBtn">保存服务器配置</button>
+      <button id="refreshServerBtn" class="secondary">刷新状态</button>
+    </div>
+    <p id="quotaStatus" class="status">空间状态：等待同步</p>
+    <div class="bar-bg"><div id="quotaBar" class="bar-fill"></div></div>
+    <div class="row" style="margin-top: 10px;">
+      <label><input type="checkbox" id="cleanupToggle" /> 自动清理 3 天前文档（按最后修改时间 mtime）</label>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>2. 共享文件夹（严格目录隔离）</h3>
+    <div class="row">
+      <input type="text" id="sharedDir" style="width: 340px;" placeholder="例如 D:\Documents\Share" />
+      <button id="saveDirBtn">保存并静默监听</button>
+      <button id="syncNowBtn" class="secondary">立即全量同步</button>
+    </div>
+    <p id="dirStatus" class="status">尚未配置共享目录</p>
+    <p id="syncLog" class="status">同步状态：待命中</p>
+  </div>
+
+  <div class="card">
+    <h3>3. 本地共享目录文件列表</h3>
+    <div class="row">
+      <button id="refreshFilesBtn" class="secondary">刷新本地列表</button>
+      <span id="fileCount" class="status"></span>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>相对路径</th>
+          <th>大小</th>
+          <th>最后修改时间</th>
+        </tr>
+      </thead>
+      <tbody id="fileListBody">
+        <tr><td colspan="3" class="status">暂无文件或未配置共享目录</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h3>4. 服务器 10GB 存档文件管理</h3>
+    <div class="row">
+      <button id="refreshServerFilesBtn" class="secondary">刷新服务器存档</button>
+      <span id="serverFileCount" class="status"></span>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>相对路径</th>
+          <th>大小</th>
+          <th>最后修改时间</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody id="serverFileListBody">
+        <tr><td colspan="4" class="status">点击“刷新服务器存档”查看</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h3>5. 静默后台与开机自启</h3>
+    <label><input type="checkbox" id="autostartToggle" /> 开机自启（静默最小化到系统托盘）</label>
+  </div>
+
+  <div class="card">
+    <h3>6. 局域网扫码连接（无网可用）</h3>
+    <button id="genQrBtn">生成局域网连接二维码</button>
+    <div id="qrBox" style="margin-top: 12px;"></div>
+    <pre id="qrPayload"></pre>
+  </div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

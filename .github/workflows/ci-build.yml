@@ -1,0 +1,142 @@
+name: Build & Verify
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  windows-build:
+    name: Windows (PC Client + Server + Tests)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Build Windows binaries (release)
+        run: cargo build -p archive-server -p pc-client --release
+
+      - name: Upload Windows binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-binaries
+          path: |
+            target/release/pc-client.exe
+            target/release/archive-server.exe
+
+  linux-server:
+    name: Linux Archive Server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build archive-server (release)
+        run: cargo build -p archive-server --release
+
+      - name: Upload Linux server binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-server-linux
+          path: target/release/archive-server
+
+  android-apk:
+    name: Android APK (Flutter + Rust Core)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Setup Rust with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Generate Flutter Android scaffold
+        working-directory: mobile-app
+        run: |
+          flutter create --platforms=android --org com.local --project-name p2p_doc_sync_mobile .
+          python3 - <<'PY'
+          import re, pathlib
+
+          manifest = pathlib.Path("android/app/src/main/AndroidManifest.xml")
+          txt = manifest.read_text(encoding="utf-8")
+          perms = []
+          for p in [
+              'android.permission.INTERNET',
+              'android.permission.CAMERA',
+          ]:
+              tag = f'<uses-permission android:name="{p}"/>'
+              if p not in txt:
+                  perms.append(f'    {tag}')
+          if perms:
+              txt = txt.replace("<application", "\n".join(perms) + "\n    <application", 1)
+          if 'usesCleartextTraffic' not in txt:
+              txt = txt.replace("<application", '<application\n        android:usesCleartextTraffic="true"', 1)
+          manifest.write_text(txt, encoding="utf-8")
+
+          for gname in ("android/app/build.gradle", "android/app/build.gradle.kts"):
+              gp = pathlib.Path(gname)
+              if gp.exists():
+                  g = gp.read_text(encoding="utf-8")
+                  g = re.sub(r"minSdk\s*=?\s*(?:flutter\.minSdkVersion|\d+)",
+                             "minSdk = 24" if gname.endswith(".kts") else "minSdk 24", g)
+                  g = re.sub(r"minSdkVersion\s+(?:flutter\.minSdkVersion|\d+)",
+                             "minSdkVersion 24", g)
+                  gp.write_text(g, encoding="utf-8")
+          PY
+
+      - name: Build mobile-core (.so) for Android arm64-v8a & x86_64
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: |
+          echo "Using ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          cargo ndk -t arm64-v8a -t x86_64 \
+            -o mobile-app/android/app/src/main/jniLibs \
+            build --release -p mobile-core
+
+      - name: Flutter pub get & build APK
+        working-directory: mobile-app
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings
+          flutter build apk --release --target-platform android-arm64,android-x64
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: mobile-app/build/app/outputs/flutter-apk/app-release.apk

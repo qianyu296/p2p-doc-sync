@@ -1,0 +1,26 @@
+# Rust build outputs
+/target/
+**/target/
+
+# Local runtime archive data
+/data/
+
+# Node / Tauri
+pc-client/node_modules/
+pc-client/dist/
+
+# Flutter generated / local build outputs
+mobile-app/.dart_tool/
+mobile-app/.packages
+mobile-app/build/
+mobile-app/.flutter-plugins
+mobile-app/.flutter-plugins-dependencies
+mobile-app/android/app/src/main/jniLibs/
+
+# Local downloaded CI artifacts
+/artifacts/
+
+# OS / IDE junk
+.DS_Store
+Thumbs.db
+*.log

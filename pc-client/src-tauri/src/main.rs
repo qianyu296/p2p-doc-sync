@@ -1,0 +1,423 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod autostart;
+mod config;
+mod sync;
+
+use config::{load_config, save_config, PcConfig};
+use qrcode::{render::svg, QrCode};
+use serde::{Deserialize, Serialize};
+use shared_core::{
+    p2p::{list_sandbox_files, P2pNode},
+    FileEntry, LanQrPayload, QuotaStatus, SharedSandbox,
+};
+use std::sync::Arc;
+use sync::SyncManager;
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Emitter, Manager, WindowEvent,
+};
+use tokio::sync::RwLock;
+
+struct PcState {
+    config: Arc<RwLock<PcConfig>>,
+    sandbox: Arc<RwLock<Option<SharedSandbox>>>,
+    p2p: Arc<RwLock<Option<Arc<P2pNode>>>>,
+    p2p_token: Arc<RwLock<String>>,
+    sync_manager: RwLock<Option<Arc<SyncManager>>>,
+}
+
+#[derive(Serialize)]
+struct QrResponse {
+    svg: String,
+    payload: LanQrPayload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CleanupSettings {
+    auto_cleanup_enabled: bool,
+    retention_days: i64,
+}
+
+#[tauri::command]
+async fn get_config(state: tauri::State<'_, Arc<PcState>>) -> Result<PcConfig, String> {
+    let mut cfg = state.config.read().await.clone();
+    cfg.autostart_enabled = autostart::is_autostart_enabled();
+    Ok(cfg)
+}
+
+#[tauri::command]
+async fn save_server_settings(
+    server_url: String,
+    auth_token: String,
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<(), String> {
+    {
+        let mut cfg = state.config.write().await;
+        cfg.server_url = server_url;
+        cfg.auth_token = auth_token.clone();
+        save_config(&cfg).map_err(|e| e.to_string())?;
+    }
+    *state.p2p_token.write().await = auth_token;
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_shared_directory(
+    path: String,
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<String, String> {
+    let sandbox = SharedSandbox::new(&path).map_err(|e| e.to_string())?;
+    let display = sandbox.root().to_string_lossy().to_string();
+    *state.sandbox.write().await = Some(sandbox.clone());
+
+    {
+        let mut cfg = state.config.write().await;
+        cfg.shared_dir = Some(display.clone());
+        save_config(&cfg).map_err(|e| e.to_string())?;
+    }
+
+    if let Some(mgr) = state.sync_manager.read().await.as_ref() {
+        mgr.watch_directory(sandbox.root())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(display)
+}
+
+#[tauri::command]
+async fn set_autostart_enabled(
+    enabled: bool,
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<bool, String> {
+    autostart::set_autostart(enabled).map_err(|e| e.to_string())?;
+    let mut cfg = state.config.write().await;
+    cfg.autostart_enabled = enabled;
+    save_config(&cfg).map_err(|e| e.to_string())?;
+    Ok(enabled)
+}
+
+#[tauri::command]
+async fn sync_now(state: tauri::State<'_, Arc<PcState>>) -> Result<(), String> {
+    let sb_guard = state.sandbox.read().await;
+    let Some(sb) = sb_guard.as_ref() else {
+        return Err("请先设置共享文件夹".to_string());
+    };
+    if let Some(mgr) = state.sync_manager.read().await.as_ref() {
+        mgr.enqueue_existing_files(sb.root());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_shared_files(state: tauri::State<'_, Arc<PcState>>) -> Result<Vec<FileEntry>, String> {
+    let sb = state
+        .sandbox
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "尚未配置共享文件夹".to_string())?;
+    let mut files = list_sandbox_files(sb.root()).map_err(|e| e.to_string())?;
+    files.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
+    Ok(files)
+}
+
+#[tauri::command]
+async fn fetch_server_quota(state: tauri::State<'_, Arc<PcState>>) -> Result<QuotaStatus, String> {
+    let cfg = state.config.read().await.clone();
+    let url = format!("{}/api/quota", cfg.server_url.trim_end_matches('/'));
+    let resp = reqwest::Client::new()
+        .get(&url)
+        .bearer_auth(&cfg.auth_token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.json::<QuotaStatus>().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_server_files(state: tauri::State<'_, Arc<PcState>>) -> Result<Vec<FileEntry>, String> {
+    let cfg = state.config.read().await.clone();
+    let url = format!("{}/api/files", cfg.server_url.trim_end_matches('/'));
+    let resp = reqwest::Client::new()
+        .get(&url)
+        .bearer_auth(&cfg.auth_token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let mut files = resp.json::<Vec<FileEntry>>().await.map_err(|e| e.to_string())?;
+    files.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
+    Ok(files)
+}
+
+#[tauri::command]
+async fn delete_server_file(
+    path: String,
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<QuotaStatus, String> {
+    let cfg = state.config.read().await.clone();
+    let clean = path.trim_start_matches('/');
+    let url = format!("{}/api/files/{clean}", cfg.server_url.trim_end_matches('/'));
+    let resp = reqwest::Client::new()
+        .delete(&url)
+        .bearer_auth(&cfg.auth_token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.json::<QuotaStatus>().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_server_cleanup_settings(
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<CleanupSettings, String> {
+    let cfg = state.config.read().await.clone();
+    let url = format!(
+        "{}/api/settings/cleanup",
+        cfg.server_url.trim_end_matches('/')
+    );
+    let resp = reqwest::Client::new()
+        .get(&url)
+        .bearer_auth(&cfg.auth_token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.json::<CleanupSettings>()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_server_cleanup_settings(
+    auto_cleanup_enabled: bool,
+    retention_days: i64,
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<CleanupSettings, String> {
+    let cfg = state.config.read().await.clone();
+    let url = format!(
+        "{}/api/settings/cleanup",
+        cfg.server_url.trim_end_matches('/')
+    );
+    let resp = reqwest::Client::new()
+        .post(&url)
+        .bearer_auth(&cfg.auth_token)
+        .json(&CleanupSettings {
+            auto_cleanup_enabled,
+            retention_days,
+        })
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.json::<CleanupSettings>()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn generate_lan_qr(state: tauri::State<'_, Arc<PcState>>) -> Result<QrResponse, String> {
+    let p2p = state
+        .p2p
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "P2P 节点正在初始化，请稍后再试".to_string())?;
+    let cfg = state.config.read().await.clone();
+    let token = state.p2p_token.read().await.clone();
+
+    let payload = LanQrPayload {
+        version: 1,
+        device_name: cfg.device_id,
+        iroh_node_id: p2p.node_id_string(),
+        lan_addrs: p2p.local_addrs(),
+        token,
+        server_url: Some(cfg.server_url),
+    };
+
+    let json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    let code = QrCode::new(json.as_bytes()).map_err(|e| e.to_string())?;
+    let svg = code
+        .render::<svg::Color>()
+        .min_dimensions(220, 220)
+        .build();
+
+    Ok(QrResponse { svg, payload })
+}
+
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    let pause_item = MenuItem::with_id(app, "toggle_pause", "暂停/恢复静默同步", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &pause_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::new()
+        .menu(&menu)
+        .tooltip("P2P 文档同步助手")
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
+            "toggle_pause" => {
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = app_handle.state::<Arc<PcState>>();
+                    let mgr = state.sync_manager.read().await.clone();
+                    if let Some(mgr) = mgr.as_ref() {
+                        let paused = mgr.toggle_pause().await;
+                        let msg = if paused {
+                            "已暂停静默上传"
+                        } else {
+                            "已恢复静默上传"
+                        };
+                        let _ = app_handle.emit(
+                            "sync-status",
+                            sync::SyncStatusEvent {
+                                state: if paused { "paused" } else { "idle" }.to_string(),
+                                message: msg.to_string(),
+                                quota: None,
+                            },
+                        );
+                    }
+                });
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                if let Some(w) = tray.app_handle().get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    builder.build(app)?;
+    Ok(())
+}
+
+fn main() {
+    let initial_cfg = load_config();
+    let initial_sandbox = initial_cfg
+        .shared_dir
+        .as_deref()
+        .and_then(|p| SharedSandbox::new(p).ok());
+    let p2p_token = Arc::new(RwLock::new(initial_cfg.auth_token.clone()));
+
+    let state = Arc::new(PcState {
+        config: Arc::new(RwLock::new(initial_cfg)),
+        sandbox: Arc::new(RwLock::new(initial_sandbox.clone())),
+        p2p: Arc::new(RwLock::new(None)),
+        p2p_token: p2p_token.clone(),
+        sync_manager: RwLock::new(None),
+    });
+
+    let silent_launch = std::env::args().any(|a| a == "--silent");
+
+    tauri::Builder::default()
+        .manage(state.clone())
+        .setup(move |app| {
+            setup_tray(app)?;
+
+            if silent_launch {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.hide();
+                }
+            }
+
+            // Initialize iroh on Tauri's long-lived background Tokio runtime (keeps the main
+            // GUI thread in STA mode for OleInitialize AND keeps iroh actor tasks alive!).
+            let app_handle = app.handle().clone();
+            let state_init = state.clone();
+            let sb_init = initial_sandbox.clone();
+            let tok_init = p2p_token.clone();
+            tauri::async_runtime::spawn(async move {
+                match P2pNode::bind().await {
+                    Ok(node) => {
+                        let node = Arc::new(node);
+                        let node_id = node.node_id_string();
+                        *state_init.p2p.write().await = Some(node.clone());
+
+                        let p2p_serve = node.clone();
+                        let sb_serve = state_init.sandbox.clone();
+                        tauri::async_runtime::spawn(async move {
+                            p2p_serve.serve(sb_serve, tok_init).await;
+                        });
+
+                        let mgr = SyncManager::start(
+                            app_handle,
+                            state_init.config.clone(),
+                            state_init.sandbox.clone(),
+                            node_id,
+                        );
+                        if let Some(sb) = sb_init {
+                            let _ = mgr.watch_directory(sb.root()).await;
+                        }
+                        *state_init.sync_manager.write().await = Some(mgr);
+                    }
+                    Err(err) => {
+                        let _ = app_handle.emit(
+                            "sync-status",
+                            sync::SyncStatusEvent {
+                                state: "error".to_string(),
+                                message: format!("P2P 节点初始化失败: {err}"),
+                                quota: None,
+                            },
+                        );
+                    }
+                }
+            });
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Minimize to system tray instead of closing the background sync daemon.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_config,
+            save_server_settings,
+            set_shared_directory,
+            set_autostart_enabled,
+            sync_now,
+            list_shared_files,
+            fetch_server_quota,
+            list_server_files,
+            delete_server_file,
+            get_server_cleanup_settings,
+            set_server_cleanup_settings,
+            generate_lan_qr
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
