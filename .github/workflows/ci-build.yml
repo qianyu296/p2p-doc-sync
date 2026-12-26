@@ -122,10 +122,9 @@ jobs:
           PY
 
       - name: Build mobile-core (.so) for Android arm64-v8a & x86_64
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_ROOT }}
         run: |
-          echo "Using ANDROID_NDK_HOME=$ANDROID_NDK_HOME (ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT)"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_ROOT:-${ANDROID_NDK_LATEST_HOME}}"
+          echo "Using ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
           cargo ndk -t arm64-v8a -t x86_64 \
             -o mobile-app/android/app/src/main/jniLibs \
             build --release -p mobile-core
