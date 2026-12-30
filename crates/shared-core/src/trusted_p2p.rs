@@ -28,7 +28,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt},
-    sync::{Mutex, RwLock, Semaphore},
+    sync::{broadcast, Mutex, RwLock, Semaphore},
     time::timeout,
 };
 
@@ -105,6 +105,7 @@ pub struct OwnerDeviceState {
     registry: DeviceRegistryStore,
     pairing_failures: FailureBudget<NodeId>,
     auth_failures: FailureBudget<NodeId>,
+    revocations: broadcast::Sender<NodeId>,
 }
 
 impl OwnerDeviceState {
@@ -114,6 +115,7 @@ impl OwnerDeviceState {
             registry: DeviceRegistryStore::open(path)?,
             pairing_failures: FailureBudget::new(256, 8, 128, Duration::from_secs(60)),
             auth_failures: FailureBudget::new(256, 8, 128, Duration::from_secs(60)),
+            revocations: broadcast::channel(64).0,
         })
     }
     pub fn issue_invite(&mut self) -> Result<PairInvite, StoreError> {
@@ -141,7 +143,16 @@ impl OwnerDeviceState {
         self.registry.devices()
     }
     pub fn revoke(&mut self, node_id: NodeId) -> Result<bool, StoreError> {
-        self.registry.revoke(node_id)
+        let revoked = self.registry.revoke(node_id)?;
+        let pending = self
+            .pairing
+            .pending(Instant::now())
+            .filter(|p| p.node_id == node_id)
+            .is_some_and(|p| self.pairing.deny(&p.request_id));
+        if revoked || pending {
+            let _ = self.revocations.send(node_id);
+        }
+        Ok(revoked || pending)
     }
 }
 
@@ -493,17 +504,25 @@ impl TrustedP2pNode {
                     return;
                 };
                 let connection_streams = Arc::new(Semaphore::new(8));
+                let mut revoked = owner.lock().await.revocations.subscribe();
                 loop {
-                    let (mut send, mut recv) =
-                        match timeout(Duration::from_secs(60), conn.accept_bi()).await {
-                            Ok(Ok(pair)) => pair,
-                            Ok(Err(_)) => break,
-                            Err(_) if connection_streams.available_permits() == 8 => {
-                                conn.close(0u32.into(), b"idle timeout");
-                                break;
-                            }
-                            Err(_) => continue,
-                        };
+                    let incoming = tokio::select! {
+                        event=revoked.recv()=>match event {
+                            Ok(id) if id==peer => {conn.close(0u32.into(),b"device authorization revoked");break;}
+                            Ok(_)=>continue,
+                            Err(_)=>{conn.close(0u32.into(),b"authorization update missed");break;}
+                        },
+                        accepted=timeout(Duration::from_secs(60),conn.accept_bi())=>accepted,
+                    };
+                    let (mut send, mut recv) = match incoming {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(_)) => break,
+                        Err(_) if connection_streams.available_permits() == 8 => {
+                            conn.close(0u32.into(), b"idle timeout");
+                            break;
+                        }
+                        Err(_) => continue,
+                    };
                     let Ok(per_connection_slot) = connection_streams.clone().try_acquire_owned()
                     else {
                         let _ = send.finish();
@@ -1958,10 +1977,15 @@ mod tests {
             Response::ResumeRejected
         ));
         assert!(owner.lock().await.revoke(phone.node_id()).unwrap());
+        assert!(timeout(Duration::from_secs(2), session.conn.closed())
+            .await
+            .is_ok());
+        let fresh = phone
+            .connect_by_id(&pc.node_id().to_string(), std::slice::from_ref(&addr))
+            .await
+            .unwrap();
         assert!(matches!(
-            request_resume(&session, &token, "file.bin", 0, None)
-                .await
-                .0,
+            request_resume(&fresh, &token, "file.bin", 0, None).await.0,
             Response::Error { .. }
         ));
         phone.close().await;
@@ -2177,6 +2201,24 @@ mod tests {
             .any(|a| a.is_ipv4() && a.port() == preferred));
         fallback.close().await;
         phone.close().await;
+    }
+
+    #[tokio::test]
+    async fn owner_revocation_clears_pending_and_notifies_connection_watchers() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = OwnerDeviceState::open(root.path().join("registry.json")).unwrap();
+        let peer = SecretKey::from_bytes(&[207u8; 32]).public();
+        let inv = state.issue_invite().unwrap();
+        let pending = state
+            .pairing
+            .request(&inv.code, peer, "pending", Instant::now())
+            .unwrap();
+        assert_eq!(state.pending().unwrap().request_id, pending.request_id);
+        let mut signal = state.revocations.subscribe();
+        assert!(state.revoke(peer).unwrap());
+        assert!(state.pending().is_none());
+        assert_eq!(signal.recv().await.unwrap(), peer);
+        assert!(!state.revoke(peer).unwrap());
     }
 
     #[tokio::test]
