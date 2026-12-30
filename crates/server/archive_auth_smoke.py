@@ -437,6 +437,43 @@ def verify(executable: pathlib.Path) -> None:
             assert code==200 and json.loads(body)["completed"]
             assert req("DELETE","/api/files/guarded-new.txt",master)[0]==200
             print("PASS guarded first sync conflict, matched baseline update, remote edit/delete protection and idempotency")
+            # Admin preview binds an explicit replacement to both complete
+            # content and exact file snapshot; an ordinary device cannot use it.
+            path = "explicit-overwrite.txt"
+            assert req("POST","/api/files/upload?path="+path,master,b"remote one")[0]==200
+            preview_path="/api/admin/conflict-preview"
+            assert req("POST",preview_path,reader["token"],{"path":path})[0]==403
+            assert req("POST",preview_path,writer["token"],{"path":path})[0]==403
+            assert req("POST",preview_path,master,{"path":"../outside"})[0]==400
+            code,body=req("POST",preview_path,master,{"path":path})
+            assert code==200
+            preview=json.loads(body)
+            assert preview["state"]=="present" and preview["sha256"]==hashlib.sha256(b"remote one").hexdigest()
+            assert preview["size_bytes"]==len(b"remote one")
+            explicit={"path":path,"size_bytes":len(b"local approved"),"sha256":hashlib.sha256(b"local approved").hexdigest(),
+                      "guarded":True,"base_sha256":preview["sha256"],"expected_base_version":preview["version"]}
+            assert req("POST","/api/files/upload-resume/start",writer["token"],explicit)[0]==403
+            # A replacement with exactly the same contents still invalidates
+            # the original preview; no mutation until explicit re-preview.
+            assert req("POST","/api/files/upload?path="+path,master,b"remote one")[0]==200
+            assert req("POST","/api/files/upload-resume/start",master,explicit)[0]==409
+            assert (archive/path).read_bytes()==b"remote one"
+            preview=json.loads(req("POST",preview_path,master,{"path":path})[1])
+            explicit["expected_base_version"]=preview["version"]
+            assert req("POST","/api/files/upload-resume/start",master,{**explicit,"base_sha256":"0"*64})[0]==409
+            assert req("POST","/api/files/upload-resume/start",master,{**explicit,"base_sha256":None})[0]==400
+            code,body=req("POST","/api/files/upload-resume/start",master,explicit)
+            assert code==200,(code,body)
+            explicit_id=json.loads(body)["id"]
+            assert upload_chunk(master,explicit_id,0,b"local approved")[0]==200
+            assert upload_finish(master,explicit_id)[0]==200
+            assert (archive/path).read_bytes()==b"local approved"
+            assert any((record/"content").read_bytes()==b"remote one" for record in (state/"archive-history").iterdir())
+            assert req("POST","/api/files/upload-resume/start",master,explicit)[0]==409
+            assert req("DELETE","/api/files/"+path,master)[0]==200
+            assert json.loads(req("POST",preview_path,master,{"path":path})[1])=={"state":"absent"}
+            print("PASS admin-only conflict preview binds exact snapshot and old digest; stale preview rejected; old version retained")
+
 
             # Revoked access and actual committed-space changes between
             # staging and finish must not publish an unauthorized/overquota file.
