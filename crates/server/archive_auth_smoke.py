@@ -4,6 +4,7 @@ Run: python3 crates/server/archive_auth_smoke.py /path/to/archive-server
 """
 import contextlib
 import http.client
+import hashlib
 import urllib.parse
 import json
 import os
@@ -32,8 +33,10 @@ def verify(executable: pathlib.Path) -> None:
                    ARCHIVE_STORAGE_DIR=str(archive), ARCHIVE_AUTH_TOKEN=master,
                    ARCHIVE_STATE_DIR=str(state), ARCHIVE_AUTO_CLEANUP="false")
 
-        def req(method, path, token=None, data=None, extra_headers=None):
+        def req(method, path, token=None, data=None, extra_headers=None, add_digest=True):
             headers = dict(extra_headers or {})
+            if add_digest and path.startswith("/api/files/upload") and isinstance(data, bytes):
+                headers.setdefault("X-P2P-SHA256", hashlib.sha256(data).hexdigest())
             if token:
                 headers["Authorization"] = "Bearer " + token
             if isinstance(data, dict):
@@ -105,6 +108,23 @@ def verify(executable: pathlib.Path) -> None:
             assert req("GET", "/api/files/download/private.txt", reader["token"])[1] == fixture
             print("PASS authorized writer uploads; reader downloads exact data")
 
+            # The new download endpoint streams file bytes and a raw SHA256
+            # trailer; old raw route retained for operator compatibility.
+            code, verified = req("GET", "/api/files/download-verified/private.txt", reader["token"])
+            assert code==200 and verified[:-32]==fixture and verified[-32:]==hashlib.sha256(fixture).digest()
+            assert req("GET", "/api/files/download-verified/private.txt")[0] == 401
+            assert req("POST", "/api/files/upload?path=private.txt", writer["token"],
+                       b"X"*len(fixture), extra_headers={"X-P2P-SHA256":hashlib.sha256(fixture).hexdigest()})[0] == 422
+            assert req("POST", "/api/files/upload?path=private.txt", writer["token"],
+                       fixture, add_digest=False)[0] == 400
+            assert (archive/"private.txt").read_bytes()==fixture
+            assert not list(archive.glob(".p2p-stage-*"))
+            assert req("POST", "/api/files/upload?path=empty.bin", writer["token"], b"")[0] == 200
+            assert req("GET", "/api/files/download-verified/empty.bin", reader["token"])[1] == hashlib.sha256(b"").digest()
+            assert req("DELETE", "/api/files/empty.bin", master)[0] == 200
+            print("PASS verified archive streaming, mandatory upload digest, corruption and zero bytes")
+
+
             # Existing links cannot be followed, even before directory creation.
             outside = base / "outside"; outside.mkdir()
             (outside / "secret.txt").write_bytes(b"outside")
@@ -137,6 +157,8 @@ def verify(executable: pathlib.Path) -> None:
                 conn.putrequest("POST", "/api/files/upload?" + urllib.parse.urlencode({"path":path}))
                 conn.putheader("Authorization", "Bearer " + token)
                 conn.putheader("Content-Length", str(total))
+                expected=b"abcdef" if total==6 else b"abc"+b"x"*(total-3)
+                conn.putheader("X-P2P-SHA256", hashlib.sha256(expected).hexdigest())
                 conn.endheaders()
                 conn.send(b"abc")
                 wait_for(lambda: any(archive.glob(".p2p-stage-*")), "no in-progress stage")
