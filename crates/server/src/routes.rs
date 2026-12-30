@@ -107,6 +107,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/admin/history/{id}/restore",
             post(crate::history_routes::restore),
         )
+        .route(
+            "/api/admin/conflict-preview",
+            post(crate::upload_resume::conflict_preview),
+        )
         .route("/api/quota", get(get_quota))
         .route("/api/files", get(list_files))
         .route("/api/files/upload", post(upload_file))
@@ -244,7 +248,8 @@ async fn require_auth(
             "/api/peers/heartbeat"
             | "/api/settings/cleanup"
             | "/api/admin/devices"
-            | "/api/admin/history/{id}/restore",
+            | "/api/admin/history/{id}/restore"
+            | "/api/admin/conflict-preview",
         ) => Access::Admin,
         (
             &Method::GET,

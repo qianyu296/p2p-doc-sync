@@ -55,6 +55,9 @@ pub struct StartRequest {
     guarded: bool,
     #[serde(default)]
     base_sha256: Option<String>,
+    /// Optional stricter precondition for an explicitly previewed replacement.
+    #[serde(default)]
+    expected_base_version: Option<String>,
 }
 #[derive(Debug, Serialize)]
 pub struct Progress {
@@ -450,6 +453,87 @@ fn inspect_target(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConflictPreviewRequest {
+    path: String,
+}
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ConflictPreview {
+    Absent,
+    Present {
+        version: String,
+        sha256: String,
+        size_bytes: u64,
+    },
+}
+
+/// Administrator-only, read-only preview. Hold one path lease while hashing
+/// a bounded file, not the global commit mutex. No credentials or filesystem
+/// paths escape the public API.
+pub async fn conflict_preview(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionInfo>,
+    Json(req): Json<ConflictPreviewRequest>,
+) -> Result<Json<ConflictPreview>, UploadError> {
+    let limit = state.config.read().await.quota_bytes;
+    let lease = state.writes.acquire(&req.path).map_err(lease_error)?;
+    let slot = state
+        .download_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| lease_error(crate::writes::WriteError::Busy))?;
+    let sb = state.sandbox.clone();
+    let path = req.path;
+    let preview = tokio::task::spawn_blocking(move || {
+        let _lease = lease;
+        let _slot = slot;
+        let (size, version) = existing_snapshot(&sb, &path)?;
+        let Some(version) = version else {
+            return Ok(ConflictPreview::Absent);
+        };
+        if size > limit {
+            return Err(err(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "archive target exceeds preview limit",
+            ));
+        }
+        let (inspected, sha256) = inspect_target(&sb, &path, Some(size))
+            .map_err(storage_error)?
+            .ok_or_else(|| err(StatusCode::CONFLICT, "archive changed during conflict preview"))?;
+        let (current_size, current_version) = existing_snapshot(&sb, &path)?;
+        if inspected != version
+            || current_size != size
+            || current_version.as_deref() != Some(version.as_str())
+        {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "archive changed during conflict preview",
+            ));
+        }
+        Ok::<_, UploadError>(ConflictPreview::Present {
+            version,
+            sha256,
+            size_bytes: size,
+        })
+    })
+    .await
+    .map_err(storage_error)??;
+    if !state
+        .archive_auth
+        .read()
+        .await
+        .session_allows(&session, Access::Admin)
+    {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "administrator authorization revoked",
+        ));
+    }
+    Ok(Json(preview))
+}
+
 pub async fn start(
     State(state): State<AppState>,
     Extension(session): Extension<SessionInfo>,
@@ -477,6 +561,14 @@ pub async fn start(
             StatusCode::BAD_REQUEST,
             "invalid guarded upload baseline",
         ));
+    }
+    if let Some(expected) = req.expected_base_version.as_deref() {
+        if !session.allows(Access::Admin) {
+            return Err(err(StatusCode::FORBIDDEN, "administrator preview required"));
+        }
+        if !req.guarded || req.base_sha256.is_none() || !is_valid_sha256(expected) {
+            return Err(err(StatusCode::BAD_REQUEST, "invalid expected archive snapshot"));
+        }
     }
     let owner = session_owner(&state, &session).await;
     let lease = state.writes.acquire(&req.path).map_err(lease_error)?;
@@ -513,10 +605,28 @@ pub async fn start(
         sb.resolve_write(&req.path)
             .map_err(|_| err(StatusCode::BAD_REQUEST, "invalid archive path"))?;
         let (existing, version) = existing_snapshot(&sb, &req.path)?;
+        // A previewed overwrite must match the exact remote snapshot, even
+        // when someone replaced it with identical bytes since the preview.
+        if req
+            .expected_base_version
+            .as_deref()
+            .is_some_and(|expected| version.as_deref() != Some(expected))
+        {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "previewed destination changed; refresh conflict preview",
+            ));
+        }
         let current_digest = inspected
             .as_ref()
             .filter(|(snapshot, _)| Some(snapshot) == version.as_ref())
             .map(|(_, digest)| digest.as_str());
+        if req.expected_base_version.is_some() && current_digest != req.base_sha256.as_deref() {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "previewed content changed; refresh conflict preview",
+            ));
+        }
         if current_digest == Some(req.sha256.as_str()) && existing == req.size_bytes {
             let id = key(&owner, &req.path, req.size_bytes, &req.sha256);
             // This scope's old partial is redundant now that exact committed
@@ -808,6 +918,7 @@ mod tests {
             sha256: sha256_hex(&Sha256::digest(b"abcdef").into()),
             guarded: false,
             base_sha256: None,
+            expected_base_version: None,
         };
         let store = ResumeStore::open(root.clone(), 10).unwrap();
         let first = store.start(&owner, &req, None, |_| false).unwrap();
@@ -827,6 +938,7 @@ mod tests {
             sha256: "1".repeat(64),
             guarded: false,
             base_sha256: None,
+            expected_base_version: None,
         };
         assert_eq!(
             store.start(&owner, &b, None, |_| false).unwrap_err().0,
@@ -863,6 +975,7 @@ mod tests {
             sha256: "2".repeat(64),
             guarded: false,
             base_sha256: None,
+            expected_base_version: None,
         };
         let store = ResumeStore::open(root.clone(), 100).unwrap();
         let progress = store.start(&owner, &req, None, |_| false).unwrap();
