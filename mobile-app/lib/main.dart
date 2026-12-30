@@ -20,25 +20,107 @@ void main() {
   runApp(const P2pDocSyncApp());
 }
 
-class P2pDocSyncApp extends StatelessWidget {
-  const P2pDocSyncApp({super.key});
+ThemeData docSyncTheme(Brightness brightness) {
+  final dark = brightness == Brightness.dark;
+  final scheme = ColorScheme.fromSeed(
+    seedColor: const Color(0xFF315CC9),
+    brightness: brightness,
+  ).copyWith(
+    primary: dark ? const Color(0xFF9CB8FF) : const Color(0xFF315CC9),
+    onPrimary: dark ? const Color(0xFF18233B) : Colors.white,
+    primaryContainer: dark ? const Color(0xFF293955) : const Color(0xFFE7EDF9),
+    onPrimaryContainer: dark ? const Color(0xFFD6E2FF) : const Color(0xFF2447A3),
+    surface: dark ? const Color(0xFF20242E) : Colors.white,
+    onSurface: dark ? const Color(0xFFEDF0F6) : const Color(0xFF182033),
+    onSurfaceVariant: dark ? const Color(0xFFB5BFCE) : const Color(0xFF545E70),
+    surfaceContainerLow: dark ? const Color(0xFF181B23) : const Color(0xFFF6F7F9),
+    surfaceContainerHighest: dark ? const Color(0xFF272D39) : const Color(0xFFEFF1F5),
+    outlineVariant: dark ? const Color(0xFF343B49) : const Color(0xFFE0E3E9),
+    error: dark ? const Color(0xFFFF9DA3) : const Color(0xFFAC4249),
+  );
+  return ThemeData(
+    useMaterial3: true,
+    colorScheme: scheme,
+    scaffoldBackgroundColor: scheme.surfaceContainerLow,
+    visualDensity: VisualDensity.standard,
+    appBarTheme: AppBarTheme(
+      backgroundColor: scheme.surfaceContainerLow,
+      foregroundColor: scheme.onSurface,
+      surfaceTintColor: Colors.transparent,
+      titleTextStyle: TextStyle(color: scheme.onSurface, fontSize: 25, fontWeight: FontWeight.w700),
+    ),
+    cardTheme: CardThemeData(
+      color: scheme.surface, elevation: 0,
+      surfaceTintColor: Colors.transparent,
+      margin: EdgeInsets.zero,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: scheme.outlineVariant),
+      ),
+    ),
+    navigationBarTheme: NavigationBarThemeData(
+      backgroundColor: scheme.surface,
+      indicatorColor: scheme.primaryContainer,
+      elevation: 0,
+      surfaceTintColor: Colors.transparent,
+    ),
+    dividerColor: scheme.outlineVariant,
+    inputDecorationTheme: InputDecorationThemeData(
+      filled: true, fillColor: scheme.surface,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      border: OutlineInputBorder(borderRadius: BorderRadius.circular(9),
+          borderSide: BorderSide(color: scheme.outlineVariant)),
+      enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(9),
+          borderSide: BorderSide(color: scheme.outlineVariant)),
+    ),
+  );
+}
 
+class P2pDocSyncApp extends StatefulWidget {
+  const P2pDocSyncApp({super.key});
+  @override
+  State<P2pDocSyncApp> createState() => _P2pDocSyncAppState();
+}
+class _P2pDocSyncAppState extends State<P2pDocSyncApp> {
+  ThemeMode _mode = ThemeMode.system;
+  bool _chosen = false;
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadTheme());
+  }
+  Future<void> _loadTheme() async {
+    try {
+      final saved = (await SharedPreferences.getInstance()).getString('appearance_mode');
+      if (mounted && !_chosen) setState(() => _mode = switch(saved) {
+        'light' => ThemeMode.light, 'dark' => ThemeMode.dark, _ => ThemeMode.system,
+      });
+    } catch (_) {}
+  }
+  void _changeTheme(ThemeMode mode) {
+    _chosen = true;
+    setState(() => _mode = mode);
+    unawaited(_persistTheme(mode));
+  }
+  Future<void> _persistTheme(ThemeMode mode) async {
+    try { await (await SharedPreferences.getInstance()).setString('appearance_mode', mode.name); } catch (_) {}
+  }
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'P2P 文档同步',
-      theme: ThemeData(
-        useMaterial3: true,
-        colorSchemeSeed: const Color(0xFF0969DA),
-      ),
-      home: const HomePage(),
+      title: 'Doc Sync',
+      theme: docSyncTheme(Brightness.light),
+      darkTheme: docSyncTheme(Brightness.dark),
+      themeMode: _mode,
+      home: HomePage(themeMode: _mode, onThemeChanged: _changeTheme),
     );
   }
 }
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key});
-
+  final ThemeMode themeMode;
+  final ValueChanged<ThemeMode>? onThemeChanged;
+  const HomePage({super.key, this.themeMode = ThemeMode.system, this.onThemeChanged});
   @override
   State<HomePage> createState() => _HomePageState();
 }
@@ -50,8 +132,17 @@ class _ActiveDownload {
   const _ActiveDownload(this.title,this.route,this.progress);
 }
 
+class _CompletedDownload {
+  final String title;
+  final DownloadReceipt receipt;
+  const _CompletedDownload(this.title, this.receipt);
+}
+
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   int _tabIndex = 0;
+  int _fileSource = 0; // 0: paired computer; 1: archive
+  bool _advancedOpen = false;
+  final _searchController = TextEditingController();
   bool _resumingNetwork = false;
 
   final _serverUrlController = TextEditingController();
@@ -80,6 +171,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final Set<String> _activeDownloads = {};
   final Map<String,_ActiveDownload> _transferViews={};
   String? _lastTransferError;
+  final List<_CompletedDownload> _recentTransfers = [];
   bool _autoCleanup = false;
 
   LanQrPayload? _pairedPc;
@@ -117,7 +209,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       }
       if (!mounted) return;
       if (_configuredArchive != null) await _refreshCloud();
-      if (mounted && _tabIndex == 1 && _pairedPc != null) {
+      if (mounted && _tabIndex == 0 && _fileSource == 0 && _pairedPc != null) {
         await _refreshLanFiles();
       }
     } finally {
@@ -216,6 +308,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             'paired_pc',
             jsonEncode({...pair.toJson(), 'token': ''}),
           );
+          _fileSource = 0;
           _pairedPc = LanQrPayload.fromJson({...metadata, 'token': token});
         }
       } catch (_) {
@@ -226,7 +319,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
     if (!mounted) return;
     setState(() => _archiveLoaded = true);
-    await _refreshCloud();
+    if (_configuredArchive != null) unawaited(_refreshCloud());
+    if (_pairedPc != null) await _refreshLanFiles();
   }
 
   void _archiveDraftChanged({required bool urlChanged}) {
@@ -303,7 +397,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _showSnack('独立设备凭据已安全保存');
       await _refreshCloud();
     } catch (e) {
-      _showSnack('服务器配置未确认: $e');
+      _showSnack(e is FormatException ? e.message.toString() : _describeCloudError(e));
     } finally {
       if (mounted) setState(() => _savingArchiveSettings = false);
     }
@@ -366,7 +460,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     } catch (e) {
       if (mounted && generation == _cloudGeneration)
         setState(() {
-          _cloudError = e.toString();
+          _cloudError = _describeCloudError(e);
           _verifiedArchive = null;
           _archiveSession = null;
           _onlinePeers = const [];
@@ -377,6 +471,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (mounted && generation == _cloudGeneration)
         setState(() => _loadingCloud = false);
     }
+  }
+
+  String _describeCloudError(Object error) {
+    final text = error.toString();
+    if (text.contains('管理员 Token')) return '手机必须使用独立设备凭据，不能使用管理员凭据。';
+    if (text.contains('HTTP 401') || text.contains('HTTP 403') || text.contains('读取权限')) {
+      return '设备授权无效或已撤销，请在电脑重新授权。';
+    }
+    if (text.contains('HTTP 429') || text.contains('HTTP 503')) return '服务正忙，请稍后重试。';
+    if (_configuredArchive == null) return '尚未配置存档服务，请在「我的」中完成连接。';
+    return '暂时无法读取存档，请检查服务状态、网络与配置后重试。';
   }
 
   Future<void> _openHistory() async {
@@ -416,7 +521,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       });
       _showSnack('已从服务器删除: ${file.fileName}');
     } catch (e) {
-      _showSnack('删除失败: $e');
+      _showSnack('删除未确认，请刷新存档并检查授权。');
     }
   }
 
@@ -454,42 +559,85 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _transferBytes(int bytes){
     if(bytes<1024)return '$bytes B';
     if(bytes<1024*1024)return '${(bytes/1024).toStringAsFixed(1)} KB';
-    return '${(bytes/(1024*1024)).toStringAsFixed(1)} MB';
+    if(bytes<1024*1024*1024)return '${(bytes/(1024*1024)).toStringAsFixed(1)} MiB';
+    return '${(bytes/(1024*1024*1024)).toStringAsFixed(2)} GiB';
   }
 
-  Widget _buildTransfers(){
-    if(_transferViews.isEmpty && _lastTransferError==null)return const SizedBox.shrink();
-    return Material(
-      color:Theme.of(context).colorScheme.surfaceContainerLow,
-      child:ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * .32),
-        child:SingleChildScrollView(
-          padding:const EdgeInsets.fromLTRB(16,8,16,8),
-          child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
-          if(_transferViews.isNotEmpty)Text('传输任务 ${_transferViews.length}/4',style:const TextStyle(fontWeight:FontWeight.w600)),
-          for(final item in _transferViews.values) Padding(
-            padding:const EdgeInsets.only(top:6),
-            child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
-              Text('${item.title} · ${item.route}',maxLines:1,overflow:TextOverflow.ellipsis),
-              LinearProgressIndicator(value:item.progress==null?null:
-                item.progress!.phase==DownloadPhase.published?1.0:
-                item.progress!.totalBytes==0?null:
-                (item.progress!.writtenBytes/item.progress!.totalBytes).clamp(0.0,1.0).toDouble()),
-              if(item.progress!=null)Text(
-                '${switch(item.progress!.phase){DownloadPhase.receiving=>"已写入暂存",DownloadPhase.verifying=>"最终完整性校验中",DownloadPhase.published=>"校验完成"}} '
-                '${_transferBytes(item.progress!.writtenBytes)} / ${_transferBytes(item.progress!.totalBytes)}'
-                '${item.progress!.resumedBytes>0?" · 续传 "+_transferBytes(item.progress!.resumedBytes):""}',
-                style:Theme.of(context).textTheme.bodySmall,
-              ),
-            ]),
+  void _completeTrackedDownload(String key, String title, DownloadReceipt receipt) {
+    if (!mounted) return;
+    setState(() {
+      _activeDownloads.remove(key);
+      _transferViews.remove(key);
+      _recentTransfers.insert(0, _CompletedDownload(title, receipt));
+      if (_recentTransfers.length > 20) _recentTransfers.removeLast();
+    });
+  }
+
+  String _phaseName(DownloadPhase phase) => switch (phase) {
+    DownloadPhase.receiving => '已写入暂存',
+    DownloadPhase.verifying => '最终完整性校验中',
+    DownloadPhase.published => '已校验并发布',
+  };
+
+  Widget _buildTransfersTab() {
+    final scheme = Theme.of(context).colorScheme;
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+      children: [
+        _sectionLabel('正在传输', '${_transferViews.length}/4 项'),
+        if (_transferViews.isEmpty)
+          _infoCard(Icons.swap_vert, '没有正在传输的文件', '打开文件时可以在这里查看实际下载进度。'),
+        for (final item in _transferViews.values)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Card(child: Padding(
+              padding: const EdgeInsets.all(15),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Row(children: [
+                  Icon(Icons.insert_drive_file_outlined, color: scheme.primary),
+                  const SizedBox(width: 10),
+                  Expanded(child: Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w600))),
+                ]),
+                const SizedBox(height: 5),
+                Text(item.route, style: Theme.of(context).textTheme.bodySmall),
+                const SizedBox(height: 12),
+                LinearProgressIndicator(
+                  value: item.progress == null || item.progress!.totalBytes == 0 ? null :
+                    (item.progress!.writtenBytes / item.progress!.totalBytes).clamp(0.0, 1.0).toDouble(),
+                  minHeight: 6, borderRadius: BorderRadius.circular(4),
+                ),
+                const SizedBox(height: 8),
+                if (item.progress != null)
+                  Text('${_phaseName(item.progress!.phase)} · ${_transferBytes(item.progress!.writtenBytes)} / ${_transferBytes(item.progress!.totalBytes)}'
+                    '${item.progress!.resumedBytes > 0 ? " · 续传 ${_transferBytes(item.progress!.resumedBytes)}" : ""}',
+                    style: Theme.of(context).textTheme.bodySmall)
+                else const Text('正在建立可信连接'),
+              ]),
+            )),
           ),
-          if(_lastTransferError!=null)Row(children:[
-            Expanded(child:Text('传输未完成：$_lastTransferError',style:TextStyle(color:Theme.of(context).colorScheme.error))),
-            IconButton(onPressed:()=>setState(()=>_lastTransferError=null),icon:const Icon(Icons.close),tooltip:'关闭提示'),
-          ]),
-        ]),
-        ),
-      ),
+        if (_lastTransferError != null)
+          Card(child: ListTile(
+            leading: Icon(Icons.error_outline, color: scheme.error),
+            title: const Text('传输未完成'),
+            subtitle: Text(_lastTransferError!),
+            trailing: IconButton(onPressed: () => setState(() => _lastTransferError = null),
+              icon: const Icon(Icons.close), tooltip: '关闭提示'),
+          )),
+        const SizedBox(height: 16),
+        _sectionLabel('本次已完成', '${_recentTransfers.length} 项'),
+        if (_recentTransfers.isEmpty)
+          _infoCard(Icons.history, '暂无已完成记录', '此处仅展示本次应用会话中通过校验的读取记录。'),
+        for (final item in _recentTransfers)
+          Padding(padding: const EdgeInsets.only(bottom: 7), child: Card(child: ListTile(
+            leading: Icon(Icons.check_circle_outline, color: scheme.primary),
+            title: Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis),
+            subtitle: Text('${_transferBytes(item.receipt.sizeBytes)} · 校验通过 · ${item.receipt.displayLabel}'),
+          ))),
+        const SizedBox(height: 8),
+        Text('暂存 → 完整性校验 → 发布到本机预览缓存。退出后，系统可能回收临时文件。',
+          style: Theme.of(context).textTheme.bodySmall),
+      ],
     );
   }
 
@@ -526,6 +674,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       );
 
       if (!mounted) return;
+      _completeTrackedDownload(key, file.fileName, usedRoute);
       previewOpened = true;
       await Navigator.push(
         context,
@@ -646,12 +795,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _pendingPair = null;
         _pendingRequestId = null;
         _pendingFingerprint = null;
+        _pcListPath = null;
         _lanFiles = const [];
       });
       if (previous != null && previous.irohNodeId != pending.irohNodeId) {
         await SecureCredentials.deletePeerToken(previous.irohNodeId);
       }
       _showSnack('可信设备配对成功');
+      if (mounted) setState(() { _tabIndex = 0; _fileSource = 0; });
       await _refreshLanFiles();
     } catch (e) {
       _showSnack('领取授权失败: $e');
@@ -663,6 +814,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _forgetPairing() async {
     final pc = _pairedPc;
     if (pc == null) return;
+    final confirmed = await showDialog<bool>(context: context, builder: (dialogContext) => AlertDialog(
+      title: const Text('解除本机配对？'),
+      content: const Text('本机会移除保存的配对信息。电脑端授权仍需在电脑上撤销，不会删除文件。'),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
+        FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('解除配对')),
+      ],
+    ));
+    if (!mounted || confirmed != true || _pairedPc?.token != pc.token) return;
     try {
       final prefs = await SharedPreferences.getInstance();
       await SecureCredentials.deletePeerToken(pc.irohNodeId);
@@ -670,6 +830,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (!mounted) return;
       setState(() {
         _pairedPc = null;
+        _pcListPath = null;
         _lanFiles = const [];
         _lanError = null;
       });
@@ -741,11 +902,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         }
       }
       throw StateError('电脑暂不可达，请检查电脑在线状态、自建中继或局域网连接');
-    } catch (e) {
+    } catch (_) {
       if (mounted && _pairedPc?.token == pc.token)
         setState(() {
           _lanFiles = const [];
-          _lanError = e.toString();
+          _lanError = "电脑暂不可达，请检查电脑是否在线、局域网或私有中继后重试。";
         });
     } finally {
       if (mounted) setState(() => _loadingLan = false);
@@ -776,6 +937,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         onProgress: (route,p) => _trackDownload(key,file.fileName,_routeLabel(route),p),
       );
       if (!mounted) return;
+      _completeTrackedDownload(key, file.fileName, usedRoute);
       previewOpened = true;
       await Navigator.push(
         context,
@@ -812,267 +974,278 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _serverUrlController.dispose();
     _tokenController.dispose();
     _relayController.dispose();
+    _searchController.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final titles = ['文件', '传输', '我的'];
+    final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('P2P 文档同步'),
+        title: Text(titles[_tabIndex]),
         actions: [
           if (_tabIndex == 0)
             IconButton(
-              icon: const Icon(Icons.refresh),
-              onPressed: _refreshCloud,
+              icon: const Icon(Icons.refresh), tooltip: '刷新文件',
+              onPressed: _refreshSelectedFiles,
             ),
-          if (_tabIndex == 1 && _pairedPc != null)
-            IconButton(
-              icon: const Icon(Icons.refresh),
-              onPressed: _refreshLanFiles,
-            ),
+          if (_tabIndex == 2)
+            IconButton(icon: const Icon(Icons.add), tooltip: '配对设备', onPressed: _scanAndPairLan),
         ],
       ),
-      body: Column(children:[
-        _buildTransfers(),
-        Expanded(child:IndexedStack(
+      body: Column(children: [
+        if (_tabIndex != 1 && (_transferViews.isNotEmpty || _lastTransferError != null))
+          Material(color: scheme.primaryContainer, child: ListTile(
+            dense: true,
+            leading: const Icon(Icons.swap_vert),
+            title: Text(_transferViews.isNotEmpty ? '正在传输 ${_transferViews.length} 项' : '有传输失败待查看'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => setState(() => _tabIndex = 1),
+          )),
+        Expanded(child: IndexedStack(
           index: _tabIndex,
-          children: [_buildCloudTab(), _buildLanTab(), _buildSettingsTab()],
+          children: [_buildFilesTab(), _buildTransfersTab(), _buildMyTab()],
         )),
       ]),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tabIndex,
-        onDestinationSelected: (idx) => setState(() => _tabIndex = idx),
+        onDestinationSelected: (idx) {
+          setState(() => _tabIndex = idx);
+          if (idx == 0 && _fileSource == 0 && _pairedPc != null && _pcListPath == null && !_loadingLan) {
+            unawaited(_refreshLanFiles());
+          }
+        },
         destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.cloud_done_outlined),
-            label: '文档库',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.qr_code_scanner),
-            label: '电脑文件',
-          ),
-          NavigationDestination(icon: Icon(Icons.settings), label: '设置'),
+          NavigationDestination(icon: Icon(Icons.folder_outlined), selectedIcon: Icon(Icons.folder), label: '文件'),
+          NavigationDestination(icon: Icon(Icons.swap_vert), label: '传输'),
+          NavigationDestination(icon: Icon(Icons.devices_outlined), label: '我的'),
         ],
       ),
     );
   }
 
-  Widget _buildCloudTab() {
-    final quota = _quota;
-    final barColor = quota == null
-        ? Colors.blue
-        : quota.isFull
-        ? Colors.red
-        : quota.warningReached
-        ? Colors.amber
-        : Colors.green;
+  Widget _sectionLabel(String title, [String? detail]) => Padding(
+    padding: const EdgeInsets.fromLTRB(1, 6, 1, 10),
+    child: Row(children: [
+      Expanded(child: Text(title, style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600))),
+      if (detail != null) Text(detail, style: Theme.of(context).textTheme.bodySmall),
+    ]),
+  );
 
-    return RefreshIndicator(
-      onRefresh: _refreshCloud,
-      child: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Icon(
-                        _onlinePc != null ? Icons.computer : Icons.cloud_queue,
-                        color: _onlinePc != null ? Colors.green : Colors.grey,
-                        size: 20,
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          _onlinePc != null
-                              ? '电脑在线 (${_onlinePc!.deviceId}) · 优先走 P2P'
-                              : _onlinePeers.isNotEmpty
-                              ? '未匹配到唯一电脑 · 从服务器存档下载'
-                              : '电脑离线 · 从 10GB 服务器存档下载',
-                          style: const TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  if (quota != null) ...[
-                    LinearProgressIndicator(
-                      value: quota.ratio,
-                      color: barColor,
-                      minHeight: 8,
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      '服务器空间: ${(quota.usedBytes / (1024 * 1024)).toStringAsFixed(2)} MB / ${(quota.limitBytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB'
-                      '${quota.isFull
-                          ? '（已满）'
-                          : quota.warningReached
-                          ? '（超过 90%）'
-                          : ''}',
-                      style: TextStyle(fontSize: 12, color: barColor),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-          if (_archiveSession?.canHistoryRead == true)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: OutlinedButton.icon(
-                onPressed: _openHistory,
-                icon: const Icon(Icons.history),
-                label: const Text('历史版本与回收站'),
-              ),
-            ),
-          if (_cloudError != null)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 12),
-              child: Text(
-                '连接服务器失败: $_cloudError',
-                style: const TextStyle(color: Colors.red),
-              ),
-            ),
-          if (_loadingCloud && _cloudFiles.isEmpty)
-            const Padding(
-              padding: EdgeInsets.all(32),
-              child: Center(child: CircularProgressIndicator()),
-            ),
-          if (!_loadingCloud && _cloudFiles.isEmpty && _cloudError == null)
-            const Padding(
-              padding: EdgeInsets.all(32),
-              child: Center(child: Text('服务器暂无存档文档')),
-            ),
-          for (final file in _cloudFiles)
-            Card(
-              child: ListTile(
-                leading: const Icon(Icons.insert_drive_file_outlined),
-                title: Text(file.fileName),
-                subtitle: Text('${file.relativePath} · ${file.formattedSize}'),
-                trailing: IconButton(
-                  icon: const Icon(Icons.delete_outline, color: Colors.red),
-                  onPressed: _archiveSession?.canDelete == true
-                      ? () => _deleteCloudFile(file)
-                      : null,
-                ),
-                onTap: () => _openCloudFile(file),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildLanTab() {
-    final pc = _pairedPc;
-    return ListView(
+  Widget _infoCard(IconData icon, String title, String subtitle, {Widget? action}) {
+    final scheme = Theme.of(context).colorScheme;
+    return Card(child: Padding(
       padding: const EdgeInsets.all(16),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Icon(icon, color: scheme.primary),
+          const SizedBox(width: 12),
+          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
+            const SizedBox(height: 4),
+            Text(subtitle, style: Theme.of(context).textTheme.bodySmall),
+          ])),
+        ]),
+        if (action != null) ...[const SizedBox(height: 12), action],
+      ]),
+    ));
+  }
+
+  Future<void> _refreshSelectedFiles() async {
+    if (_fileSource == 0) {
+      if (_pairedPc != null) await _refreshLanFiles();
+    } else if (_configuredArchive != null) {
+      await _refreshCloud();
+    }
+  }
+
+  void _selectSource(int index) {
+    if (_fileSource == index) return;
+    setState(() => _fileSource = index);
+    unawaited(_refreshSelectedFiles());
+  }
+
+  void _openMy({bool advanced = false}) {
+    setState(() {
+      _tabIndex = 2;
+      if (advanced) _advancedOpen = true;
+    });
+  }
+
+  Widget _buildFilesTab() {
+    final pc = _pairedPc;
+    final archive = _fileSource == 1;
+    final loading = archive ? _loadingCloud : _loadingLan;
+    final error = archive ? _cloudError : _lanError;
+    final source = archive ? _cloudFiles : _lanFiles;
+    final query = _searchController.text.trim().toLowerCase();
+    final files = query.isEmpty ? source : source.where((file) => file.relativePath.toLowerCase().contains(query)).toList();
+    final scheme = Theme.of(context).colorScheme;
+    final hasAccess = archive ? _verifiedArchive != null : pc != null && _pcListPath != null;
+    final headers = <Widget>[
+      SegmentedButton<int>(
+        segments: const [
+          ButtonSegment(value: 0, label: Text('电脑文件'), icon: Icon(Icons.computer)),
+          ButtonSegment(value: 1, label: Text('服务器存档'), icon: Icon(Icons.cloud_outlined)),
+        ],
+        showSelectedIcon: false,
+        selected: {_fileSource}, onSelectionChanged: (value) => _selectSource(value.first),
+      ),
+      const SizedBox(height: 12),
+      if (!_archiveLoaded)
+        _infoCard(Icons.hourglass_empty, '正在读取配置', '正在初始化本机身份和访问设置。')
+      else if (!archive && pc == null)
+        _infoCard(Icons.devices, '尚未配对电脑', '首次请在同一局域网，在电脑生成二维码并确认只读授权。',
+          action: FilledButton.icon(onPressed: () => _openMy(), icon: const Icon(Icons.qr_code_scanner), label: const Text('前往配对')))
+      else if (archive && _configuredArchive == null)
+        _infoCard(Icons.cloud_off_outlined, '尚未连接存档服务', _cloudError ?? '局域网电脑文件可以独立访问。需要存档时，使用电脑签发的设备凭据。',
+          action: OutlinedButton(onPressed: () => _openMy(advanced: true), child: const Text('连接存档服务')))
+      else
+        _infoCard(archive ? Icons.cloud_outlined : Icons.computer,
+          archive ? '服务器存档' : pc!.deviceName,
+          loading ? '正在读取文件列表' : hasAccess ?
+            (archive ? '设备读取授权已验证' : '只读授权 · 最近一次列表读取成功') :
+            '尚未取得文件列表，请检查连接',
+          action: !archive && _pcListPath != null ? Text('最近一次读取路径：$_pcListPath',
+            style: Theme.of(context).textTheme.bodySmall) : null),
+      if (archive && _quota != null) ...[
+        const SizedBox(height: 10),
+        Card(child: Padding(padding: const EdgeInsets.all(14), child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('存档空间 ${_transferBytes(_quota!.usedBytes)} / ${_transferBytes(_quota!.limitBytes)}'),
+            const SizedBox(height: 7),
+            LinearProgressIndicator(value: _quota!.ratio, minHeight: 6,
+              borderRadius: BorderRadius.circular(4),
+              color: _quota!.isFull ? scheme.error : _quota!.warningReached ? Colors.amber.shade800 : scheme.primary),
+            if (_quota!.warningReached) Text(_quota!.isFull ? '空间已满' : '空间使用超过 90%'),
+          ],
+        ))),
+      ],
+      const SizedBox(height: 12),
+      if (error != null && (archive ? _configuredArchive != null : pc != null))
+        _infoCard(Icons.error_outline, '无法读取文件', error,
+          action: OutlinedButton.icon(onPressed: _refreshSelectedFiles, icon: const Icon(Icons.refresh), label: const Text('重试'))),
+      if (loading) const LinearProgressIndicator(),
+      if (hasAccess || source.isNotEmpty) ...[
+        TextField(controller: _searchController, onChanged: (_) => setState(() {}),
+          decoration: InputDecoration(prefixIcon: const Icon(Icons.search), hintText: '搜索文件名称或路径',
+            suffixIcon: query.isEmpty ? null : IconButton(icon: const Icon(Icons.clear), tooltip: '清除搜索',
+              onPressed: () => setState(() => _searchController.clear())))),
+        const SizedBox(height: 12),
+        _sectionLabel('文件', '${files.length} 项'),
+        if (!loading && files.isEmpty)
+          _infoCard(Icons.folder_open, query.isEmpty ? '当前没有文件' : '没有匹配文件',
+            query.isEmpty ? '文件夹为空或尚无存档。' : '换一个关键词试试。'),
+      ],
+      if (archive && _archiveSession?.canHistoryRead == true)
+        Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: OutlinedButton.icon(
+          onPressed: _openHistory, icon: const Icon(Icons.history), label: const Text('历史版本与回收站'),
+        )),
+    ];
+    return RefreshIndicator(
+      onRefresh: _refreshSelectedFiles,
+      child: ListView.builder(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+        itemCount: headers.length + files.length,
+        itemBuilder: (context, index) {
+          if (index < headers.length) return headers[index];
+          final file = files[index - headers.length];
+          final key = '${archive ? "cloud" : "lan"}:${file.relativePath}';
+          return ColoredBox(color: scheme.surface, child: Column(children: [
+            ListTile(
+              leading: Icon(file.isDir ? Icons.folder_outlined : Icons.insert_drive_file_outlined, color: scheme.primary),
+              title: Text(file.fileName, maxLines: 2, overflow: TextOverflow.ellipsis),
+              subtitle: Text(file.relativePath == file.fileName ? file.formattedSize : '${file.relativePath} · ${file.formattedSize}',
+                maxLines: 2, overflow: TextOverflow.ellipsis),
+              trailing: archive && _archiveSession?.canDelete == true ?
+                PopupMenuButton<String>(tooltip: '文件操作', onSelected: (value) { if (value == 'delete') unawaited(_deleteCloudFile(file)); },
+                  itemBuilder: (_) => const [PopupMenuItem(value: 'delete', child: Text('移入服务器回收站'))]) :
+                Icon(_activeDownloads.contains(key) ? Icons.hourglass_top : Icons.chevron_right),
+              onTap: !hasAccess || file.isDir || _activeDownloads.contains(key) ? null :
+                () { if (archive) { unawaited(_openCloudFile(file)); } else { unawaited(_openLanFile(file)); } },
+            ),
+            Divider(height: 1, color: scheme.outlineVariant),
+          ]));
+        },
+      ),
+    );
+  }
+
+  Widget _buildMyTab() {
+    final pc = _pairedPc;
+    final scheme = Theme.of(context).colorScheme;
+    return ListView(
+      key: const ValueKey("my-settings"),
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
       children: [
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  pc == null ? '未配对电脑（首次请在同一局域网扫码）' : '已配对: ${pc.deviceName}',
-                  style: const TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                if (pc != null)
-                  Text(
-                    '局域网地址: ${pc.lanAddrs.join(', ')}\nNodeId: ${pc.irohNodeId.substring(0, pc.irohNodeId.length > 20 ? 20 : pc.irohNodeId.length)}...',
-                    style: const TextStyle(fontSize: 12, color: Colors.grey),
-                  ),
-                if (_pendingPair != null)
-                  SelectableText('待审批设备指纹：${_pendingFingerprint ?? ""}'),
-                if (pc != null)
-                  const Text(
-                    '只读授权：文件回传待安全写入能力验证后开放',
-                    style: TextStyle(color: Colors.grey, fontSize: 12),
-                  ),
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    FilledButton.icon(
-                      icon: const Icon(Icons.qr_code_scanner),
-                      label: Text(pc == null ? '扫码配对电脑' : '重新扫码'),
-                      onPressed: _scanAndPairLan,
-                    ),
-                    if (pc != null)
-                      OutlinedButton(
-                        onPressed: _forgetPairing,
-                        child: const Text('解除本机配对'),
-                      ),
-                    if (_pendingPair != null)
-                      FilledButton(
-                        onPressed: _claimingPair ? null : _claimPairing,
-                        child: Text(_claimingPair ? '正在领取...' : '电脑已批准，领取授权'),
-                      ),
-                    if (_pendingPair != null)
-                      OutlinedButton(
-                        onPressed: _claimingPair
-                            ? null
-                            : () => setState(() {
-                                _pendingPair = null;
-                                _pendingRequestId = null;
-                                _pendingFingerprint = null;
-                              }),
-                        child: const Text('取消申请'),
-                      ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-        if (_lanError != null)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 12),
-            child: Text(
-              'P2P 错误: $_lanError',
-              style: const TextStyle(color: Colors.red),
-            ),
-          ),
-        if (_loadingLan)
-          const Padding(
-            padding: EdgeInsets.all(24),
-            child: Center(child: CircularProgressIndicator()),
-          ),
-        if (_pcListPath != null && pc != null)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            child: Text('最近访问：${_pcListPath!}'),
-          ),
-        for (final file in _lanFiles)
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.folder_shared_outlined),
-              title: Text(file.fileName),
-              subtitle: Text('${file.relativePath} · ${file.formattedSize}'),
-              trailing: const Icon(Icons.download),
-              onTap: () => _openLanFile(file),
-            ),
-          ),
+        _sectionLabel('已配对设备'),
+        _infoCard(Icons.computer, pc == null ? '尚未配对电脑' : pc.deviceName,
+          pc == null ? '在电脑生成邀请，扫码后由电脑确认身份。' :
+            (_onlinePc != null ? '已保存可信配对 · 最近心跳在线 · 只读' : '已保存可信配对 · 只读权限'),
+          action: Wrap(spacing: 8, runSpacing: 8, children: [
+            FilledButton.icon(onPressed: _scanAndPairLan, icon: const Icon(Icons.qr_code_scanner),
+              label: Text(pc == null ? '扫码配对' : '重新配对')),
+            if (pc != null) OutlinedButton(onPressed: _forgetPairing, child: const Text('解除本机配对')),
+            if (_pendingPair != null) FilledButton(onPressed: _claimingPair ? null : _claimPairing,
+              child: Text(_claimingPair ? '正在领取授权' : '电脑已批准，领取授权')),
+            if (_pendingPair != null) OutlinedButton(onPressed: _claimingPair ? null : () => setState(() {
+              _pendingPair = null; _pendingRequestId = null; _pendingFingerprint = null;
+            }), child: const Text('取消申请')),
+          ])),
+        if (_pendingPair != null) ...[
+          const SizedBox(height: 8),
+          _infoCard(Icons.shield_outlined, '请在电脑核对设备指纹',
+            _pendingFingerprint ?? '等待安全配对信息'),
+        ],
+        if (pc != null)
+          ExpansionTile(title: const Text('配对详情'), children: [
+            Padding(padding: const EdgeInsets.all(12), child: SelectableText(
+              '局域网地址：${pc.lanAddrs.join(", ")}\n设备公钥：${pc.irohNodeId}')),
+          ]),
+        const SizedBox(height: 14),
+        _sectionLabel('存档与授权'),
+        Card(child: Column(children: [
+          ListTile(leading: Icon(Icons.cloud_outlined, color: scheme.primary),
+            title: Text(_verifiedArchive != null ? '存档服务已验证' : '存档服务'),
+            subtitle: Text(_verifiedArchive != null ? '独立设备凭据 · 读取授权' : '可选配置，不影响局域网访问'),
+            trailing: const Icon(Icons.chevron_right), onTap: () => setState(() => _advancedOpen = true)),
+          const Divider(height: 1),
+          ListTile(leading: const Icon(Icons.history), title: const Text('历史版本与回收站'),
+            subtitle: Text(_archiveSession?.canHistoryRead == true ? '已获得独立历史读取权限' : '需要电脑端独立授权'),
+            trailing: const Icon(Icons.chevron_right), onTap: _archiveSession?.canHistoryRead == true ? _openHistory : null),
+        ])),
+        const SizedBox(height: 16),
+        _sectionLabel('偏好与设置'),
+        Card(child: ListTile(leading: const Icon(Icons.contrast), title: const Text('外观'),
+          trailing: DropdownButton<ThemeMode>(
+            value: widget.themeMode, onChanged: widget.onThemeChanged == null ? null : (value) { if (value != null) widget.onThemeChanged!(value); },
+            items: const [
+              DropdownMenuItem(value: ThemeMode.system, child: Text('跟随系统')),
+              DropdownMenuItem(value: ThemeMode.light, child: Text('浅色')),
+              DropdownMenuItem(value: ThemeMode.dark, child: Text('深色')),
+            ],
+          ))),
+        const SizedBox(height: 10),
+        Card(child: ListTile(
+          leading: const Icon(Icons.settings_outlined),
+          title: const Text('高级连接设置'),
+          subtitle: const Text('可选：存档服务、独立设备凭据与私有中继'),
+          trailing: Icon(_advancedOpen ? Icons.expand_less : Icons.expand_more),
+          onTap: () => setState(() => _advancedOpen = !_advancedOpen),
+        )),
+        if (_advancedOpen) ...[
+          const SizedBox(height: 10),
+          ..._buildAdvancedSettings(),
+        ],
       ],
     );
   }
 
-  Widget _buildSettingsTab() {
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
+  List<Widget> _buildAdvancedSettings() {
+    return [
         Card(
           child: Padding(
             padding: const EdgeInsets.all(16),
@@ -1101,8 +1274,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   onChanged: (_) => _archiveDraftChanged(urlChanged: false),
                   obscureText: true,
                   decoration: const InputDecoration(
-                    labelText: '独立设备访问 Token',
-                    helperText: '请在电脑端签发独立读取凭据，不能使用管理员 Token',
+                    labelText: '独立设备访问凭据',
+                    helperText: '请在电脑端签发独立读取凭据，不可使用管理员凭据',
                     border: OutlineInputBorder(),
                   ),
                 ),
@@ -1162,7 +1335,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       : '已配置自建中继',
                 ),
                 if (_localNodeId != null)
-                  SelectableText('设备公钥 ID（白名单）: $_localNodeId'),
+                  ExpansionTile(title: const Text('设备公钥（白名单）'), children: [SelectableText(_localNodeId!)]),
               ],
             ),
           ),
@@ -1172,13 +1345,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           child: ListTile(
             leading: Icon(
               _rustVersion != null ? Icons.verified : Icons.warning_amber,
-              color: _rustVersion != null ? Colors.green : Colors.orange,
+              color: _rustVersion != null ? Theme.of(context).colorScheme.primary : Theme.of(context).colorScheme.error,
             ),
-            title: const Text('Rust Core (iroh P2P) 状态'),
-            subtitle: Text(_rustVersion ?? '未加载 libmobile_core.so'),
+            title: const Text('设备安全组件'),
+            subtitle: Text(_rustVersion ?? '设备安全组件未就绪'),
           ),
         ),
-      ],
-    );
+    ];
   }
 }
