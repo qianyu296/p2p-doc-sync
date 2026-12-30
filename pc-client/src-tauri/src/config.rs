@@ -1,8 +1,21 @@
+use crate::identity::{identity_directory, protect_bytes, unprotect_bytes};
+use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
-use std::{net::IpAddr, path::PathBuf};
 use shared_core::protocol::is_valid_access_token;
+use std::{
+    fs,
+    io::{Read, Write},
+    net::IpAddr,
+    path::{Path, PathBuf},
+};
 
-#[derive(Clone, Serialize, Deserialize)]
+const CONFIG_VERSION: u32 = 1;
+const CONFIG_MAX_BYTES: u64 = 64 * 1024;
+const ARCHIVE_PURPOSE: &str = "p2p-doc-sync/archive-admin/v1";
+
+/// Runtime only. The administrator credential never serializes through
+/// a generic config or frontend IPC response.
+#[derive(Clone)]
 pub struct PcConfig {
     pub shared_dir: Option<String>,
     pub server_url: String,
@@ -24,50 +37,167 @@ impl Default for PcConfig {
     }
 }
 
-pub fn config_file_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("p2p-doc-sync").join("config.json")
+#[derive(Serialize, Deserialize)]
+struct StoredConfig {
+    #[serde(default)]
+    version: Option<u32>,
+    shared_dir: Option<String>,
+    server_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth_token: Option<String>, // read-only migration from old format
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive_token_dpapi: Option<Vec<u8>>,
+    autostart_enabled: bool,
+    device_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProtectedArchive {
+    purpose: String,
+    server_url: String,
+    auth_token: String,
+}
+
+fn config_file_path() -> Result<PathBuf> {
+    Ok(identity_directory()?.join("config.json"))
 }
 
 pub fn load_config() -> PcConfig {
-    let path = config_file_path();
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return PcConfig::default();
-    };
-    let mut cfg: PcConfig = serde_json::from_str(&raw).unwrap_or_default();
-    // Migration is fail-closed: do not silently reuse old weak credentials or
-    // redirect a credential configured for a different origin to localhost.
-    if !is_valid_access_token(&cfg.auth_token) {
-        cfg.auth_token.clear();
+    match config_file_path().and_then(|path| load_at(&path)) {
+        Ok(cfg) => cfg,
+        Err(_) => {
+            tracing::warn!("desktop configuration unavailable; reconfiguration required");
+            PcConfig::default()
+        }
     }
+}
+
+fn load_at(path: &Path) -> Result<PcConfig> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PcConfig::default()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut raw = Vec::new();
+    file.take(CONFIG_MAX_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > CONFIG_MAX_BYTES {
+        bail!("desktop configuration oversized");
+    }
+    let disk: StoredConfig = serde_json::from_slice(&raw)?;
+    let mut cfg = PcConfig {
+        shared_dir: disk.shared_dir,
+        server_url: disk.server_url,
+        auth_token: String::new(),
+        autostart_enabled: disk.autostart_enabled,
+        device_id: disk.device_id,
+    };
     if validate_archive_url(&cfg.server_url).is_err() {
         cfg.server_url.clear();
     }
-    cfg
+    match disk.version {
+        Some(CONFIG_VERSION) => {
+            // The protected payload binds the token to its exact origin and
+            // purpose. A missing/corrupt/mismatched blob never uses legacy data.
+            if let Some(encrypted) = disk.archive_token_dpapi {
+                let decrypted = unprotect_bytes(&encrypted)
+                    .and_then(|bytes| Ok(serde_json::from_slice::<ProtectedArchive>(&bytes)?));
+                if let Ok(record) = decrypted {
+                    if record.purpose == ARCHIVE_PURPOSE
+                        && record.server_url == cfg.server_url
+                        && validate_archive_settings(&record.server_url, &record.auth_token).is_ok()
+                    {
+                        cfg.auth_token = record.auth_token;
+                    }
+                }
+            }
+            if disk.auth_token.is_some() {
+                // Never retain a plaintext token alongside the protected one.
+                if save_at(path, &cfg).is_err() {
+                    cfg.auth_token.clear();
+                    tracing::warn!("desktop credential migration failed; archive access disabled");
+                }
+            }
+        }
+        None => {
+            // Only the unversioned legacy file can migrate. First durably write
+            // the encrypted configuration, then allow its credential in RAM.
+            if disk.archive_token_dpapi.is_none() {
+                if let Some(token) = disk.auth_token {
+                    if validate_archive_settings(&cfg.server_url, &token).is_ok() {
+                        cfg.auth_token = token;
+                    }
+                }
+            }
+            if save_at(path, &cfg).is_err() {
+                cfg.auth_token.clear();
+                tracing::warn!("desktop credential migration failed; archive access disabled");
+            }
+        }
+        Some(_) => bail!("unsupported desktop configuration version"),
+    }
+    Ok(cfg)
 }
 
-pub fn save_config(cfg: &PcConfig) -> anyhow::Result<()> {
-    let path = config_file_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+fn save_at(path: &Path, cfg: &PcConfig) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("desktop configuration path invalid"))?;
+    fs::create_dir_all(parent)?;
+    let protected = if cfg.auth_token.is_empty() {
+        None
+    } else {
+        validate_archive_settings(&cfg.server_url, &cfg.auth_token).map_err(|e| anyhow!(e))?;
+        let record = ProtectedArchive {
+            purpose: ARCHIVE_PURPOSE.into(),
+            server_url: cfg.server_url.clone(),
+            auth_token: cfg.auth_token.clone(),
+        };
+        let plain = serde_json::to_vec(&record)?;
+        Some(protect_bytes(&plain)?)
+    };
+    let disk = StoredConfig {
+        version: Some(CONFIG_VERSION),
+        shared_dir: cfg.shared_dir.clone(),
+        server_url: cfg.server_url.clone(),
+        auth_token: None,
+        archive_token_dpapi: protected,
+        autostart_enabled: cfg.autostart_enabled,
+        device_id: cfg.device_id.clone(),
+    };
+    let bytes = serde_json::to_vec_pretty(&disk)?;
+    if bytes.len() as u64 > CONFIG_MAX_BYTES {
+        bail!("desktop configuration oversized");
     }
-    let json = serde_json::to_string_pretty(cfg)?;
-    std::fs::write(path, json)?;
+    let mut stage = tempfile::NamedTempFile::new_in(parent)?;
+    stage.write_all(&bytes)?;
+    stage.as_file().sync_all()?;
+    stage.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 
+pub fn save_config(cfg: &PcConfig) -> Result<()> {
+    save_at(&config_file_path()?, cfg)
+}
+
 pub fn validate_archive_url(value: &str) -> Result<(), String> {
-    let url = reqwest::Url::parse(value)
-        .map_err(|_| "请填写有效的服务器 URL".to_string())?;
-    if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some()
-        || url.query().is_some() || url.fragment().is_some() {
+    let url = reqwest::Url::parse(value).map_err(|_| "请填写有效的服务器 URL".to_string())?;
+    if url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return Err("服务器 URL 不能包含凭据、查询参数或片段".to_string());
     }
-    let loopback = url.host_str().and_then(|host|
-        host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok()
-    ).is_some_and(|ip| ip.is_loopback());
+    let loopback = url
+        .host_str()
+        .and_then(|host| {
+            host.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+                .ok()
+        })
+        .is_some_and(|ip| ip.is_loopback());
     if url.scheme() == "https" || (url.scheme() == "http" && loopback) {
         Ok(())
     } else {
@@ -95,10 +225,21 @@ mod tests {
     use super::*;
     #[test]
     fn remote_archive_requires_https() {
-        for good in ["http://127.0.0.1:8080", "http://[::1]:8080", "https://archive.example.test"] {
+        for good in [
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "https://archive.example.test",
+        ] {
             assert!(validate_archive_url(good).is_ok());
         }
-        for bad in ["http://192.168.1.6:8080", "http://example.test", "http://localhost:8080", "https://user:password@example.test", "https://archive.example.test/?token=secret", "file:///tmp"] {
+        for bad in [
+            "http://192.168.1.6:8080",
+            "http://example.test",
+            "http://localhost:8080",
+            "https://user:password@example.test",
+            "https://archive.example.test/?token=secret",
+            "file:///tmp",
+        ] {
             assert!(validate_archive_url(bad).is_err());
         }
     }
@@ -107,5 +248,50 @@ mod tests {
         let cfg = PcConfig::default();
         assert!(cfg.auth_token.is_empty());
         assert!(validate_archive_settings(&cfg.server_url, &cfg.auth_token).is_err());
+    }
+
+    const TOKEN: &str = "a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3";
+    #[test]
+    fn legacy_desktop_token_is_migrated_to_bound_dpapi_without_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "server_url": "https://archive.example.test", "auth_token": TOKEN,
+                "shared_dir": "documents", "autostart_enabled": true, "device_id": "fixture"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let loaded = load_at(&path).unwrap();
+        assert_eq!(loaded.auth_token, TOKEN);
+        assert_eq!(loaded.shared_dir.as_deref(), Some("documents"));
+        let stored = fs::read_to_string(&path).unwrap();
+        assert!(!stored.contains(TOKEN));
+        assert!(!stored.contains("\"auth_token\""));
+        assert!(stored.contains("archive_token_dpapi"));
+        assert_eq!(load_at(&path).unwrap().auth_token, TOKEN);
+        let mut edited: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        edited["server_url"] = serde_json::json!("https://different.example.test");
+        fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
+        assert!(load_at(&path).unwrap().auth_token.is_empty());
+    }
+    #[test]
+    fn malformed_protected_config_cannot_fall_back_to_legacy_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1, "server_url": "https://archive.example.test", "auth_token": TOKEN,
+                "archive_token_dpapi": [1,2,3], "shared_dir": null,
+                "autostart_enabled": false, "device_id": "fixture"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(load_at(&path).unwrap().auth_token.is_empty());
+        assert!(!fs::read_to_string(&path).unwrap().contains(TOKEN));
     }
 }

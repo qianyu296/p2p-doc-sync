@@ -43,11 +43,25 @@ struct CleanupSettings {
     retention_days: i64,
 }
 
+#[derive(Serialize)]
+struct PcConfigView {
+    shared_dir: Option<String>,
+    server_url: String,
+    has_archive_token: bool,
+    autostart_enabled: bool,
+    device_id: String,
+}
+
 #[tauri::command]
-async fn get_config(state: tauri::State<'_, Arc<PcState>>) -> Result<PcConfig, String> {
-    let mut cfg = state.config.read().await.clone();
-    cfg.autostart_enabled = autostart::is_autostart_enabled();
-    Ok(cfg)
+async fn get_config(state: tauri::State<'_, Arc<PcState>>) -> Result<PcConfigView, String> {
+    let cfg = state.config.read().await;
+    Ok(PcConfigView {
+        shared_dir: cfg.shared_dir.clone(),
+        server_url: cfg.server_url.clone(),
+        has_archive_token: !cfg.auth_token.is_empty(),
+        autostart_enabled: autostart::is_autostart_enabled(),
+        device_id: cfg.device_id.clone(),
+    })
 }
 
 #[tauri::command]
@@ -56,15 +70,39 @@ async fn save_server_settings(
     auth_token: String,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<(), String> {
-    validate_archive_settings(&server_url, &auth_token)?;
-    {
-        let mut cfg = state.config.write().await;
-        let mut next = cfg.clone();
-        next.server_url = server_url;
-        next.auth_token = auth_token.clone();
-        save_config(&next).map_err(|e| e.to_string())?;
-        *cfg = next;
+    // An empty password field is a request to retain the existing token at
+    // the exact current URL, never a request to send it to another origin.
+    let snapshot = state.config.read().await.clone();
+    let token = if auth_token.is_empty() && server_url == snapshot.server_url {
+        snapshot.auth_token.clone()
+    } else {
+        auth_token
+    };
+    validate_archive_settings(&server_url, &token)?;
+    let response = archive_client()
+        .map_err(|e| e.to_string())?
+        .get(format!("{}/api/session", server_url.trim_end_matches('/')))
+        .bearer_auth(&token)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
     }
+    let session: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
+    if session.get("admin").and_then(|v| v.as_bool()) != Some(true) {
+        return Err("电脑需使用归档服务器管理员 Token，手机使用独立设备 Token".into());
+    }
+    let mut cfg = state.config.write().await;
+    if cfg.server_url != snapshot.server_url || cfg.auth_token != snapshot.auth_token {
+        return Err("服务器配置已变化，请重新保存".into());
+    }
+    let mut next = cfg.clone();
+    next.server_url = server_url;
+    next.auth_token = token;
+    save_config(&next).map_err(|_| "安全凭据保存失败，现有配置未更改".to_string())?;
+    *cfg = next;
     Ok(())
 }
 

@@ -118,9 +118,17 @@ impl Drop for BlobOutput {
 }
 
 fn protect(key: &[u8; 32]) -> Result<Vec<u8>> {
-    let mut input = *key;
+    protect_bytes(key)
+}
+
+/// Current-user DPAPI for other small typed credentials as well as identity.
+pub(crate) fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>> {
+    if plaintext.is_empty() || plaintext.len() > 4096 {
+        bail!("invalid protected payload size");
+    }
+    let mut input = plaintext.to_vec();
     let blob = CRYPT_INTEGER_BLOB {
-        cbData: 32,
+        cbData: u32::try_from(input.len())?,
         pbData: input.as_mut_ptr(),
     };
     let mut output = BlobOutput::new();
@@ -144,6 +152,15 @@ fn protect(key: &[u8; 32]) -> Result<Vec<u8>> {
 }
 
 fn unprotect(encrypted: &[u8]) -> Result<[u8; 32]> {
+    unprotect_bytes(encrypted)?
+        .try_into()
+        .map_err(|_| anyhow!("Protected identity is malformed"))
+}
+
+pub(crate) fn unprotect_bytes(encrypted: &[u8]) -> Result<Vec<u8>> {
+    if encrypted.is_empty() || encrypted.len() as u64 > MAX_BLOB {
+        bail!("invalid protected blob size");
+    }
     let mut input = encrypted.to_vec();
     let blob = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(input.len())?,
@@ -165,10 +182,11 @@ fn unprotect(encrypted: &[u8]) -> Result<[u8; 32]> {
     if ok == 0 {
         return Err(std::io::Error::last_os_error()).context("DPAPI unprotect failed");
     }
-    output
-        .bytes()?
-        .try_into()
-        .map_err(|_| anyhow!("Protected identity is malformed"))
+    let bytes = output.bytes()?;
+    if bytes.len() > 4096 {
+        bail!("invalid protected payload size");
+    }
+    Ok(bytes.to_vec())
 }
 
 #[cfg(test)]
