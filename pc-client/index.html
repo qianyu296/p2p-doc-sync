@@ -133,6 +133,18 @@
     <div id="archiveDeviceList"></div>
   </div>
 
+  <div class="card">
+    <h3>8. 自建中继（高级设置）</h3>
+    <p class="status">局域网直接访问无需配置中继；异地互联使用自己部署的服务器，不连接公共中继。</p>
+    <div class="row" style="margin-top:10px;">
+      <input id="relayUrl" type="text" placeholder="https://relay.example.com（留空关闭）" />
+      <button id="saveRelayBtn">保存中继设置</button>
+      <button id="refreshRelayBtn" class="secondary">查看连接状态</button>
+    </div>
+    <p id="relayStatus" class="status">中继关闭或等待配置</p>
+    <p id="localNodeId" class="status"></p>
+  </div>
+
   <script type="module" src="/src/main.js"></script>
 </body>
 </html>
