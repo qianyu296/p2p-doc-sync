@@ -2136,6 +2136,23 @@ mod tests {
     #[tokio::test]
     #[ignore = "actual UDP desktop restart and port collision lab"]
     async fn real_desktop_stable_lan_port_and_collision_fallback() {
+        // Endpoint shutdown can finish before the OS releases its UDP socket.
+        // Wait for actual exclusive binding, never skip a collision assertion.
+        async fn occupy_after_close(port: u16) -> std::net::UdpSocket {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)) {
+                    Ok(socket) => return socket,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::AddrInUse
+                            && tokio::time::Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(e) => panic!("desktop UDP port was not released: {e}"),
+                }
+            }
+        }
         let bytes = [191u8; 32];
         let id = SecretKey::from_bytes(&bytes).public();
         let preferred = stable_desktop_port(id);
@@ -2180,6 +2197,7 @@ mod tests {
         task.abort();
         let _ = task.await;
         drop(pc);
+        drop(occupy_after_close(preferred).await);
         let restarted = Arc::new(
             TrustedP2pNode::bind_desktop_from_bytes(&bytes, None)
                 .await
@@ -2228,8 +2246,7 @@ mod tests {
         task.abort();
         let _ = task.await;
         drop(restarted);
-        let _occupied =
-            std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, preferred)).unwrap();
+        let _occupied = occupy_after_close(preferred).await;
         let fallback = TrustedP2pNode::bind_desktop_from_bytes(&bytes, None)
             .await
             .unwrap();
