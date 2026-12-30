@@ -528,7 +528,12 @@ struct ArchivePermissions {
     read: bool,
     upload: bool,
     delete: bool,
+    #[serde(default, skip_serializing_if = "disabled_permission")]
+    history_read: bool,
+    #[serde(default, skip_serializing_if = "disabled_permission")]
+    history_restore: bool,
 }
+fn disabled_permission(value: &bool) -> bool { !*value }
 
 #[derive(Serialize, Deserialize)]
 struct ArchiveDevice {
