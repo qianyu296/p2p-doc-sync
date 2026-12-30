@@ -19,6 +19,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Targeted shared core and server unit tests
-        run: cargo test --locked -p shared-core -p archive-server
+        run: cargo test --locked -p shared-core -p archive-server -p mobile-core
       - name: Real isolated P2P loopback transport test
         run: cargo test --locked -p shared-core trusted_p2p::tests::real_local_quic_pair_read_and_revoke -- --ignored --nocapture
