@@ -172,3 +172,38 @@ jobs:
           name: field-offset-resolution
           path: review/
           if-no-files-found: warn
+  target-dependency-paths:
+    name: Classify advisory exposure per shipped target (no build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve normal/build dependency trees for actual targets
+        run: |
+          set -euo pipefail
+          mkdir -p review
+          printf '%s\n' "$GITHUB_SHA" > review/commit.txt
+          sha256sum Cargo.lock > review/Cargo.lock.sha256
+          for pair in 'archive-server:x86_64-unknown-linux-gnu' 'archive-server:x86_64-pc-windows-msvc' 'pc-client:x86_64-pc-windows-msvc' 'mobile-core:aarch64-linux-android' 'mobile-core:x86_64-linux-android'; do
+            package="${pair%%:*}"
+            target="${pair#*:}"
+            out="review/$package-$target.txt"
+            cargo tree --locked -p "$package" --target "$target" --edges normal,build --prefix none --format '{p}' > "$out"
+            test -s "$out"
+            echo "$package / $target"
+            for name in chrono paste field-offset; do
+              if grep -E "^$name v" "$out" | sort -u; then
+                echo "  PRESENT: $name"
+              else
+                echo "  ABSENT: $name"
+              fi
+            done
+          done
+      - name: Save target dependency graph (no application data)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: target-dependency-paths
+          path: review/
+          if-no-files-found: warn
