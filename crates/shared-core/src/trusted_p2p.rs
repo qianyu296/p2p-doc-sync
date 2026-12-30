@@ -1,6 +1,7 @@
 //! Version-2 trusted read transport. No v1 shared-token fallback.
 //! Desktop/mobile UI and platform-protected node key adapters are separate
 //! M1-03 work. Upload deliberately remains unavailable pending safe writes.
+use crate::NodeId;
 use crate::{
     device_auth::{
         DeviceInfo, DevicePermissions, DeviceRegistryStore, FileOperation, PairError, PairInvite,
@@ -11,7 +12,10 @@ use crate::{
     sandbox::SharedSandbox,
 };
 use anyhow::{anyhow, bail, Context, Result};
-use iroh::{Endpoint, NodeAddr, NodeId, SecretKey};
+use iroh::{
+    endpoint::presets, Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey,
+    TransportAddr,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -141,43 +145,87 @@ impl Drop for PeerSlot {
     }
 }
 
+/// Only explicitly configured self-hosted HTTPS relay endpoints are allowed.
+pub fn validate_private_relay(value: &str) -> Result<RelayUrl> {
+    let relay: RelayUrl = value.parse().context("invalid self-hosted relay URL")?;
+    if relay.scheme() != "https"
+        || relay.host_str().is_none()
+        || !relay.username().is_empty()
+        || relay.password().is_some()
+        || relay.query().is_some()
+        || relay.fragment().is_some()
+        || relay.path() != "/"
+        || RelayMode::Default.relay_map().contains(&relay)
+        || RelayMode::Staging.relay_map().contains(&relay)
+    {
+        bail!("configure your own HTTPS relay root; public default relays are not allowed");
+    }
+    Ok(relay)
+}
+
 pub struct TrustedP2pNode {
     endpoint: Endpoint,
+    allowed_relay: Option<RelayUrl>,
 }
 
 impl TrustedP2pNode {
     /// The secret must come from platform-protected, persistent storage.
     pub async fn bind(secret_key: SecretKey) -> Result<Self> {
-        let endpoint = Endpoint::builder()
+        Self::bind_with_relay(secret_key, None).await
+    }
+
+    pub async fn bind_with_relay(secret_key: SecretKey, relay: Option<&str>) -> Result<Self> {
+        let allowed_relay = relay
+            .filter(|r| !r.trim().is_empty())
+            .map(validate_private_relay)
+            .transpose()?;
+        let relay_mode = match &allowed_relay {
+            Some(url) => RelayMode::Custom(RelayMap::try_from_iter([url.as_str()])?),
+            None => RelayMode::Disabled,
+        };
+        let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(secret_key)
             .alpns(vec![TRUSTED_ALPN.to_vec()])
+            // No default public relays or global public address lookup.
+            .relay_mode(relay_mode)
             .bind()
             .await?;
-        Ok(Self { endpoint })
+        Ok(Self {
+            endpoint,
+            allowed_relay,
+        })
     }
 
     pub async fn bind_from_bytes(bytes: &[u8; 32]) -> Result<Self> {
         Self::bind(SecretKey::from_bytes(bytes)).await
     }
 
+    pub async fn bind_from_bytes_with_relay(bytes: &[u8; 32], relay: Option<&str>) -> Result<Self> {
+        Self::bind_with_relay(SecretKey::from_bytes(bytes), relay).await
+    }
+
+    pub fn configured_relay(&self) -> Option<String> {
+        self.allowed_relay.as_ref().map(ToString::to_string)
+    }
+
     pub fn node_id(&self) -> NodeId {
-        self.endpoint.node_id()
+        self.endpoint.id()
     }
     pub fn local_addrs(&self) -> Vec<String> {
-        let (v4, v6) = self.endpoint.bound_sockets();
-        let mut addresses = if v4.ip().is_unspecified() {
-            crate::p2p::enumerate_lan_ipv4()
-                .into_iter()
-                .map(|ip| format!("{ip}:{}", v4.port()))
-                .collect::<Vec<_>>()
-        } else {
-            vec![v4.to_string()]
-        };
-        if let Some(v6) = v6 {
-            if !v6.ip().is_unspecified() {
-                addresses.push(v6.to_string());
+        let mut addresses = Vec::new();
+        for address in self.endpoint.bound_sockets() {
+            if address.ip().is_unspecified() && address.is_ipv4() {
+                addresses.extend(
+                    crate::p2p::enumerate_lan_ipv4()
+                        .into_iter()
+                        .map(|ip| format!("{ip}:{}", address.port())),
+                );
+            } else if !address.ip().is_unspecified() {
+                addresses.push(address.to_string());
             }
         }
+        addresses.sort();
+        addresses.dedup();
         addresses
     }
 
@@ -186,19 +234,28 @@ impl TrustedP2pNode {
         let addresses: Result<Vec<std::net::SocketAddr>, _> =
             addresses.iter().map(|a| a.parse()).collect();
         let addresses = addresses.context("invalid peer address")?;
-        self.connect(NodeAddr::from_parts(node_id, None, addresses))
-            .await
+        self.connect(EndpointAddr::from_parts(
+            node_id,
+            addresses.into_iter().map(TransportAddr::Ip),
+        ))
+        .await
     }
 
-    pub async fn node_addr(&self) -> Result<NodeAddr> {
-        Ok(self.endpoint.node_addr().await?)
+    pub fn node_addr(&self) -> EndpointAddr {
+        self.endpoint.addr()
     }
 
     pub async fn close(&self) {
         self.endpoint.close().await;
     }
 
-    pub async fn connect(&self, addr: NodeAddr) -> Result<TrustedSession> {
+    pub async fn connect(&self, addr: EndpointAddr) -> Result<TrustedSession> {
+        if addr
+            .relay_urls()
+            .any(|url| Some(url) != self.allowed_relay.as_ref())
+        {
+            bail!("peer advertises a relay that is not locally configured");
+        }
         let conn = timeout(
             Duration::from_secs(15),
             self.endpoint.connect(addr, TRUSTED_ALPN),
@@ -232,9 +289,7 @@ impl TrustedP2pNode {
                     return;
                 };
                 // Identity comes from the authenticated QUIC transport.
-                let Ok(peer) = conn.remote_node_id() else {
-                    return;
-                };
+                let peer = conn.remote_id();
                 let Some(_peer_slot) = PeerSlot::acquire(&peer_slots, peer) else {
                     conn.close(0u32.into(), b"too many connections for peer");
                     return;
@@ -587,20 +642,41 @@ fn list_safely(sb: &SharedSandbox) -> Result<Vec<FileEntry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroh::RelayMode;
     use std::net::SocketAddr;
 
+    #[test]
+    fn custom_relay_requires_explicit_https_and_rejects_builtin_public_relays() {
+        assert!(validate_private_relay("https://relay.example.test").is_ok());
+        for invalid in [
+            "http://relay.example.test",
+            "https://user:pass@relay.example.test",
+            "https://relay.example.test/?token=x",
+            "https://relay.example.test/path",
+            "not a url",
+        ] {
+            assert!(validate_private_relay(invalid).is_err(), "{invalid}");
+        }
+        for public in RelayMode::Default.relay_map().urls::<Vec<_>>() {
+            assert!(validate_private_relay(public.as_str()).is_err());
+        }
+    }
     async fn local_node(seed: u8) -> TrustedP2pNode {
-        let endpoint = Endpoint::builder()
+        let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(SecretKey::from_bytes(&[seed; 32]))
             .alpns(vec![TRUSTED_ALPN.to_vec()])
             .relay_mode(RelayMode::Disabled)
-            .bind_addr_v4("127.0.0.1:0".parse().unwrap())
-            .bind_addr_v6("[::1]:0".parse().unwrap())
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .bind_addr("[::1]:0")
+            .unwrap()
             .bind()
             .await
             .unwrap();
-        TrustedP2pNode { endpoint }
+        TrustedP2pNode {
+            endpoint,
+            allowed_relay: None,
+        }
     }
 
     async fn exchange_in_memory(
@@ -910,15 +986,27 @@ mod tests {
         let attacker = local_node(13).await;
         let direct = SocketAddr::new(
             "127.0.0.1".parse().unwrap(),
-            pc.endpoint.bound_sockets().0.port(),
+            pc.endpoint
+                .bound_sockets()
+                .into_iter()
+                .find(|addr| addr.is_ipv4())
+                .unwrap()
+                .port(),
         );
-        let addr = NodeAddr::from_parts(pc.node_id(), None, [direct]);
+        let addr = EndpointAddr::from_parts(pc.node_id(), [TransportAddr::Ip(direct)]);
         let serve = tokio::spawn({
             let pc = pc.clone();
             let owner = owner.clone();
             let sandbox = sandbox.clone();
             async move { pc.serve(sandbox, owner).await }
         });
+        // Upgraded endpoint must never advertise the obsolete shared-token ALPN.
+        let legacy = timeout(
+            Duration::from_secs(5),
+            attacker.endpoint.connect(addr.clone(), b"p2p-doc-sync/1"),
+        )
+        .await;
+        assert!(!matches!(legacy, Ok(Ok(_))));
         let phone_session = phone
             .connect_by_id(&pc.node_id().to_string(), &[direct.to_string()])
             .await

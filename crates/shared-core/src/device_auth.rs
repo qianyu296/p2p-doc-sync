@@ -5,7 +5,7 @@
 //! Owner-only controls must be invoked locally/through authenticated admin
 //! UI. Persist the registry atomically before exposing a granted credential.
 use crate::protocol::is_valid_access_token;
-use iroh::NodeId;
+use crate::NodeId;
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -511,6 +511,39 @@ mod tests {
         manager
             .claim(&request.request_id, id, registry, now)
             .unwrap()
+    }
+
+    #[test]
+    fn existing_034_identity_and_registry_survive_iroh_v1_upgrade() {
+        // 0.34 serialized the Ed25519 public key as a 64-character lowercase
+        // hex string. Fixed nonsecret test seed [21;32] yields this identity.
+        const OLD_ID: &str = "d54207da194977dcf46adbfec2bc2e75b52d5a8a42184fedfdc00024f0e3e8da";
+        const TOKEN: &str = "a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3";
+        let node = peer(21);
+        assert_eq!(node.to_string(), OLD_ID);
+        assert_eq!(
+            serde_json::to_value(node).unwrap(),
+            serde_json::json!(OLD_ID)
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("trusted-devices.json");
+        let fixture = serde_json::json!({
+            "version": 1, "devices": [{
+                "info": {"node_id": OLD_ID, "label": "old phone",
+                         "permissions": {"list":true,"download":true,"upload":false}},
+                "token_digest": digest(TOKEN)
+            }]
+        });
+        std::fs::write(&path, serde_json::to_vec(&fixture).unwrap()).unwrap();
+        let mut registry = DeviceRegistryStore::open(&path).unwrap();
+        assert!(registry.authorize(node, TOKEN, FileOperation::Download));
+        assert!(!registry.authorize(peer(22), TOKEN, FileOperation::Download));
+        assert!(registry.revoke(node).unwrap());
+        assert!(!DeviceRegistryStore::open(&path).unwrap().authorize(
+            node,
+            TOKEN,
+            FileOperation::Download
+        ));
     }
 
     #[test]

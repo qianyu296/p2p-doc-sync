@@ -9,4 +9,5 @@ pub use sandbox::{SandboxError, SharedSandbox};
 
 pub mod trusted_p2p;
 
-pub use iroh::NodeId;
+// Keep the app-level NodeId name and persisted 32-byte Ed25519 identity.
+pub use iroh::EndpointId as NodeId;
