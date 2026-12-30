@@ -56,6 +56,8 @@ class _HomePageState extends State<HomePage> {
   ArchiveSession? _archiveSession;
   int _cloudGeneration = 0;
   bool _savingArchiveSettings = false;
+  bool _archiveLoaded = false;
+  ArchiveApiClient? _configuredArchive;
   ArchiveApiClient? _verifiedArchive;
   List<FileEntry> _cloudFiles = const [];
   List<PeerStatus> _onlinePeers = const [];
@@ -113,7 +115,13 @@ class _HomePageState extends State<HomePage> {
         prefs,
         _serverUrlController.text.trim(),
       );
-      if (savedToken != null) _tokenController.text = savedToken;
+      if (savedToken != null) {
+        _tokenController.text = savedToken;
+        _configuredArchive = ArchiveApiClient(
+          baseUrl: _serverUrlController.text.trim(),
+          authToken: savedToken,
+        );
+      }
     } catch (_) {
       _cloudError = '安全存储中的存档凭据不可用，请重新配置';
       _tokenController.clear();
@@ -147,13 +155,28 @@ class _HomePageState extends State<HomePage> {
     }
 
     if (!mounted) return;
-    setState(() {});
+    setState(() => _archiveLoaded = true);
     await _refreshCloud();
   }
 
+  void _archiveDraftChanged({required bool urlChanged}) {
+    if (urlChanged) _tokenController.clear();
+    _cloudGeneration++;
+    setState(() {
+      _configuredArchive = null;
+      _verifiedArchive = null;
+      _archiveSession = null;
+      _cloudFiles = const [];
+      _onlinePeers = const [];
+      _quota = null;
+      _loadingCloud = false;
+      _cloudError = '配置尚未保存，请保存并连接';
+    });
+  }
+
   Future<void> _saveSettings() async {
-    if (_savingArchiveSettings) return;
-    _savingArchiveSettings = true;
+    if (_savingArchiveSettings || !_archiveLoaded) return;
+    setState(() => _savingArchiveSettings = true);
     final candidate = ArchiveApiClient(
       baseUrl: _serverUrlController.text.trim(),
       authToken: _tokenController.text.trim(),
@@ -162,6 +185,16 @@ class _HomePageState extends State<HomePage> {
       validateArchiveSettings(candidate.baseUrl, candidate.authToken);
       final session = await candidate.getSession();
       if (!session.mobileAllowed) {
+        if (session.admin) {
+          final prefs = await SharedPreferences.getInstance();
+          await SecureCredentials.removeArchiveTokenIfMatches(
+            candidate.baseUrl,
+            candidate.authToken,
+            prefs,
+          );
+          if (mounted) _tokenController.clear();
+          _configuredArchive = null;
+        }
         throw const FormatException('手机须使用电脑签发的独立读取令牌，不能使用管理员 Token');
       }
       final prefs = await SharedPreferences.getInstance();
@@ -173,12 +206,13 @@ class _HomePageState extends State<HomePage> {
       if (!await prefs.setString('server_url', candidate.baseUrl)) {
         throw const FormatException('服务器地址未能保存');
       }
+      _configuredArchive = candidate;
       _showSnack('独立设备凭据已安全保存');
       await _refreshCloud();
     } catch (e) {
       _showSnack('服务器配置未确认: $e');
     } finally {
-      _savingArchiveSettings = false;
+      if (mounted) setState(() => _savingArchiveSettings = false);
     }
   }
 
@@ -188,10 +222,7 @@ class _HomePageState extends State<HomePage> {
   Future<void> _refreshCloud() async {
     if (!mounted) return;
     final generation = ++_cloudGeneration;
-    final candidate = ArchiveApiClient(
-      baseUrl: _serverUrlController.text.trim(),
-      authToken: _tokenController.text.trim(),
-    );
+    final candidate = _configuredArchive;
     setState(() {
       _loadingCloud = true;
       _cloudError = null;
@@ -202,6 +233,7 @@ class _HomePageState extends State<HomePage> {
       _quota = null;
     });
     try {
+      if (candidate == null) throw const FormatException('请先保存独立设备服务器配置');
       final session = await candidate.getSession();
       if (!mounted || generation != _cloudGeneration) return;
       if (session.admin) {
@@ -211,8 +243,10 @@ class _HomePageState extends State<HomePage> {
           candidate.authToken,
           prefs,
         );
-        if (mounted && _tokenController.text.trim() == candidate.authToken) {
-          _tokenController.clear();
+        if (mounted && generation == _cloudGeneration) {
+          _configuredArchive = null;
+          if (_tokenController.text.trim() == candidate.authToken)
+            _tokenController.clear();
         }
         throw const FormatException('管理员 Token 不能在手机使用；请在电脑签发独立设备令牌');
       }
@@ -258,7 +292,9 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     try {
+      final generation = _cloudGeneration;
       final updated = await _api.deleteFile(file.relativePath);
+      if (!mounted || generation != _cloudGeneration) return;
       setState(() {
         _quota = updated;
         _cloudFiles.removeWhere((f) => f.relativePath == file.relativePath);
@@ -791,6 +827,8 @@ class _HomePageState extends State<HomePage> {
                 const SizedBox(height: 12),
                 TextField(
                   controller: _serverUrlController,
+                  enabled: _archiveLoaded && !_savingArchiveSettings,
+                  onChanged: (_) => _archiveDraftChanged(urlChanged: true),
                   decoration: const InputDecoration(
                     labelText: '服务器地址',
                     hintText: 'https://archive.example.com',
@@ -800,6 +838,8 @@ class _HomePageState extends State<HomePage> {
                 const SizedBox(height: 12),
                 TextField(
                   controller: _tokenController,
+                  enabled: _archiveLoaded && !_savingArchiveSettings,
+                  onChanged: (_) => _archiveDraftChanged(urlChanged: false),
                   obscureText: true,
                   decoration: const InputDecoration(
                     labelText: '独立设备访问 Token',
@@ -809,7 +849,9 @@ class _HomePageState extends State<HomePage> {
                 ),
                 const SizedBox(height: 12),
                 FilledButton(
-                  onPressed: _saveSettings,
+                  onPressed: _archiveLoaded && !_savingArchiveSettings
+                      ? _saveSettings
+                      : null,
                   child: const Text('保存并连接'),
                 ),
               ],

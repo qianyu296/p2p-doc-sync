@@ -37,6 +37,10 @@ class SecureCredentials {
   static Future<Uint8List> loadNodeKey() async =>
       (await (_vault ??= _identityVault())).loadOrCreate();
 
+  static String _archiveUrl(String url) => url.replaceAll(RegExp(r'/+$'), '');
+  static bool _sameArchiveUrl(Object? a, String b) =>
+      a is String && _archiveUrl(a) == _archiveUrl(b);
+
   // Bind the stored credential to the exact configured URL. If saving a
   // different URL is interrupted, never send its new token to the old origin.
   static Future<String?> loadArchiveToken(
@@ -52,7 +56,7 @@ class SecureCredentials {
         throw const FormatException('存档凭据损坏');
       }
       if (legacy != null) await prefs.remove('auth_token');
-      return record['url'] == url ? token : null;
+      return _sameArchiveUrl(record['url'], url) ? token : null;
     }
     if (legacy == null) return null;
     try {
@@ -71,7 +75,7 @@ class SecureCredentials {
     SharedPreferences prefs,
   ) async {
     validateArchiveSettings(url, token);
-    final record = jsonEncode({'url': url, 'token': token});
+    final record = jsonEncode({'url': _archiveUrl(url), 'token': token});
     await _storage.write(key: 'archive_config_v1', value: record);
     if (await _storage.read(key: 'archive_config_v1') != record) {
       throw const FormatException('存档凭据未能安全保存');
@@ -88,11 +92,11 @@ class SecureCredentials {
     final stored = await _storage.read(key: 'archive_config_v1');
     if (stored != null) {
       final record = jsonDecode(stored) as Map<String, dynamic>;
-      if (record['url'] == url && record['token'] == token) {
+      if (_sameArchiveUrl(record['url'], url) && record['token'] == token) {
         await _storage.delete(key: 'archive_config_v1');
       }
     }
-    if (prefs.getString('server_url') == url &&
+    if (_sameArchiveUrl(prefs.getString('server_url'), url) &&
         prefs.getString('auth_token') == token) {
       await prefs.remove('auth_token');
     }
