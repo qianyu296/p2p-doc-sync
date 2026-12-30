@@ -2,6 +2,7 @@
 
 mod archive_upload;
 mod archive_qr;
+mod archive_download;
 mod autostart;
 mod config;
 #[cfg(windows)]
@@ -42,6 +43,7 @@ struct PcState {
     owner_devices: RwLock<Option<Arc<Mutex<OwnerDeviceState>>>>,
     sync_manager: RwLock<Option<Arc<SyncManager>>>,
     shared_root_update: Mutex<()>,
+    archive_download_gate: Mutex<()>,
     history_restore: Mutex<Option<history_client::Intent>>,
     history_purge: Mutex<Option<history_client::PurgeIntent>>,
 }
@@ -435,6 +437,61 @@ async fn list_server_files(
         .map_err(|e| e.to_string())?;
     files.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
     Ok(files)
+}
+
+#[derive(Serialize)]
+struct DownloadedArchiveView { path: String, bytes: u64 }
+
+#[tauri::command]
+async fn download_archive_to_local(path:String, window:tauri::WebviewWindow, state:tauri::State<'_,Arc<PcState>>) -> Result<Option<DownloadedArchiveView>,String> {
+    let _gate=state.archive_download_gate.try_lock().map_err(|_|"已有存档下载正在进行，请等待完成".to_string())?;
+    let cfg=state.config.read().await.clone();require_saved_archive_settings(&cfg)?;
+    let owner=window.hwnd().map_err(|_|"无法获取当前窗口")?.0 as isize;
+    let (sender,receiver)=tokio::sync::oneshot::channel();
+    let _picker_thread=std::thread::Builder::new().name("docsync-archive-download-picker".into()).spawn(move||{let _=sender.send(folder_picker::choose_download(owner));}).map_err(|_|"无法启动文件夹选择器")?;
+    let Some(selected)=receiver.await.map_err(|_|"文件夹选择器已关闭")?? else{return Ok(None);};
+    let sandbox=SharedSandbox::new(&selected).map_err(|_|"请选择可安全访问的本地文件夹".to_string())?;
+    validate_share_boundary(&sandbox)?;
+    {
+        let current=state.config.read().await;
+        if !archive_is_configured(&current)||current.server_url!=cfg.server_url||current.auth_token!=cfg.auth_token {
+            return Err("存档配置已变化，请重新发起下载".into());
+        }
+    }
+    let verified=archive_download::download(&cfg,sandbox,path).await?;
+    let current=state.config.read().await;
+    if !archive_is_configured(&current)||current.server_url!=cfg.server_url||current.auth_token!=cfg.auth_token {
+        return Err("下载期间存档配置已变化，未保存文件".into());
+    }
+    let bytes=verified.bytes;
+    let output=verified.commit()?;
+    Ok(Some(DownloadedArchiveView{path:output.to_string_lossy().into_owned(),bytes}))
+}
+
+#[tauri::command]
+async fn locate_shared_file(path:Option<String>, state:tauri::State<'_,Arc<PcState>>) -> Result<(),String> {
+    let sandbox=state.sandbox.read().await.clone().ok_or_else(||"请先配置共享文件夹".to_string())?;
+    let target=if let Some(relative)=path.as_deref(){
+        if !shared_core::sandbox::desktop_share_eligible(relative){return Err("文件或路径不可定位".into());}
+        let file=sandbox.open_read(relative).map_err(|_|"文件已变化或不可访问".to_string())?;
+        let location=sandbox.resolve_read(relative).map_err(|_|"文件路径不可访问")?;
+        drop(file);location
+    }else{
+        // Rebuild the sandbox from the saved root and refuse a redirected root.
+        let root=SharedSandbox::new(sandbox.root()).map_err(|_|"共享目录不可访问")?;
+        if root.root()!=sandbox.root(){return Err("共享目录已变化，请重新配置".into());}
+        validate_share_boundary(&root)?;root.root().to_path_buf()
+    };
+    let explorer=std::env::var_os("SystemRoot").map(std::path::PathBuf::from).filter(|p|p.is_absolute()).ok_or_else(||"无法定位 Windows 资源管理器".to_string())?.join("explorer.exe");
+    let mut cmd=std::process::Command::new(explorer);
+    // No shell or arbitrary command; the path came from the validated sandbox.
+    // Explorer handles conventional paths (canonicalized file handles used above
+    // may carry an extended-length Windows prefix). Preserve the validated path.
+    let text=target.to_string_lossy();
+    let display_path=if let Some(rest)=text.strip_prefix(r"\\?\UNC\"){format!(r"\\{}",rest)}else{text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()};
+    if path.is_some(){let mut arg=std::ffi::OsString::from("/select,");arg.push(&display_path);cmd.arg(arg);}else{cmd.arg(&display_path);}
+    cmd.spawn().map_err(|_|"无法打开资源管理器".to_string())?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -832,6 +889,8 @@ struct TrustedDeviceView {
     list: bool,
     download: bool,
     upload: bool,
+    last_access_seconds_ago:Option<u64>,
+    active_download_requests:usize,
 }
 
 #[derive(Serialize)]
@@ -851,10 +910,7 @@ async fn pairing_snapshot(state: tauri::State<'_, Arc<PcState>>) -> Result<Pairi
         node_id: request.node_id.to_string(),
         label: request.label,
     });
-    let devices = owner.devices().into_iter().map(|d| TrustedDeviceView {
-        node_id: d.node_id.to_string(), label: d.label,
-        list: d.permissions.list, download: d.permissions.download, upload: d.permissions.upload,
-    }).collect();
+    let devices=trusted_device_views(&owner);
     Ok(PairingSnapshot { pending, devices })
 }
 
@@ -868,17 +924,24 @@ async fn trusted_devices(
         .await
         .clone()
         .ok_or_else(|| "可信设备注册表尚不可用".to_string())?;
-    let devices = owner.lock().await.devices();
-    Ok(devices
-        .into_iter()
-        .map(|d| TrustedDeviceView {
-            node_id: d.node_id.to_string(),
-            label: d.label,
-            list: d.permissions.list,
-            download: d.permissions.download,
-            upload: d.permissions.upload,
-        })
-        .collect())
+    let owner=owner.lock().await;
+    Ok(trusted_device_views(&owner))
+}
+
+fn trusted_device_views(owner:&OwnerDeviceState)->Vec<TrustedDeviceView>{
+    owner.devices().into_iter().map(|device|{
+        let activity=owner.activity(device.node_id);
+        TrustedDeviceView{node_id:device.node_id.to_string(),label:device.label,list:device.permissions.list,download:device.permissions.download,upload:device.permissions.upload,last_access_seconds_ago:activity.last_access_seconds_ago,active_download_requests:activity.active_download_requests}
+    }).collect()
+}
+
+#[tauri::command]
+async fn rename_trusted_device(node_id:String,label:String,state:tauri::State<'_,Arc<PcState>>)->Result<(),String>{
+    let node_id:NodeId=node_id.parse().map_err(|_|"无效设备身份".to_string())?;
+    let owner=state.owner_devices.read().await.clone().ok_or_else(||"可信设备注册表尚不可用".to_string())?;
+    let mut guard=owner.lock_owned().await;
+    let result=tokio::task::spawn_blocking(move||guard.rename(node_id,&label)).await.map_err(|_|"设备备注保存失败".to_string())?.map_err(|_|"设备备注未保存；请用 1–64 个非控制字符并检查存储状态".to_string())?;
+    if !result{return Err("设备已不存在或撤销".into());}Ok(())
 }
 
 #[tauri::command]
@@ -1027,6 +1090,7 @@ fn main() {
         owner_devices: RwLock::new(None),
         sync_manager: RwLock::new(None),
         shared_root_update: Mutex::new(()),
+        archive_download_gate: Mutex::new(()),
         history_restore: Mutex::new(None),
         history_purge: Mutex::new(None),
     });
@@ -1144,6 +1208,8 @@ fn main() {
             list_shared_files,
             fetch_server_quota,
             list_server_files,
+            download_archive_to_local,
+            locate_shared_file,
             delete_server_file,
             list_archive_history,
             preview_history_restore,
@@ -1162,6 +1228,7 @@ fn main() {
             approve_device_pairing,
             deny_device_pairing,
             trusted_devices,
+            rename_trusted_device,
             revoke_trusted_device
         ])
         .run(tauri::generate_context!())

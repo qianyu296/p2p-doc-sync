@@ -254,6 +254,14 @@ pub fn require_saved_archive_settings(cfg: &PcConfig) -> Result<(), String> {
 /// Encode every archive path component exactly once. Never let a filename
 /// become a URL fragment/query or let dot segments change the target.
 pub fn archive_file_url(base: &str, relative: &str) -> Result<reqwest::Url, String> {
+    archive_url_for(base, relative, false)
+}
+
+pub fn archive_download_url(base: &str, relative: &str) -> Result<reqwest::Url, String> {
+    archive_url_for(base, relative, true)
+}
+
+fn archive_url_for(base: &str, relative: &str, verified_download: bool) -> Result<reqwest::Url, String> {
     validate_archive_url(base)?;
     let mut url = reqwest::Url::parse(base).map_err(|e| e.to_string())?;
     let relative = relative.trim_start_matches('/');
@@ -264,11 +272,12 @@ pub fn archive_file_url(base: &str, relative: &str) -> Result<reqwest::Url, Stri
     {
         return Err("无效归档路径".into());
     }
-    url.path_segments_mut()
-        .map_err(|_| "无效归档 URL")?
-        .pop_if_empty()
-        .extend(["api", "files"])
-        .extend(segments);
+    {
+        let mut target=url.path_segments_mut().map_err(|_| "无效归档 URL")?;
+        target.pop_if_empty().extend(["api", "files"]);
+        if verified_download { target.push("download-verified"); }
+        target.extend(segments);
+    }
     Ok(url)
 }
 
@@ -287,6 +296,17 @@ pub fn archive_client() -> Result<reqwest::Client, reqwest::Error> {
         .build()?;
     let _ = CLIENT.set(built.clone());
     Ok(CLIENT.get().cloned().unwrap_or(built))
+}
+
+/// Deliberate user-driven archive download: enough time for a slow 10 GiB
+/// transfer with bounded stalled connections and no credential redirects.
+pub fn archive_download_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(6 * 3600))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
 }
 
 fn build_upload_http_client(
