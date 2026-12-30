@@ -1,0 +1,101 @@
+name: Dependency Security Review (no build)
+on:
+  push:
+    branches: [main, master, 'feat/**', 'fix/**']
+    paths: ['Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'pc-client/src-tauri/Cargo.toml', 'mobile-app/pubspec.yaml', 'mobile-app/pubspec.lock', '.github/workflows/dependency-review.yml']
+  pull_request:
+    branches: [main, master]
+    paths: ['Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'pc-client/src-tauri/Cargo.toml', 'mobile-app/pubspec.yaml', 'mobile-app/pubspec.lock', '.github/workflows/dependency-review.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dependency-review-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  rustsec:
+    name: Audit locked Rust workspace against RustSec
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install checksum-verified cargo-audit prebuilt tool
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23.0
+          fallback: none
+          checksum: true
+      - name: Check Cargo.lock against the official advisory database
+        run: |
+          mkdir -p review
+          printf '%s\n' "$GITHUB_SHA" > review/commit.txt
+          sha256sum Cargo.lock > review/Cargo.lock.sha256
+          cargo audit --version | tee review/cargo-audit-version.txt
+          set +e
+          cargo audit --json > review/rustsec.json
+          result=$?
+          set -e
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          result=json.loads(Path('review/rustsec.json').read_text())
+          for item in result.get('vulnerabilities', {}).get('list', []):
+              a=item.get('advisory', {})
+              p=item.get('package', {})
+              print('VULNERABILITY:',a.get('id'),p.get('name'),p.get('version'),a.get('title'))
+          for group, items in (result.get('warnings') or {}).items():
+              for item in items:
+                  a=item.get('advisory') or {}
+                  p=item.get('package') or {}
+                  print('REVIEW WARNING:',group,a.get('id'),p.get('name'),p.get('version'),a.get('title'))
+          print('Reported vulnerabilities:',result.get('vulnerabilities', {}).get('count','unknown'))
+          PY
+          # An unavailable database or nonzero audit result is never green.
+          exit "$result"
+      - name: Save audit evidence (dependency metadata only)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustsec-review
+          path: review/
+          if-no-files-found: warn
+  flutter-advisories:
+    name: Resolve and check Flutter package advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.4'
+          cache: true
+      - name: Resolve dependencies online without building
+        working-directory: mobile-app
+        run: |
+          set -euo pipefail
+          mkdir -p ../review
+          printf '%s\n' "$GITHUB_SHA" > ../review/commit.txt
+          flutter --version > ../review/flutter-version.txt
+          if git ls-files --error-unmatch pubspec.lock >/dev/null 2>&1; then
+            flutter pub get --enforce-lockfile 2>&1 | tee ../review/pub-get.txt
+          else
+            flutter pub get 2>&1 | tee ../review/pub-get.txt
+          fi
+          cp pubspec.lock ../review/pubspec.lock
+          flutter pub deps --json > ../review/pub-deps.json
+          sha256sum pubspec.lock > ../review/pubspec.lock.sha256
+          test -s ../review/pubspec.lock && test -s ../review/pub-deps.json
+          # Pub reports known advisories as warnings. Surface them as a
+          # blocking review rather than permitting a green vulnerability gate.
+          if grep -Ei 'GHSA-|security advisories|affected by (security|advisory)' ../review/pub-get.txt; then
+            echo "::error::Flutter dependency advisory requires review"
+            exit 1
+          fi
+      - name: Save resolved package evidence (no application output)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-dependency-review
+          path: review/
+          if-no-files-found: warn
