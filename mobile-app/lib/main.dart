@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api_client.dart';
+import 'app_update.dart';
 import 'download_service.dart';
 import 'history_page.dart';
 import 'transfer_failure.dart';
@@ -159,7 +160,8 @@ class _P2pDocSyncAppState extends State<P2pDocSyncApp> {
 class HomePage extends StatefulWidget {
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode>? onThemeChanged;
-  const HomePage({super.key, this.themeMode = ThemeMode.system, this.onThemeChanged});
+  final AndroidUpdateService? updateService;
+  const HomePage({super.key, this.themeMode = ThemeMode.system, this.onThemeChanged, this.updateService});
   @override
   State<HomePage> createState() => _HomePageState();
 }
@@ -210,6 +212,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final _searchController = TextEditingController();
   bool _resumingNetwork = false;
   bool _pruningCaches = false;
+  late final AndroidUpdateService _updateService;
+  UpdateCheck? _updateCheck;
+  DateTime? _lastUpdateCheck;
+  bool _checkingUpdate = false;
+  bool _installingUpdate = false;
+  double? _updateProgress;
+  String? _updateFeedback;
+  AndroidUpdate? get _availableUpdate => _updateCheck?.available;
 
   final _serverUrlController = TextEditingController();
   final _tokenController = TextEditingController();
@@ -255,6 +265,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _updateService = widget.updateService ?? AndroidUpdateService();
+    unawaited(_checkAppUpdate());
     _initialize();
     unawaited(_pruneDownloadCaches());
   }
@@ -262,9 +274,132 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      unawaited(_checkAppUpdate());
       unawaited(_pruneDownloadCaches());
       if (_archiveLoaded) unawaited(_onAppResumed());
     }
+  }
+
+  Future<void> _checkAppUpdate({bool manual = false}) async {
+    if (!_updateService.enabled || _checkingUpdate || _installingUpdate) return;
+    final last = _lastUpdateCheck;
+    if (!manual && last != null &&
+        DateTime.now().difference(last) < const Duration(minutes: 15)) return;
+    _lastUpdateCheck = DateTime.now();
+    if (!mounted) return;
+    setState(() {
+      _checkingUpdate = true;
+      _updateFeedback = null;
+    });
+    try {
+      final state = await _updateService.check();
+      if (!mounted) return;
+      setState(() {
+        _updateCheck = state;
+        _updateFeedback = state.available == null
+            ? '当前稳定更新渠道没有可用新版本。'
+            : '发现新版本 ${state.available!.version}';
+      });
+    } catch (_) {
+      if (mounted) setState(() {
+        // A temporary network failure must not remove an earlier known update
+        // badge, nor claim that the installed version is current.
+        _updateFeedback = '暂时无法检查更新，请稍后重试。';
+      });
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
+  }
+
+  Future<void> _downloadAppUpdate() async {
+    final update = _availableUpdate;
+    if (update == null || _checkingUpdate || _installingUpdate) return;
+    if (_activeDownloads.isNotEmpty) {
+      _showSnack('请等待正在进行的文件传输完成后再更新应用。');
+      return;
+    }
+    setState(() {
+      _installingUpdate = true;
+      _updateProgress = 0;
+      _updateFeedback = '正在下载安装包…';
+    });
+    try {
+      final result = await _updateService.downloadAndInstall(update, (received, total) {
+        if (mounted) setState(() {
+          _updateProgress = (received / total).clamp(0.0, 1.0).toDouble();
+          _updateFeedback = received == total ? '正在验证安装包…' : '正在下载安装包…';
+        });
+      });
+      if (!mounted) return;
+      setState(() {
+        _updateFeedback = result == InstallResult.permissionRequired
+            ? '请允许本应用安装未知来源应用，返回后再次点击下载并安装。'
+            : '请在系统安装界面确认覆盖安装，完成后打开应用。';
+      });
+    } on PlatformException catch (error) {
+      if (mounted) setState(() {
+        _updateFeedback = error.code == 'signature'
+            ? '当前应用签名与新版不同，无法保留数据覆盖更新。请联系维护者，不要卸载旧版。'
+            : '安装包验证或系统安装失败，请重新检查更新。';
+      });
+    } catch (_) {
+      if (mounted) setState(() {
+        _updateFeedback = '更新下载或完整性验证失败，未进行安装，请重试。';
+      });
+    } finally {
+      if (mounted) setState(() {
+        _installingUpdate = false;
+        _updateProgress = null;
+      });
+    }
+  }
+
+  Widget _updateSettingsCard() {
+    final update = _availableUpdate;
+    final installed = _updateCheck?.installed;
+    return Card(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      ListTile(
+        key: const ValueKey('app-update-settings'),
+        leading: Badge(
+          isLabelVisible: update != null,
+          backgroundColor: Colors.red.shade700,
+          child: const Icon(Icons.system_update_alt),
+        ),
+        title: const Text('应用更新'),
+        subtitle: Text(installed == null ? '检查 GitHub 正式版本' :
+            '当前版本 ${installed.version}（${installed.versionCode}）'),
+        trailing: _checkingUpdate ? const SizedBox(width: 20, height: 20,
+            child: CircularProgressIndicator(strokeWidth: 2)) : null,
+      ),
+      if (_updateFeedback != null || _updateProgress != null)
+        Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            if (_updateFeedback != null) Text(_updateFeedback!,
+              key: const ValueKey('app-update-feedback')),
+            if (_updateProgress != null) ...[
+              const SizedBox(height: 8),
+              LinearProgressIndicator(value: _updateProgress),
+              const SizedBox(height: 4),
+              Text('${(_updateProgress! * 100).round()}%'),
+            ],
+          ])),
+      if (update != null || _updateService.enabled)
+        Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+          child: Wrap(spacing: 8, runSpacing: 8, children: [
+            if (update != null) FilledButton.icon(
+              key: const ValueKey('app-update-install'),
+              onPressed: _checkingUpdate || _installingUpdate ? null : _downloadAppUpdate,
+              icon: const Icon(Icons.download),
+              label: Text('下载并安装 ${update.version}'),
+            ),
+            OutlinedButton(
+              key: const ValueKey('app-update-check'),
+              onPressed: _checkingUpdate || _installingUpdate ? null :
+                  () => _checkAppUpdate(manual: true),
+              child: const Text('检查更新'),
+            ),
+          ])),
+    ]));
   }
 
   Future<void> _pruneDownloadCaches() async {
@@ -1134,10 +1269,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             unawaited(_refreshLanFiles());
           }
         },
-        destinations: const [
-          NavigationDestination(icon: Icon(Icons.folder_outlined), selectedIcon: Icon(Icons.folder), label: '文件'),
-          NavigationDestination(icon: Icon(Icons.swap_vert), label: '传输'),
-          NavigationDestination(icon: Icon(Icons.devices_outlined), label: '我的'),
+        destinations: [
+          const NavigationDestination(icon: Icon(Icons.folder_outlined), selectedIcon: Icon(Icons.folder), label: '文件'),
+          const NavigationDestination(icon: Icon(Icons.swap_vert), label: '传输'),
+          NavigationDestination(icon: Badge(
+            key: const ValueKey('app-update-badge'),
+            isLabelVisible: _availableUpdate != null,
+            backgroundColor: Colors.red.shade700,
+            child: const Icon(Icons.devices_outlined),
+          ), label: '我的'),
         ],
       ),
     );
@@ -1398,6 +1538,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ])),
         const SizedBox(height: 16),
         _sectionLabel('偏好与设置'),
+        if (_updateService.enabled) ...[
+          _updateSettingsCard(),
+          const SizedBox(height: 10),
+        ],
         Card(child: ListTile(leading: const Icon(Icons.contrast), title: const Text('外观'),
           trailing: DropdownButton<ThemeMode>(
             value: widget.themeMode, onChanged: widget.onThemeChanged == null ? null : (value) { if (value != null) widget.onThemeChanged!(value); },
