@@ -10,12 +10,16 @@ class DownloadCandidate {
   final String? nodeId;
   final List<String> lanAddrs;
   final String token;
+  final String? relayUrl;
+  final bool useFreshHints;
 
   const DownloadCandidate(
     this.route, {
     this.nodeId,
     this.lanAddrs = const [],
     this.token = '',
+    this.relayUrl,
+    this.useFreshHints = false,
   });
 }
 
@@ -28,7 +32,9 @@ PeerStatus? selectOnlinePeer(List<PeerStatus> peers, LanQrPayload? paired) {
         (p) =>
             p.online &&
             p.irohNodeId.isNotEmpty &&
-            p.irohNodeId == paired.irohNodeId,
+            p.irohNodeId == paired.irohNodeId &&
+            p.wire == 1 &&
+            (p.directAddrs.isNotEmpty || p.relayUrl != null),
       )
       .toList();
   return matching.length == 1 ? matching.single : null;
@@ -63,6 +69,9 @@ List<DownloadCandidate> planDownloadRoutes({
         DownloadCandidate(
           'WanP2p',
           nodeId: peer.irohNodeId,
+          lanAddrs: List.unmodifiable(peer.directAddrs),
+          relayUrl: peer.relayUrl,
+          useFreshHints: true,
           token: paired.token,
         ),
       );
@@ -75,6 +84,8 @@ List<DownloadCandidate> planDownloadRoutes({
 typedef P2pTransfer = Future<int> Function({
   required String nodeId,
   required List<String> lanAddrs,
+  String? relayUrl,
+  required bool useFreshHints,
   required String token,
   required String relativePath,
   required String destPath,
@@ -86,7 +97,7 @@ Future<String> downloadWithFallback({
   required List<DownloadCandidate> routes,
   required FileEntry file,
   required String destPath,
-  required ArchiveApiClient archive,
+  required ArchiveApiClient? archive,
   required P2pTransfer p2pTransfer,
   void Function(String route)? onAttempt,
 }) async {
@@ -96,11 +107,14 @@ Future<String> downloadWithFallback({
     onAttempt?.call(candidate.route);
     try {
       if (candidate.nodeId == null) {
+        if (archive == null) throw StateError('存档尚未配置');
         await archive.downloadFile(file.relativePath, destPath);
       } else {
         final copied = await p2pTransfer(
           nodeId: candidate.nodeId!,
           lanAddrs: candidate.lanAddrs,
+          relayUrl: candidate.relayUrl,
+          useFreshHints: candidate.useFreshHints,
           token: candidate.token,
           relativePath: file.relativePath,
           destPath: destPath,

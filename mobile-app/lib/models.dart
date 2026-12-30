@@ -70,22 +70,34 @@ class PeerStatus {
   final String irohNodeId;
   final bool online;
   final DateTime lastSeen;
+  final int wire;
+  final List<String> directAddrs;
+  final String? relayUrl;
 
   PeerStatus({
     required this.deviceId,
     required this.irohNodeId,
     required this.online,
     required this.lastSeen,
+    this.wire = 0,
+    this.directAddrs = const [],
+    this.relayUrl,
   });
 
   factory PeerStatus.fromJson(Map<String, dynamic> json) {
+    final hints = json['reachability'] as Map<String, dynamic>?;
     return PeerStatus(
       deviceId: json['device_id'] as String? ?? '',
       irohNodeId: json['iroh_node_id'] as String? ?? '',
       online: json['online'] as bool? ?? false,
       lastSeen:
           DateTime.tryParse(json['last_seen']?.toString() ?? '') ??
-          DateTime.now(),
+          DateTime.fromMillisecondsSinceEpoch(0),
+      wire: hints?['wire'] as int? ?? 0,
+      directAddrs: List<String>.from(
+        hints?['direct_addrs'] as List? ?? const [],
+      ),
+      relayUrl: hints?['relay_url'] as String?,
     );
   }
 }

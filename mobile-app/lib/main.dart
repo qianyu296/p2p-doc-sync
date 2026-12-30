@@ -45,6 +45,10 @@ class _HomePageState extends State<HomePage> {
 
   final _serverUrlController = TextEditingController();
   final _tokenController = TextEditingController();
+  final _relayController = TextEditingController();
+  String? _localNodeId;
+  String _relayActive = "";
+  String _relaySaved = "";
 
   String? _rustVersion;
   bool _loadingCloud = false;
@@ -85,6 +89,11 @@ class _HomePageState extends State<HomePage> {
         final key = await SecureCredentials.loadNodeKey();
         try {
           RustBridge.setNodeKey(key);
+          _localNodeId = RustBridge.localNodeId();
+          final prefs = await SharedPreferences.getInstance();
+          _relaySaved = prefs.getString('private_relay_url') ?? '';
+          _relayController.text = _relaySaved;
+          _relayActive = RustBridge.setRelayUrl(_relaySaved);
           _rustVersion = version;
         } finally {
           key.fillRange(0, key.length, 0);
@@ -99,6 +108,8 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _loadPrefs() async {
     final prefs = await SharedPreferences.getInstance();
+    _relaySaved = prefs.getString('private_relay_url') ?? '';
+    _relayController.text = _relaySaved;
     final savedUrl = prefs.getString('server_url');
     final savedPair = prefs.getString('paired_pc');
 
@@ -172,6 +183,26 @@ class _HomePageState extends State<HomePage> {
       _loadingCloud = false;
       _cloudError = '配置尚未保存，请保存并连接';
     });
+  }
+
+  Future<void> _saveRelaySettings() async {
+    try {
+      final normalized = RustBridge.validateRelayUrl(
+        _relayController.text.trim(),
+      );
+      final prefs = await SharedPreferences.getInstance();
+      if (!await prefs.setString('private_relay_url', normalized)) {
+        throw const FormatException('中继设置无法保存');
+      }
+      if (!mounted) return;
+      setState(() {
+        _relaySaved = normalized;
+        _relayController.text = normalized;
+      });
+      _showSnack('设置已保存，请彻底关闭应用后重新打开生效');
+    } catch (_) {
+      _showSnack('请输入自建 HTTPS 中继根地址；不要使用公共中继');
+    }
   }
 
   Future<void> _saveSettings() async {
@@ -486,23 +517,66 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  Future<List<PeerStatus>> _freshPeerHints() async {
+    final api = _verifiedArchive;
+    if (api == null) return const [];
+    try {
+      final peers = await api.listPeers();
+      final online = peers.where((p) => p.online).toList();
+      if (mounted && _verifiedArchive == api)
+        setState(() => _onlinePeers = online);
+      return _verifiedArchive == api ? online : const [];
+    } catch (_) {
+      if (mounted && _verifiedArchive == api)
+        setState(() => _onlinePeers = const []);
+      return const [];
+    }
+  }
+
+  Future<List<DownloadCandidate>> _currentPcRoutes(LanQrPayload pc) async {
+    final peers = await _freshPeerHints();
+    if (_pairedPc?.irohNodeId != pc.irohNodeId ||
+        _pairedPc?.token != pc.token) {
+      return const [];
+    }
+    return planDownloadRoutes(
+      rustAvailable: _rustVersion != null,
+      paired: pc,
+      onlinePeers: peers,
+    ).where((r) => r.nodeId != null).toList();
+  }
+
   Future<void> _refreshLanFiles() async {
     final pc = _pairedPc;
-    if (pc == null) return;
+    if (pc == null || _loadingLan) return;
     setState(() {
       _loadingLan = true;
       _lanError = null;
+      _lanFiles = const [];
     });
     try {
-      final files = await RustBridge.p2pListFiles(
-        nodeId: pc.irohNodeId,
-        lanAddrs: pc.lanAddrs,
-        token: pc.token,
-      );
-      files.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
-      if (mounted) setState(() => _lanFiles = files);
+      final routes = await _currentPcRoutes(pc);
+      for (final candidate in routes) {
+        try {
+          final files = await RustBridge.p2pListFiles(
+            nodeId: candidate.nodeId!,
+            lanAddrs: candidate.lanAddrs,
+            relayUrl: candidate.relayUrl,
+            useFreshHints: candidate.useFreshHints,
+            token: candidate.token,
+          );
+          files.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
+          if (mounted && _pairedPc?.token == pc.token) {
+            setState(() => _lanFiles = files);
+          }
+          return;
+        } catch (_) {
+          /* Try next address of the exact trusted PC only. */
+        }
+      }
+      throw StateError('电脑暂不可达，请检查电脑在线状态、自建中继或局域网连接');
     } catch (e) {
-      if (mounted)
+      if (mounted && _pairedPc?.token == pc.token)
         setState(() {
           _lanFiles = const [];
           _lanError = e.toString();
@@ -524,17 +598,15 @@ class _HomePageState extends State<HomePage> {
         file.fileName,
       );
       final destPath = destination.path;
-      _showSnack('正在通过局域网 P2P 下载...');
-      final bytes = await RustBridge.p2pDownloadFile(
-        nodeId: pc.irohNodeId,
-        lanAddrs: pc.lanAddrs,
-        token: pc.token,
-        relativePath: file.relativePath,
+      final routes = await _currentPcRoutes(pc);
+      final usedRoute = await downloadWithFallback(
+        routes: routes,
+        file: file,
         destPath: destPath,
+        archive: null,
+        p2pTransfer: RustBridge.p2pDownloadFile,
+        onAttempt: (route) => _showSnack('正在下载 (${_routeLabel(route)})...'),
       );
-      if (bytes < 0 || await destination.length() != bytes) {
-        throw const FileSystemException('P2P 下载大小校验失败');
-      }
       if (!mounted) return;
       previewOpened = true;
       await Navigator.push(
@@ -543,7 +615,7 @@ class _HomePageState extends State<HomePage> {
           builder: (_) => PreviewPage(
             title: file.fileName,
             localPath: destPath,
-            routeLabel: _routeLabel('LanDirect'),
+            routeLabel: _routeLabel(usedRoute),
           ),
         ),
       );
@@ -570,6 +642,7 @@ class _HomePageState extends State<HomePage> {
   void dispose() {
     _serverUrlController.dispose();
     _tokenController.dispose();
+    _relayController.dispose();
     super.dispose();
   }
 
@@ -605,7 +678,7 @@ class _HomePageState extends State<HomePage> {
           ),
           NavigationDestination(
             icon: Icon(Icons.qr_code_scanner),
-            label: '局域网',
+            label: '电脑文件',
           ),
           NavigationDestination(icon: Icon(Icons.settings), label: '设置'),
         ],
@@ -727,7 +800,7 @@ class _HomePageState extends State<HomePage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  pc == null ? '未配对电脑（无网局域网模式）' : '已配对: ${pc.deviceName}',
+                  pc == null ? '未配对电脑（首次请在同一局域网扫码）' : '已配对: ${pc.deviceName}',
                   style: const TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w600,
@@ -865,6 +938,47 @@ class _HomePageState extends State<HomePage> {
             subtitle: const Text('此设置由管理员在电脑端修改，手机仅可查看'),
             value: _autoCleanup,
             onChanged: null,
+          ),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '自建中继（高级设置）',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 8),
+                const Text('仅异地访问时需要。留空关闭；不连接公共中继。'),
+                const SizedBox(height: 12),
+                TextField(
+                  enabled: _archiveLoaded,
+                  controller: _relayController,
+                  decoration: const InputDecoration(
+                    labelText: '中继 HTTPS 地址',
+                    hintText: 'https://relay.example.com',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                FilledButton(
+                  onPressed: _archiveLoaded ? _saveRelaySettings : null,
+                  child: const Text('保存中继'),
+                ),
+                Text(
+                  _relaySaved != _relayActive
+                      ? '已保存，请彻底关闭应用后重新打开'
+                      : _relayActive.isEmpty
+                      ? '中继关闭'
+                      : '已配置自建中继',
+                ),
+                if (_localNodeId != null)
+                  SelectableText('设备公钥 ID（白名单）: $_localNodeId'),
+              ],
+            ),
           ),
         ),
         const SizedBox(height: 12),

@@ -119,6 +119,36 @@ class RustBridge {
     }
   }
 
+  static String _relayCall(String symbol, String value) {
+    final lib = _openLibrary();
+    final fn = lib.lookupFunction<_ParseQrC, _ParseQrDart>(symbol);
+    final ptr = value.toNativeUtf8();
+    try {
+      final result = _decodeAndFree(lib, fn(ptr));
+      if (result['ok'] == true) return result['data'] as String;
+      throw FormatException(result['error']?.toString() ?? '自建中继配置无效');
+    } finally {
+      calloc.free(ptr);
+    }
+  }
+
+  static String validateRelayUrl(String value) =>
+      _relayCall('mobile_core_validate_relay_url', value);
+  static String setRelayUrl(String value) =>
+      _relayCall('mobile_core_set_relay_url', value);
+  static String? localNodeId() {
+    try {
+      final lib = _openLibrary();
+      final fn = lib.lookupFunction<_VersionC, _VersionDart>(
+        'mobile_core_local_node_id',
+      );
+      final result = _decodeAndFree(lib, fn());
+      return result['ok'] == true ? result['data'] as String : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   static String? getVersion() {
     try {
       final lib = _openLibrary();
@@ -232,9 +262,17 @@ class RustBridge {
   static Future<List<FileEntry>> p2pListFiles({
     required String nodeId,
     required List<String> lanAddrs,
+    String? relayUrl,
+    bool useFreshHints = false,
     required String token,
   }) {
-    final addrsJson = jsonEncode(lanAddrs);
+    final addrsJson = useFreshHints
+        ? jsonEncode({
+            'wire': 1,
+            'direct_addrs': lanAddrs,
+            'relay_url': relayUrl,
+          })
+        : jsonEncode(lanAddrs);
     return Isolate.run(() {
       final lib = _openLibrary();
       final fn = lib.lookupFunction<_ListFilesC, _ListFilesDart>(
@@ -263,11 +301,19 @@ class RustBridge {
   static Future<int> p2pDownloadFile({
     required String nodeId,
     required List<String> lanAddrs,
+    String? relayUrl,
+    bool useFreshHints = false,
     required String token,
     required String relativePath,
     required String destPath,
   }) {
-    final addrsJson = jsonEncode(lanAddrs);
+    final addrsJson = useFreshHints
+        ? jsonEncode({
+            'wire': 1,
+            'direct_addrs': lanAddrs,
+            'relay_url': relayUrl,
+          })
+        : jsonEncode(lanAddrs);
     return Isolate.run(() {
       final lib = _openLibrary();
       final fn = lib.lookupFunction<_DownloadFileC, _DownloadFileDart>(
