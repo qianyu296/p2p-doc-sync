@@ -1,3 +1,4 @@
+pub mod device_auth;
 pub mod p2p;
 pub mod protocol;
 pub mod sandbox;

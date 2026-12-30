@@ -66,6 +66,17 @@ impl P2pNode {
         Ok(Self { endpoint })
     }
 
+    /// Bind using a platform-protected, persisted key. The caller owns
+    /// secure key storage and migration; never serialize a key in QR data.
+    pub async fn bind_with_secret_key(secret_key: iroh::SecretKey) -> Result<Self> {
+        let endpoint = Endpoint::builder()
+            .secret_key(secret_key)
+            .alpns(vec![FILE_SYNC_ALPN.to_vec()])
+            .bind()
+            .await?;
+        Ok(Self { endpoint })
+    }
+
     pub fn node_id_string(&self) -> String {
         self.endpoint.node_id().to_string()
     }
