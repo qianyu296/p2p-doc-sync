@@ -20,6 +20,9 @@ PeerStatus peer(String device, String node, {bool online = true}) => PeerStatus(
   irohNodeId: node,
   online: online,
   lastSeen: DateTime.utc(2026),
+  wire: 1,
+  directAddrs: const ['203.0.113.10:4321'],
+  relayUrl: 'https://relay.example.test/',
 );
 
 List<DownloadCandidate> routes(
@@ -62,6 +65,22 @@ class FakeArchive extends ArchiveApiClient {
 }
 
 void main() {
+  test(
+    'legacy online heartbeat without transport hints cannot become a WAN route',
+    () {
+      final legacy = PeerStatus(
+        deviceId: 'my-pc',
+        irohNodeId: paired.irohNodeId,
+        online: true,
+        lastSeen: DateTime.utc(2026),
+      );
+      expect(routes([legacy], pair: paired).map((r) => r.route), [
+        'LanDirect',
+        'ServerArchive',
+      ]);
+    },
+  );
+
   test('paired LAN, exact stable-identity WAN, then archive', () {
     final plan = routes([
       peer('other-pc', 'other-node'),
@@ -71,7 +90,9 @@ void main() {
     expect(plan[0].nodeId, 'old-node');
     expect(plan[0].lanAddrs, isNotEmpty);
     expect(plan[1].nodeId, 'old-node');
-    expect(plan[1].lanAddrs, isEmpty);
+    expect(plan[1].lanAddrs, ['203.0.113.10:4321']);
+    expect(plan[1].relayUrl, 'https://relay.example.test/');
+    expect(plan[1].useFreshHints, isTrue);
     expect(plan[1].token, paired.token);
   });
 
@@ -115,6 +136,8 @@ void main() {
             ({
               required nodeId,
               required lanAddrs,
+              String? relayUrl,
+              required bool useFreshHints,
               required token,
               required relativePath,
               required destPath,
@@ -153,6 +176,8 @@ void main() {
           ({
             required nodeId,
             required lanAddrs,
+            String? relayUrl,
+            required bool useFreshHints,
             required token,
             required relativePath,
             required destPath,
@@ -183,6 +208,8 @@ void main() {
             ({
               required nodeId,
               required lanAddrs,
+              String? relayUrl,
+              required bool useFreshHints,
               required token,
               required relativePath,
               required destPath,
