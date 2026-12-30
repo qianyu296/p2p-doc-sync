@@ -21,14 +21,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Ensure Chinese glyph coverage for mock screenshots
-        run: |
-          if ! fc-list :lang=zh-cn | grep -q .; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq fonts-noto-cjk
-            fc-cache -f
-          fi
-          fc-list :lang=zh-cn | head -3 || true
       - name: Install pinned browser testing library
         run: npm install --prefix /tmp/doc-sync-ui-lab --no-package-lock --no-audit --no-fund playwright@1.62.1
       - name: Test local mock only
