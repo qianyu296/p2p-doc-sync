@@ -21,9 +21,13 @@ jobs:
       - name: Targeted shared core and server unit tests
         run: cargo test --locked -p shared-core -p archive-server -p mobile-core
       - name: Real isolated P2P loopback direct-path observation test
-        run: cargo test --locked -p shared-core trusted_p2p::tests::real_local_quic_pair_read_and_revoke -- --ignored --nocapture
+        run: |
+          set -o pipefail
+          cargo test --locked -p shared-core trusted_p2p::tests::real_local_quic_pair_read_and_revoke -- --ignored --nocapture | tee direct-lab.log
       - name: Real private HTTPS relay outage and restart recovery
-        run: cargo test --locked -p shared-core trusted_p2p::tests::real_self_hosted_relay_only_transfer_and_allowlist -- --ignored --nocapture
+        run: |
+          set -o pipefail
+          cargo test --locked -p shared-core trusted_p2p::tests::real_self_hosted_relay_only_transfer_and_allowlist -- --ignored --nocapture | tee relay-lab.log
       - name: Real endpoint restart using changed address and persisted authorization
         run: cargo test --locked -p shared-core trusted_p2p::tests::real_restart_updates_address_preserves_identity_and_permissions -- --ignored --nocapture
       - name: Verify fail-closed relay deployment preflight
@@ -32,3 +36,30 @@ jobs:
         run: |
           cargo build --locked -p archive-server
           python3 crates/server/archive_auth_smoke.py target/debug/archive-server
+      - name: Summarize isolated connection metrics
+        if: always()
+        run: |
+          python3 - <<'PYCODE'
+          import json, os, pathlib
+          rows=[]
+          for name in ["direct-lab.log","relay-lab.log"]:
+              path=pathlib.Path(name)
+              if not path.exists(): continue
+              for line in path.read_text().splitlines():
+                  if line.startswith("LAB_METRICS "):
+                      rows.append(json.loads(line.split(" ",1)[1]))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as report:
+              print("## Isolated connection baselines (not cross-NAT)",file=report)
+              print("|Route|Success|SHA-256|Connect P50/P95 ms|Transfer P50/P95 ms|",file=report)
+              print("|---|---:|---:|---:|---:|",file=report)
+              for r in rows:
+                  print(f'|{r["route"]}|{r["successful"]}/{r["attempts"]}|{r["sha256_matches"]}/{r["attempts"]}|{r["connect_ms_p50"]:.1f}/{r["connect_ms_p95"]:.1f}|{r["transfer_ms_p50"]:.1f}/{r["transfer_ms_p95"]:.1f}|',file=report)
+          pathlib.Path("local-connection-metrics.json").write_text(json.dumps(rows,indent=2))
+          PYCODE
+      - name: Save lab metrics only (no application package)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: isolated-connection-metrics
+          path: local-connection-metrics.json
+          if-no-files-found: ignore
