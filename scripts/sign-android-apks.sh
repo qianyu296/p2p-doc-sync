@@ -59,9 +59,7 @@ for abi in arm64-v8a x86_64; do
         --ks-pass env:P2P_ANDROID_KEYSTORE_PASSWORD --key-pass env:P2P_ANDROID_KEY_PASSWORD \
         --out "$dst" "$src" || fail "$abi APK signing failed"
     details="$("$bt/apksigner" verify --verbose --print-certs "$dst")" || fail "$abi APK signature verification failed"
-    cert="$(printf '%s\n' "$details" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | tr '[:upper:]' '[:lower:]')"
-    [[ "$cert" =~ ^[a-f0-9]{64}$ ]] || fail "$abi APK certificate digest unavailable or ambiguous"
-    [[ "$(printf '%s\n' "$details" | grep -cE '^Signer #[0-9]+ certificate SHA-256 digest:')" = 1 ]] || fail "$abi APK must have exactly one signing certificate"
+    cert="$(printf '%s\n' "$details" | python3 scripts/android_certificate_digest.py)" || fail "$abi APK certificate digest unavailable or ambiguous"
     if [[ "$mode" = release ]]; then [[ "$cert" = "${P2P_ANDROID_CERT_SHA256,,}" ]] || fail "$abi APK certificate pin mismatch"; fi
     if [[ -n "$certificate" ]]; then [[ "$cert" = "$certificate" ]] || fail "ABI signing certificates disagree"; fi
     certificate="$cert"
