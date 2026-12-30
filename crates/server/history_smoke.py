@@ -116,6 +116,24 @@ def verify(executable, desktop=None):
             assert request("GET","/api/admin/history",auth=device)[0] == 403
             assert request("GET",route+"/preview",auth=device)[0] == 403
             assert request("POST",route+"/restore",{"expected_current":{"state":"absent"}},auth=device)[0] == 403
+            # Old independent grants default to no history privileges.
+            device_route="/api/history/"+chosen["id"]
+            assert request("GET","/api/history",auth=device)[0] == 403
+            assert request("POST",device_route+"/restore",{"expected_current":{"state":"absent"}},auth=device)[0] == 403
+            invalid={"read":True,"upload":True,"delete":False,"history_restore":True}
+            assert request("POST","/api/admin/devices",{"label":"invalid history grant","permissions":invalid})[0]==400
+            read_perm={"read":True,"upload":False,"delete":False,"history_read":True}
+            code,result=request("POST","/api/admin/devices",{"label":"history reader","permissions":read_perm})
+            assert code==201
+            history_reader=json.loads(result)
+            restore_perm={"read":True,"upload":True,"delete":False,"history_read":True,"history_restore":True}
+            code,result=request("POST","/api/admin/devices",{"label":"history restorer","permissions":restore_perm})
+            assert code==201
+            history_restorer=json.loads(result)
+            assert request("GET","/api/history",auth=history_reader["token"])[0]==200
+            assert request("GET",device_route+"/preview",auth=history_reader["token"])[0]==200
+            assert request("GET","/api/admin/history",auth=history_reader["token"])[0]==403
+            assert request("POST",device_route+"/restore",{"expected_current":{"state":"absent"}},auth=history_reader["token"])[0]==403
             expected = json.loads(request("GET",route+"/preview")[1])["current"]
             assert expected == {"state":"absent"}
             assert request("POST",route+"/restore",{})[0] == 422
@@ -149,5 +167,15 @@ def verify(executable, desktop=None):
             assert request("POST",broken+"/restore",{"expected_current":current})[0] == 500
             assert request("GET","/api/files/download/doc.txt")[1] == b"bbbb"
             print("PASS overwrite restore snapshots current version; corrupted historical bytes cannot overwrite archive")
+            # The separate restore grant survives restart; ordinary and
+            # read-only history credentials still cannot perform restoration.
+            device_route="/api/history/"+chosen["id"]
+            restored_preview=json.loads(request("GET",device_route+"/preview",auth=history_restorer["token"])[1])
+            assert request("POST",device_route+"/restore",{"expected_current":restored_preview["current"]},auth=history_restorer["token"])[0]==200
+            assert request("GET","/api/files/download/doc.txt")[1]==b"aaaa"
+            assert request("DELETE","/api/admin/devices/"+history_restorer["device"]["id"])[0]==204
+            assert request("GET","/api/history",auth=history_restorer["token"])[0] in (401,429)
+            print("PASS separate opt-in history read/restore grants, restart persistence, precondition and revocation")
+
 if __name__ == "__main__":
     verify(str(pathlib.Path(sys.argv[1]).resolve()),str(pathlib.Path(sys.argv[2]).resolve()) if len(sys.argv)>2 else None)
