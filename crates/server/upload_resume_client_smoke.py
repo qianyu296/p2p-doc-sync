@@ -102,8 +102,19 @@ def run(server, client):
             assert refused.returncode!=0
             assert (archive/copy_path).read_bytes()==b"local conflicting revision"
             assert (archive/"folder/document.bin").read_bytes()==payload
+            # Exact Windows transport sends a stricter version precondition
+            # only for the administrator-approved replacement.
+            preview=request("/api/admin/conflict-preview",{"path":copy_path})
+            args=[client,url,token,str(copy_source),copy_path,preview["sha256"],preview["version"]]
+            explicit=subprocess.run(args,capture_output=True,text=True,timeout=30)
+            assert explicit.returncode==0,explicit.stderr
+            assert (archive/copy_path).read_bytes()==b"different content"
+            stale=subprocess.run(args,capture_output=True,text=True,timeout=30)
+            assert stale.returncode!=0
+            assert (archive/copy_path).read_bytes()==b"different content"
+            assert (archive/"folder/document.bin").read_bytes()==payload
         print("PASS exact desktop upload helper resumed at 4194304 bytes after server restart; 6 MiB full SHA-256 verified; duplicate retry did not reupload")
-        print("PASS guarded conflict copy leaves original and existing copy intact; repeated copy idempotent")
+        print("PASS guarded conflict copy leaves original and existing copy intact; repeated copy idempotent; explicit snapshot overwrite succeeds only with fresh preview")
 
 
 if __name__ == "__main__":

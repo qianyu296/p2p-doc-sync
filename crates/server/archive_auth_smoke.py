@@ -442,7 +442,11 @@ def verify(executable: pathlib.Path) -> None:
             path = "explicit-overwrite.txt"
             assert req("POST","/api/files/upload?path="+path,master,b"remote one")[0]==200
             preview_path="/api/admin/conflict-preview"
-            assert req("POST",preview_path,reader["token"],{"path":path})[0]==403
+            # The original reader was revoked earlier; distinguish an expired
+            # credential (401) from a live read-only grant lacking admin rights (403).
+            assert req("POST",preview_path,reader["token"],{"path":path})[0]==401
+            active_reader=issue("Preview read-only fixture",role_reader)
+            assert req("POST",preview_path,active_reader["token"],{"path":path})[0]==403
             assert req("POST",preview_path,writer["token"],{"path":path})[0]==403
             assert req("POST",preview_path,master,{"path":"../outside"})[0]==400
             code,body=req("POST",preview_path,master,{"path":path})

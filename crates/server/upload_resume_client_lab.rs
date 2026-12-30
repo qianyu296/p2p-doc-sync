@@ -25,7 +25,8 @@ async fn main() {
         &args[4],
         size,
         &digest,
-        None,
+        args.get(5).map(String::as_str),
+        args.get(6).map(String::as_str),
         |event| events.push(event),
     )
     .await;
