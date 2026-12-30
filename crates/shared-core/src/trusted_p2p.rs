@@ -73,11 +73,17 @@ impl OwnerDeviceState {
             registry: DeviceRegistryStore::open(path)?,
         })
     }
-    pub fn issue_invite(&mut self) -> Result<PairInvite, PairError> {
-        self.pairing.issue(Instant::now())
+    pub fn issue_invite(&mut self) -> Result<PairInvite, StoreError> {
+        if !self.registry.is_healthy() {
+            return Err(StoreError::Unavailable);
+        }
+        Ok(self.pairing.issue(Instant::now())?)
     }
     pub fn pending(&self) -> Option<PairRequest> {
         self.pairing.pending(Instant::now())
+    }
+    pub fn is_approved(&self, request_id: &str) -> bool {
+        self.pairing.is_approved(request_id, Instant::now())
     }
     pub fn approve(&mut self, id: &str, permissions: DevicePermissions) -> Result<(), PairError> {
         self.pairing.approve(id, permissions, Instant::now())
@@ -108,8 +114,38 @@ impl TrustedP2pNode {
         Ok(Self { endpoint })
     }
 
+    pub async fn bind_from_bytes(bytes: &[u8; 32]) -> Result<Self> {
+        Self::bind(SecretKey::from_bytes(bytes)).await
+    }
+
     pub fn node_id(&self) -> NodeId {
         self.endpoint.node_id()
+    }
+    pub fn local_addrs(&self) -> Vec<String> {
+        let (v4, v6) = self.endpoint.bound_sockets();
+        let mut addresses = if v4.ip().is_unspecified() {
+            crate::p2p::enumerate_lan_ipv4()
+                .into_iter()
+                .map(|ip| format!("{ip}:{}", v4.port()))
+                .collect::<Vec<_>>()
+        } else {
+            vec![v4.to_string()]
+        };
+        if let Some(v6) = v6 {
+            if !v6.ip().is_unspecified() {
+                addresses.push(v6.to_string());
+            }
+        }
+        addresses
+    }
+
+    pub async fn connect_by_id(&self, id: &str, addresses: &[String]) -> Result<TrustedSession> {
+        let node_id: NodeId = id.parse().context("invalid peer identity")?;
+        let addresses: Result<Vec<std::net::SocketAddr>, _> =
+            addresses.iter().map(|a| a.parse()).collect();
+        let addresses = addresses.context("invalid peer address")?;
+        self.connect(NodeAddr::from_parts(node_id, None, addresses))
+            .await
     }
 
     pub async fn node_addr(&self) -> Result<NodeAddr> {
@@ -716,7 +752,10 @@ mod tests {
             let sandbox = sandbox.clone();
             async move { pc.serve(sandbox, owner).await }
         });
-        let phone_session = phone.connect(addr.clone()).await.unwrap();
+        let phone_session = phone
+            .connect_by_id(&pc.node_id().to_string(), &[direct.to_string()])
+            .await
+            .unwrap();
         let attacker_session = attacker.connect(addr).await.unwrap();
         assert!(phone_session.list("change-me-token").await.is_err());
         let invite = owner.lock().await.issue_invite().unwrap();

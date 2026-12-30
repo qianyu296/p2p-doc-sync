@@ -9,3 +9,5 @@ pub use protocol::{
 pub use sandbox::{SandboxError, SharedSandbox};
 
 pub mod trusted_p2p;
+
+pub use iroh::NodeId;

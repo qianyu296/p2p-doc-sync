@@ -285,6 +285,12 @@ impl PairingManager {
             .map(|p| p.request.clone())
     }
 
+    pub fn is_approved(&self, request_id: &str, now: Instant) -> bool {
+        self.pending.as_ref().is_some_and(|p| {
+            p.request.request_id == request_id && now < p.request.expires_at && p.approved.is_some()
+        })
+    }
+
     pub fn approve(
         &mut self,
         request_id: &str,
