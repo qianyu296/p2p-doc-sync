@@ -1,0 +1,107 @@
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:p2p_doc_sync_mobile/api_client.dart';
+
+const goodToken =
+    'a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3';
+
+void main() {
+  test('default and malformed credentials are rejected', () {
+    for (final token in [
+      '',
+      'change-me-token',
+      List.filled(64, 'a').join(),
+      '$goodToken\n',
+      '$goodToken ',
+    ]) {
+      expect(isValidAccessToken(token), isFalse);
+    }
+    expect(isValidAccessToken(goodToken), isTrue);
+    expect(
+      isValidAccessToken('G3hxSGd0qK0xJz8nr5Wv1Pky2YgCZqA0pM1P6dG37AA'),
+      isTrue,
+    );
+  });
+
+  test('remote archive rejects plaintext and embedded credentials', () {
+    for (final url in [
+      'http://127.0.0.1:8080',
+      'http://[::1]:8080',
+      'https://archive.example.test',
+    ]) {
+      expect(() => validateArchiveUrl(url), returnsNormally);
+    }
+    for (final url in [
+      'http://192.168.1.6:8080',
+      'http://localhost:8080',
+      'http://example.test',
+      'https://user:password@example.test',
+      'https://archive.example.test/?token=secret',
+      'file:///tmp',
+    ]) {
+      expect(() => validateArchiveUrl(url), throwsFormatException);
+    }
+  });
+
+  test('invalid token is refused before any HTTP request', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    var requests = 0;
+    server.listen((request) async {
+      requests++;
+      request.response.statusCode = 401;
+      await request.response.close();
+    });
+    try {
+      final api = ArchiveApiClient(
+        baseUrl: 'http://127.0.0.1:${server.port}',
+        authToken: 'change-me-token',
+      );
+      await expectLater(api.getQuota(), throwsFormatException);
+      expect(requests, 0);
+    } finally {
+      await server.close(force: true);
+    }
+  });
+
+  test('authenticated API and download never follow redirects', () async {
+    final origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final target = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    var destinationRequests = 0;
+    var originRequests = 0;
+    target.listen((request) async {
+      destinationRequests++;
+      request.response.write('must not be accessed');
+      await request.response.close();
+    });
+    origin.listen((request) async {
+      originRequests++;
+      expect(request.headers.value('Authorization'), 'Bearer $goodToken');
+      request.response.statusCode = 302;
+      request.response.headers.set(
+        'Location',
+        'http://127.0.0.1:${target.port}/other',
+      );
+      await request.response.close();
+    });
+    final temp = await Directory.systemTemp.createTemp('p2p-security-test-');
+    try {
+      final api = ArchiveApiClient(
+        baseUrl: 'http://127.0.0.1:${origin.port}',
+        authToken: goodToken,
+      );
+      await expectLater(api.getQuota(), throwsException);
+      await expectLater(
+        api.downloadFile('example.txt', '${temp.path}/example.txt'),
+        throwsException,
+      );
+      expect(originRequests, 2);
+      expect(destinationRequests, 0);
+      expect(await File('${temp.path}/example.txt').exists(), isFalse);
+    } finally {
+      await origin.close(force: true);
+      await target.close(force: true);
+      await temp.delete(recursive: true);
+    }
+  });
+}

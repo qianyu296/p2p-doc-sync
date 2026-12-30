@@ -42,7 +42,7 @@ FileEntry document() => FileEntry(
 );
 
 class FakeArchive extends ArchiveApiClient {
-  FakeArchive() : super(baseUrl: serverUrl, authToken: 'test-token');
+  FakeArchive() : super(baseUrl: serverUrl, authToken: 'a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3');
   int calls = 0;
   bool fail = false;
   @override
@@ -223,7 +223,7 @@ void main() {
       final chunk = List<int>.generate(65536, (i) => i % 256);
       final expected = List<int>.generate(chunk.length * 24, (i) => i % 256);
       server.listen((req) async {
-        expect(req.headers.value('Authorization'), 'Bearer test-token');
+        expect(req.headers.value('Authorization'), 'Bearer a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3');
         expect(req.uri.pathSegments.last, '中文 空格.bin');
         req.response.contentLength = expected.length;
         for (var i = 0; i < 24; i++) {
@@ -234,7 +234,7 @@ void main() {
       });
       final api = ArchiveApiClient(
         baseUrl: 'http://127.0.0.1:${server.port}',
-        authToken: 'test-token',
+        authToken: 'a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3',
       );
       final downloaded = await api.downloadFile(
         'folder/中文 空格.bin',
@@ -270,7 +270,7 @@ void main() {
       });
       final api = ArchiveApiClient(
         baseUrl: 'http://127.0.0.1:${server.port}',
-        authToken: 'test-token',
+        authToken: 'a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3',
       );
       for (final name in ['missing.txt', 'truncated.txt']) {
         final path = '${root.path}/$name';
