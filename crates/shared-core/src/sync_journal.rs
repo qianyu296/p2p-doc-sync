@@ -1,0 +1,540 @@
+//! Durable, bounded desktop synchronization journal. The journal is scoped to
+//! one canonical source folder and archive URL; credentials are never stored.
+use crate::integrity::{is_valid_sha256, sha256_hex};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, Metadata, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const MAX_ENTRIES: usize = 10_000;
+const MAX_JOURNAL_BYTES: u64 = 32 * 1024 * 1024;
+const DEBOUNCE_MS: u64 = 800;
+const MAX_RETRY_MS: u64 = 120_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JournalScope {
+    pub root: String,
+    pub archive_url: String,
+}
+impl JournalScope {
+    pub fn new(root: String, archive_url: String) -> Result<Self> {
+        if root.is_empty()
+            || root.len() > 4096
+            || archive_url.is_empty()
+            || archive_url.len() > 2048
+        {
+            bail!("invalid synchronization scope");
+        }
+        Ok(Self { root, archive_url })
+    }
+
+    fn file_name(&self) -> Result<String> {
+        let serialized = serde_json::to_vec(self)?;
+        Ok(format!(
+            "{}.json",
+            sha256_hex(&Sha256::digest(serialized).into())
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileStamp {
+    pub size: u64,
+    pub modified_ns: u64,
+}
+impl FileStamp {
+    pub fn from_metadata(meta: &Metadata) -> Result<Self> {
+        if !meta.is_file() {
+            bail!("not a regular file");
+        }
+        let modified = meta
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos().min(u64::MAX as u128) as u64)
+            .unwrap_or(0);
+        Ok(Self {
+            size: meta.len(),
+            modified_ns: modified,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum TaskState {
+    Pending { failures: u32, due_ms: u64 },
+    Complete { sha256: String },
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    stamp: FileStamp,
+    status: TaskState,
+}
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct JournalData {
+    version: u8,
+    scope: JournalScope,
+    entries: BTreeMap<String, Entry>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct QueueSummary {
+    pub pending: usize,
+    pub retrying: usize,
+    pub completed: usize,
+}
+#[derive(Debug, Clone)]
+pub struct PendingTask {
+    pub relative_path: String,
+    pub stamp: FileStamp,
+    pub failures: u32,
+}
+
+pub struct SyncJournal {
+    file: PathBuf,
+    data: JournalData,
+    healthy: bool,
+    _lock: File,
+}
+
+pub fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+fn valid_relative(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 4096
+        && path.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && !part
+                    .chars()
+                    .any(|c| c.is_control() || c == '\\' || c == ':')
+        })
+}
+fn pending(stamp: FileStamp, now: u64) -> Entry {
+    Entry {
+        stamp,
+        status: TaskState::Pending {
+            failures: 0,
+            due_ms: now.saturating_add(DEBOUNCE_MS),
+        },
+    }
+}
+fn validate(data: &JournalData, scope: &JournalScope) -> Result<()> {
+    if data.version != 1 || &data.scope != scope || data.entries.len() > MAX_ENTRIES {
+        bail!("invalid or mismatched synchronization journal");
+    }
+    for (path, entry) in &data.entries {
+        if !valid_relative(path) {
+            bail!("invalid journal path");
+        }
+        if let TaskState::Complete { sha256 } = &entry.status {
+            if !is_valid_sha256(sha256) {
+                bail!("invalid confirmed digest");
+            }
+        }
+    }
+    Ok(())
+}
+
+impl SyncJournal {
+    pub fn open(directory: &Path, scope: JournalScope, now_ms: u64) -> Result<Self> {
+        fs::create_dir_all(directory)?;
+        let file = directory.join(scope.file_name()?);
+        // OS-level advisory lock (released automatically on process crash).
+        // Separate from the atomically replaced JSON file itself.
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(file.with_extension("lock"))?;
+        lock.try_lock()
+            .map_err(|_| anyhow!("synchronization scope is already active in another process"))?;
+        let mut data = match File::open(&file) {
+            Ok(existing) => {
+                if existing.metadata()?.len() > MAX_JOURNAL_BYTES {
+                    bail!("oversized synchronization journal");
+                }
+                let mut bytes = Vec::new();
+                existing
+                    .take(MAX_JOURNAL_BYTES + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+                    bail!("oversized synchronization journal");
+                }
+                serde_json::from_slice::<JournalData>(&bytes)
+                    .context("corrupted synchronization journal")?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => JournalData {
+                version: 1,
+                scope: scope.clone(),
+                entries: BTreeMap::new(),
+            },
+            Err(e) => return Err(e.into()),
+        };
+        validate(&data, &scope)?;
+        // A clock adjustment or a long offline interval must never prevent
+        // recovery for an unbounded duration.
+        for entry in data.entries.values_mut() {
+            if let TaskState::Pending { due_ms, .. } = &mut entry.status {
+                *due_ms = (*due_ms).min(now_ms.saturating_add(MAX_RETRY_MS));
+            }
+        }
+        persist(&file, &data)?;
+        Ok(Self {
+            file,
+            data,
+            healthy: true,
+            _lock: lock,
+        })
+    }
+
+    pub fn confirmed_digest(&self, path: &str, stamp: FileStamp) -> Option<&str> {
+        let entry = self.data.entries.get(path)?;
+        if entry.stamp != stamp {
+            return None;
+        }
+        match &entry.status {
+            TaskState::Complete { sha256 } => Some(sha256),
+            _ => None,
+        }
+    }
+
+    pub fn clamp_deadlines(&mut self, now: u64) -> Result<()> {
+        let bound = now.saturating_add(MAX_RETRY_MS);
+        if !self
+            .data
+            .entries
+            .values()
+            .any(|e| matches!(e.status,TaskState::Pending{due_ms,..} if due_ms>bound))
+        {
+            return Ok(());
+        }
+        let mut next = self.data.clone();
+        for e in next.entries.values_mut() {
+            if let TaskState::Pending { due_ms, .. } = &mut e.status {
+                *due_ms = (*due_ms).min(bound);
+            }
+        }
+        self.commit(next)
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        self.healthy
+    }
+    pub fn scope(&self) -> &JournalScope {
+        &self.data.scope
+    }
+
+    fn commit(&mut self, next: JournalData) -> Result<()> {
+        if !self.healthy {
+            bail!("synchronization journal unavailable");
+        }
+        validate(&next, &self.data.scope)?;
+        if next == self.data {
+            return Ok(());
+        }
+        if let Err(error) = persist(&self.file, &next) {
+            self.healthy = false;
+            return Err(error);
+        }
+        self.data = next;
+        Ok(())
+    }
+
+    /// Reconcile a complete bounded directory snapshot. Files no longer in the
+    /// source directory are removed from the local queue only; no remote delete.
+    pub fn reconcile(
+        &mut self,
+        files: Vec<(String, FileStamp)>,
+        force: bool,
+        now: u64,
+    ) -> Result<()> {
+        if files.len() > MAX_ENTRIES {
+            bail!("synchronization entry limit reached");
+        }
+        let mut next = self.data.clone();
+        next.entries.clear();
+        for (path, stamp) in files {
+            if !valid_relative(&path) || next.entries.contains_key(&path) {
+                bail!("invalid directory snapshot");
+            }
+            let current = self.data.entries.get(&path);
+            let entry = if !force && current.is_some_and(|e| e.stamp == stamp) {
+                current.unwrap().clone()
+            } else {
+                pending(stamp, now)
+            };
+            next.entries.insert(path, entry);
+        }
+        self.commit(next)
+    }
+
+    /// Watch notifications are explicit edit signals even if the OS metadata
+    /// has coarse timestamp precision. Keep this change durable before sending.
+    pub fn observe_edits(&mut self, files: Vec<(String, FileStamp)>, now: u64) -> Result<()> {
+        let mut next = self.data.clone();
+        for (path, stamp) in files {
+            if !valid_relative(&path) {
+                bail!("invalid edited relative path");
+            }
+            next.entries.insert(path, pending(stamp, now));
+        }
+        self.commit(next)
+    }
+
+    pub fn remove_local(&mut self, path: &str) -> Result<()> {
+        let mut next = self.data.clone();
+        next.entries.remove(path);
+        self.commit(next)
+    }
+
+    /// Job remains pending on disk throughout hashing and upload (at least
+    /// once delivery after a process crash). Commit completion only after
+    /// verified upload success and a matching source stamp.
+    pub fn complete(&mut self, task: &PendingTask, digest: String) -> Result<bool> {
+        if !is_valid_sha256(&digest) {
+            bail!("invalid completed digest");
+        }
+        let mut next = self.data.clone();
+        let Some(e) = next.entries.get_mut(&task.relative_path) else {
+            return Ok(false);
+        };
+        if e.stamp != task.stamp || !matches!(e.status, TaskState::Pending { .. }) {
+            return Ok(false);
+        }
+        e.status = TaskState::Complete { sha256: digest };
+        self.commit(next)?;
+        Ok(true)
+    }
+
+    pub fn retry(&mut self, task: &PendingTask, now: u64, minimum_ms: u64) -> Result<(u32, u64)> {
+        let mut next = self.data.clone();
+        let e = next
+            .entries
+            .get_mut(&task.relative_path)
+            .ok_or_else(|| anyhow!("task no longer present"))?;
+        if e.stamp != task.stamp {
+            bail!("task changed while processing");
+        }
+        let TaskState::Pending { failures, due_ms } = &mut e.status else {
+            bail!("task already completed");
+        };
+        *failures = failures.saturating_add(1);
+        let delay = (5000 * (1u64 << (failures.saturating_sub(1)).min(5)))
+            .max(minimum_ms)
+            .min(MAX_RETRY_MS);
+        *due_ms = now.saturating_add(delay);
+        let count = *failures;
+        self.commit(next)?;
+        Ok((count, delay))
+    }
+
+    pub fn retry_pending_now(&mut self, now: u64) -> Result<()> {
+        let mut next = self.data.clone();
+        for e in next.entries.values_mut() {
+            if let TaskState::Pending { due_ms, .. } = &mut e.status {
+                *due_ms = now;
+            }
+        }
+        self.commit(next)
+    }
+
+    pub fn next_due(&self, now: u64) -> Option<PendingTask> {
+        if !self.healthy {
+            return None;
+        }
+        self.data
+            .entries
+            .iter()
+            .filter_map(|(path, entry)| {
+                if let TaskState::Pending { failures, due_ms } = entry.status {
+                    if due_ms <= now {
+                        return Some((
+                            due_ms,
+                            PendingTask {
+                                relative_path: path.clone(),
+                                stamp: entry.stamp,
+                                failures,
+                            },
+                        ));
+                    }
+                }
+                None
+            })
+            .min_by_key(|(due, _)| *due)
+            .map(|(_, task)| task)
+    }
+
+    pub fn summary(&self) -> QueueSummary {
+        let mut summary = QueueSummary::default();
+        for e in self.data.entries.values() {
+            match e.status {
+                TaskState::Pending { failures, .. } => {
+                    summary.pending += 1;
+                    if failures > 0 {
+                        summary.retrying += 1;
+                    }
+                }
+                TaskState::Complete { .. } => summary.completed += 1,
+            }
+        }
+        summary
+    }
+}
+
+fn persist(path: &Path, data: &JournalData) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("missing synchronization journal directory"))?;
+    let bytes = serde_json::to_vec(data)?;
+    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+        bail!("synchronization journal exceeds storage limit");
+    }
+    let mut stage = tempfile::NamedTempFile::new_in(parent)?;
+    stage.write_all(&bytes)?;
+    stage.as_file().sync_all()?;
+    stage.persist(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const DIGEST: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    fn scope(url: &str) -> JournalScope {
+        JournalScope::new("fixture/root".into(), url.into()).unwrap()
+    }
+    fn stamp(n: u64) -> FileStamp {
+        FileStamp {
+            size: n,
+            modified_ns: n,
+        }
+    }
+    #[test]
+    fn crash_before_confirmed_success_keeps_pending_job_and_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut j = SyncJournal::open(temp.path(), scope("https://a.test"), 1000).unwrap();
+        j.observe_edits(vec![("a.txt".into(), stamp(3))], 1000)
+            .unwrap();
+        let job = j.next_due(1800).unwrap();
+        assert_eq!(job.failures, 0);
+        drop(j); // simulate process loss during upload
+        let mut j = SyncJournal::open(temp.path(), scope("https://a.test"), 2000).unwrap();
+        let job = j.next_due(2000).unwrap();
+        assert_eq!(j.retry(&job, 2000, 0).unwrap(), (1, 5000));
+        drop(j);
+        let mut j = SyncJournal::open(temp.path(), scope("https://a.test"), 2500).unwrap();
+        assert!(j.next_due(6999).is_none());
+        let task = j.next_due(7000).unwrap();
+        assert_eq!(task.failures, 1);
+        assert!(j.complete(&task, DIGEST.into()).unwrap());
+        drop(j);
+        let mut j = SyncJournal::open(temp.path(), scope("https://a.test"), 8000).unwrap();
+        j.reconcile(vec![("a.txt".into(), stamp(3))], false, 8000)
+            .unwrap();
+        assert_eq!(j.summary().completed, 1);
+        assert!(j.next_due(10000).is_none());
+        j.reconcile(vec![("a.txt".into(), stamp(4))], false, 10000)
+            .unwrap();
+        assert_eq!(j.next_due(10800).unwrap().stamp, stamp(4));
+    }
+    #[test]
+    fn changing_scope_never_replays_previous_pending_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut a = SyncJournal::open(temp.path(), scope("https://a.test"), 100).unwrap();
+        a.observe_edits(vec![("old.txt".into(), stamp(1))], 100)
+            .unwrap();
+        let b = SyncJournal::open(temp.path(), scope("https://b.test"), 200).unwrap();
+        assert_eq!(b.summary().pending, 0);
+        assert!(SyncJournal::open(temp.path(), scope("https://a.test"), 1000).is_err());
+        drop(a);
+        assert_eq!(
+            SyncJournal::open(temp.path(), scope("https://a.test"), 1000)
+                .unwrap()
+                .summary()
+                .pending,
+            1
+        );
+    }
+    #[test]
+    fn corrupt_journal_fails_closed_and_is_not_overwritten() {
+        let temp = tempfile::tempdir().unwrap();
+        let s = scope("https://a.test");
+        let j = SyncJournal::open(temp.path(), s.clone(), 100).unwrap();
+        let file = j.file.clone();
+        drop(j);
+        fs::write(&file, b"corrupt").unwrap();
+        assert!(SyncJournal::open(temp.path(), s, 100).is_err());
+        assert_eq!(fs::read(file).unwrap(), b"corrupt");
+    }
+    #[test]
+    fn changes_during_upload_are_not_marked_complete_and_removal_is_local() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut j = SyncJournal::open(temp.path(), scope("https://a.test"), 0).unwrap();
+        j.observe_edits(vec![("a.txt".into(), stamp(3))], 0)
+            .unwrap();
+        let older = j.next_due(800).unwrap();
+        j.observe_edits(vec![("a.txt".into(), stamp(5))], 1000)
+            .unwrap();
+        assert!(!j.complete(&older, DIGEST.into()).unwrap());
+        assert_eq!(j.next_due(1800).unwrap().stamp, stamp(5));
+        j.reconcile(vec![], false, 2000).unwrap();
+        assert_eq!(j.summary().pending, 0);
+        assert!(j
+            .observe_edits(vec![("../escape".into(), stamp(3))], 0)
+            .is_err());
+    }
+    #[test]
+    fn retry_delay_capped_and_clock_rollback_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let s = scope("https://a.test");
+        let mut j = SyncJournal::open(temp.path(), s.clone(), 1_000_000).unwrap();
+        j.observe_edits(vec![("a.txt".into(), stamp(2))], 1_000_000)
+            .unwrap();
+        let mut now = 1_000_800;
+        for expected in [5000, 10000, 20000, 40000, 80000, 120000, 120000] {
+            let task = j.next_due(now).unwrap();
+            let (_, delay) = j.retry(&task, now, 0).unwrap();
+            assert_eq!(delay, expected);
+            now += delay;
+        }
+        drop(j);
+        let j = SyncJournal::open(temp.path(), s, 0).unwrap();
+        assert!(j.next_due(MAX_RETRY_MS).is_some());
+    }
+    #[test]
+    fn failed_persist_disables_new_work_and_preserves_last_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("journal");
+        let mut j = SyncJournal::open(&directory, scope("https://a.test"), 0).unwrap();
+        j.observe_edits(vec![("a.txt".into(), stamp(3))], 0)
+            .unwrap();
+        fs::remove_file(&j.file).unwrap();
+        fs::create_dir(&j.file).unwrap();
+        assert!(j
+            .observe_edits(vec![("b.txt".into(), stamp(4))], 1)
+            .is_err());
+        assert!(!j.is_healthy());
+        assert!(j.next_due(1000).is_none());
+        assert_eq!(j.summary().pending, 1);
+    }
+}

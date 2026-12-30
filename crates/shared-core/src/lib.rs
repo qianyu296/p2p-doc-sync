@@ -4,6 +4,7 @@ pub mod integrity;
 pub mod p2p;
 pub mod protocol;
 pub mod sandbox;
+pub mod sync_journal;
 
 pub use protocol::{
     DownloadRoute, FileEntry, LanQrPayload, PeerReachability, PeerStatus, QuotaStatus, UploadTarget,
