@@ -40,6 +40,7 @@ const http = require('node:http');
         ['b-sheet.xlsx',200,'2026-12-26T10:00:00Z'],['c-audio.mp3',600,'2026-12-25T10:00:00Z'],['d-log.md',800,'2026-12-24T10:00:00Z'],
       ].map(([relative_path,size_bytes,modified_at])=>({relative_path,size_bytes,modified_at})));
       let delayList=false;
+      let activeRelay=fresh?"":"https://private-relay.invalid",savedRelay=activeRelay,relayRevision=0,restartBlocked=true;
       let sharedPath=fresh?null:'D:/fixture/Documents', paired=!fresh, pickerCalls=0;
       let archiveSaved=!fresh&&!readOnly,cleanupEnabled=false,cleanupFail=false,pendingPairing=null,qrExpirySecs=120,deviceLabel='我的手机',includeArchiveFolder=false,downloadOutcome='cancel';
       const fixtureToken='synthetic-independent-device-token-not-a-real-secret';
@@ -59,7 +60,7 @@ const http = require('node:http');
             reject(Error('verification failed'));
           };});
         },
-        get_config:()=>({shared_dir:sharedPath,server_url:archiveSaved?'https://mock.invalid':'http://127.0.0.1:8080',has_archive_token:archiveSaved,archive_configured:archiveSaved,config_read_only:readOnly,autostart_enabled:false,relay_url:''}),
+        get_config:()=>({shared_dir:sharedPath,server_url:archiveSaved?'https://mock.invalid':'http://127.0.0.1:8080',has_archive_token:archiveSaved,archive_configured:archiveSaved,config_read_only:readOnly,autostart_enabled:false,relay_url:savedRelay}),
         save_server_settings:()=>{if(readOnly)throw Error('locked');archiveSaved=true;},
         choose_shared_directory:()=>++pickerCalls===1?null:'D:/fixture/NewDocs',
         set_shared_directory:(args)=>{if(readOnly)throw Error('locked');sharedPath=args.path;return sharedPath;},
@@ -81,7 +82,9 @@ const http = require('node:http');
         pairing_snapshot:()=>({pending:pendingPairing,devices:paired?[{label:deviceLabel,node_id:'fixture-public-id',list:true,download:true,upload:false,last_access_seconds_ago:12,active_download_requests:1}]:[]}),
         approve_device_pairing:({requestId})=>{if(pendingPairing?.request_id!==requestId)throw Error('wrong request');pendingPairing.approved=true;},
         rename_trusted_device:({nodeId,label})=>{if(nodeId!=='fixture-public-id')throw Error('wrong node');deviceLabel=label;},
-        get_relay_state:()=>({active_url:fresh?'':'https://private-relay.invalid',saved_url:fresh?'':'https://private-relay.invalid',node_id:'fixture-public-id',online:relayOnline}),
+        get_relay_state:()=>({active_url:activeRelay,saved_url:savedRelay,node_id:'fixture-public-id',online:relayOnline,restart_revision:!readOnly&&relayRevision>0&&savedRelay!==activeRelay?relayRevision:null}),
+        save_relay_settings:({relayUrl})=>{if(readOnly||relayUrl.startsWith('http:'))throw Error('invalid private relay');if(relayUrl!==savedRelay){savedRelay=relayUrl;relayRevision++;}return savedRelay;},
+        restart_client:({revision,confirmed})=>{if(!confirmed||revision!==relayRevision||savedRelay===activeRelay)throw Error('stale restart');if(restartBlocked)throw Error('还有后台任务正在处理，请稍后重试；未重启');},
         generate_lan_qr:()=>({svg:'<svg viewBox="0 0 40 40"><rect width="40" height="40" fill="black"/></svg>',payload:{fixture:'not-a-credential'}}),
         list_archive_devices:()=>[],
         issue_archive_device:()=>({token:fixtureToken,device:{id:'fixture-device'},qr_svg:'<svg viewBox="0 0 40 40"><rect width="40" height="40" fill="black"/></svg>',expires_at:Math.floor(Date.now()/1000)+qrExpirySecs}),
@@ -98,7 +101,7 @@ const http = require('node:http');
           purgeNonce=null;historyPurged=true;return historyQuota();
         },
       };
-      window.__fixture={calls, delayList:()=>{delayList=true;}, emit:(event,payload)=>listeners[event]?.({payload}), emitUpdate, failUpdate:()=>finishUpdate?.(),
+      window.__fixture={calls, allowRestart:()=>{restartBlocked=false;}, delayList:()=>{delayList=true;}, emit:(event,payload)=>listeners[event]?.({payload}), emitUpdate, failUpdate:()=>finishUpdate?.(),
         fail:()=>{serverFailed=true;listFailed=true;relayOnline=false;}, relayConnected:()=>{relayOnline=true;}, approve:()=>{paired=true;}, reviewConflict:(busy)=>{showConflict=true;workerBusy=busy;},requestPair:()=>{paired=false;pendingPairing={request_id:'fixture-request',node_id:'fixture-public-id',label:'我的手机',approved:false};},claimPair:()=>{paired=true;pendingPairing=null;},shortQr:()=>{qrExpirySecs=2;},failCleanup:()=>{cleanupFail=true;},archiveFolders:(shown)=>{includeArchiveFolder=shown;},downloadOutcome:(value)=>{downloadOutcome=value;}};
       window.__TAURI__={core:{invoke:async(cmd,args)=>{calls.push({cmd,args});if(!(cmd in data))throw Error('unexpected fixture command: '+cmd);return data[cmd](args);}},
         event:{listen:async(event,fn)=>{listeners[event]=fn;return ()=>delete listeners[event];}}};
@@ -497,6 +500,64 @@ const http = require('node:http');
     await enlarged.evaluate(e=>e.remove());
     assert.deepEqual(errors,[]);
     console.log('PASS #33 file types, sort both directions, filter/search, loading, history page categories, file shortcut, toast redaction, status capsules, keyboard and narrow themes');
+    // P2 relay UI: no restart before a successful changed save, no restart
+    // on cancellation/invalid save/reverted config, exact revision on confirm.
+    await page.setViewportSize({width:1100,height:800});
+    await page.goto(url+'/');
+    await page.locator('#metricDevices').filter({hasText:'1'}).waitFor();
+    const p2nav=page.getByRole('navigation',{name:'应用导航'});
+    await p2nav.getByRole('button',{name:'设备',exact:true}).click();
+    const uploadFuture=page.getByLabel('手机回传（尚未开放）',{exact:true});
+    assert.equal(await uploadFuture.isEnabled(),false);
+    assert.equal(await uploadFuture.isChecked(),false);
+    assert.equal(await page.getByLabel('下载（现有授权）',{exact:true}).isChecked(),true);
+    await p2nav.getByRole('button',{name:'设置',exact:true}).click();
+    await page.locator('details.advanced>summary').click();
+    const restart=page.locator('#restartRelayBtn');
+    const restartCalls=()=>page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='restart_client').map(c=>c.args));
+    assert.equal(await restart.isVisible(),false);
+    await page.locator('#saveRelayBtn').click(); // same persisted address
+    await page.locator('#relayStatus').filter({hasText:'尚未连接'}).waitFor();
+    assert.equal(await restart.isVisible(),false);
+    await page.locator('#relayUrl').fill('http://invalid.test');
+    await page.locator('#saveRelayBtn').click();
+    await page.locator('#relayStatus').filter({hasText:'保存失败'}).waitFor();
+    assert.equal(await restart.isVisible(),false);
+    assert.deepEqual(await restartCalls(),[]);
+    await page.locator('#relayUrl').fill('https://new-private.invalid');
+    await page.locator('#saveRelayBtn').click();
+    await restart.waitFor();assert.equal(await restart.isEnabled(),true);
+    assert.deepEqual(await restartCalls(),[]); // save ≠ restart
+    page.once('dialog',d=>d.dismiss());await restart.click();
+    assert.deepEqual(await restartCalls(),[]);
+    // Returning to active URL removes pending relaunch, even after a save.
+    await page.locator('#relayUrl').fill('https://private-relay.invalid');await page.locator('#saveRelayBtn').click();
+    await page.locator('#relayStatus').filter({hasText:'尚未连接'}).waitFor();
+    assert.equal(await restart.isVisible(),false);
+    await page.locator('#relayUrl').fill('https://another-private.invalid');await page.locator('#saveRelayBtn').click();
+    await restart.waitFor();
+    page.once('dialog',d=>d.accept());await restart.click();
+    await page.locator('#relayStatus').filter({hasText:'还有后台任务正在处理'}).waitFor();
+    assert.deepEqual(await restartCalls(),[{revision:3,confirmed:true}]);
+    assert.equal(await restart.isEnabled(),true);
+    // Unsaved edits invalidate the UI action and cannot use a stale revision.
+    await page.locator('#relayUrl').fill('https://unsaved.invalid');
+    assert.equal(await restart.isVisible(),false);
+    await page.locator('#relayUrl').fill('https://another-private.invalid');
+    await page.locator('#refreshRelayBtn').click();await restart.waitFor();
+    await page.evaluate(()=>window.__fixture.allowRestart());
+    page.once('dialog',d=>d.accept());await restart.click();
+    await page.locator('#relayStatus').filter({hasText:'已请求客户端重启'}).waitFor();
+    assert.deepEqual(await restartCalls(),[{revision:3,confirmed:true},{revision:3,confirmed:true}]);
+    assert.equal(await restart.isEnabled(),false);
+    // Native tray emits only an allowlisted action code. Unknown strings
+    // (potentially raw paths/credentials) must not produce notifications.
+    await page.evaluate(()=>window.__fixture.emit('tray-action-status','private-file-token'));
+    assert.doesNotMatch(await page.locator('#toastStack').textContent(),/private-file-token/);
+    await page.evaluate(()=>window.__fixture.emit('tray-action-status','open_failed'));
+    await page.locator('#toastStack').filter({hasText:'无法打开共享目录'}).waitFor();
+    assert.deepEqual(errors,[]);
+    console.log('PASS #32 P2 disabled future permission, changed relay revision, cancellation, busy retry, revert and stale edits, explicit confirmed restart, tray allowlist');
     console.log('PASS #32 P0 LAN-only mode and guided save, pairing claim, cleanup confirmation, independent QR display and expiry');
     console.log('PASS actual desktop first use: cancelled picker, preview without mutation, explicit saved path, no archive requirement, genuine paired receipt, finish and config lock');
     console.log('PASS real desktop entry: confirmed overview, navigation, file filtering, cancel/confirm deletion, history, queue, acknowledged bytes, hidden invite/config, themes, failure and 540px layout');

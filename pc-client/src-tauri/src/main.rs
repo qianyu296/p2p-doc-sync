@@ -15,6 +15,7 @@ mod history_client;
 mod identity;
 mod sync;
 mod sync_admission;
+mod tray_policy;
 
 use config::{
     archive_client, archive_file_url, archive_is_configured, load_config, require_saved_archive_settings, save_config, validate_archive_settings, PcConfig,
@@ -27,7 +28,7 @@ use shared_core::{
     trusted_p2p::{validate_private_relay, OwnerDeviceState, TrustedP2pNode},
     FileEntry, LanQrPayload, NodeId, QuotaStatus, SharedSandbox,
 };
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use sync::SyncManager;
 use tauri::{
     menu::{Menu, MenuItem},
@@ -46,6 +47,16 @@ struct PcState {
     archive_download_gate: Mutex<()>,
     history_restore: Mutex<Option<history_client::Intent>>,
     history_purge: Mutex<Option<history_client::PurgeIntent>>,
+    // Shared by local mutations, initialization and the durable journal worker.
+    // Restart takes the exclusive side without waiting on in-flight writes.
+    lifecycle: Arc<tray_policy::LifecycleGate>,
+    relay_revision: AtomicU64,
+}
+
+impl PcState {
+    fn operation(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, String> {
+        tray_policy::operation(&self.lifecycle)
+    }
 }
 
 #[derive(Serialize)]
@@ -98,6 +109,7 @@ async fn save_server_settings(
     auth_token: String,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<(), String> {
+    let _operation = state.operation()?;
     // An empty password field is a request to retain the existing token at
     // the exact current URL, never a request to send it to another origin.
     let snapshot = state.config.read().await.clone();
@@ -142,19 +154,26 @@ struct RelayState {
     active_url: Option<String>,
     online: bool,
     node_id: Option<String>,
+    restart_revision: Option<u64>,
 }
 
 #[tauri::command]
 async fn get_relay_state(state: tauri::State<'_, Arc<PcState>>) -> Result<RelayState, String> {
-    let saved_url = state.config.read().await.relay_url.clone();
+    let cfg = state.config.read().await;
     let node = state.p2p.read().await.clone();
+    let active_url = node.as_ref().and_then(|n| n.configured_relay());
+    let restart_revision = tray_policy::relay_restart_revision(
+        state.relay_revision.load(Ordering::Acquire),
+        &cfg.relay_url,
+        active_url.as_deref(),
+        cfg.config_read_only,
+    );
     Ok(RelayState {
-        saved_url,
-        active_url: node.as_ref().and_then(|n| n.configured_relay()),
-        online: node
-            .as_ref()
-            .is_some_and(|n| n.reachability().relay_url.is_some()),
+        saved_url: cfg.relay_url.clone(),
+        active_url,
+        online: node.as_ref().is_some_and(|n| n.reachability().relay_url.is_some()),
         node_id: node.as_ref().map(|n| n.node_id().to_string()),
+        restart_revision,
     })
 }
 
@@ -163,6 +182,7 @@ async fn save_relay_settings(
     relay_url: String,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<String, String> {
+    let _operation = state.operation()?;
     let normalized = if relay_url.trim().is_empty() {
         String::new()
     } else {
@@ -171,11 +191,57 @@ async fn save_relay_settings(
             .to_string()
     };
     let mut cfg = state.config.write().await;
+    let changed = cfg.relay_url != normalized;
     let mut next = cfg.clone();
     next.relay_url = normalized.clone();
     save_config(&next).map_err(|_| "中继配置保存失败，现有配置未更改".to_string())?;
     *cfg = next;
+    if changed {
+        state.relay_revision.fetch_add(1, Ordering::AcqRel);
+    }
     Ok(normalized)
+}
+
+#[tauri::command]
+async fn restart_client(
+    revision: u64,
+    confirmed: bool,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<PcState>>,
+    updates: tauri::State<'_, desktop_update::UpdateManager>,
+) -> Result<(), String> {
+    if !confirmed {
+        return Err("请先明确确认重启".into());
+    }
+    let _restart = tray_policy::relaunch(&state.lifecycle)?;
+    let _updater = updates.try_relaunch_guard()?;
+    let cfg = state.config.read().await;
+    let node = state.p2p.read().await.clone();
+    let active_url = node.as_ref().and_then(|n| n.configured_relay());
+    if tray_policy::relay_restart_revision(
+        state.relay_revision.load(Ordering::Acquire),
+        &cfg.relay_url,
+        active_url.as_deref(),
+        cfg.config_read_only,
+    ) != Some(revision) {
+        return Err("中继设置已变化或不需要重启，请刷新状态".into());
+    }
+    drop(cfg);
+    // Prevent new P2P claims/authorizations while relaunching. Existing
+    // authenticated downloads must finish; list requests only read data.
+    let owner = state.owner_devices.read().await.clone();
+    let _owner_guard = if let Some(owner) = owner.as_ref() {
+        let guard = owner.try_lock().map_err(|_| "P2P 正在处理授权或访问，请稍后重试".to_string())?;
+        if guard.devices().iter().any(|d| guard.activity(d.node_id).active_download_requests > 0) {
+            return Err("手机正在下载，请等待传输完成后重启".into());
+        }
+        Some(guard)
+    } else {
+        None
+    };
+    // Tauri performs its official desktop restart. Exclusive guards remain
+    // held until process exit, so no local write/upload can start in this gap.
+    app.restart()
 }
 
 fn validate_share_boundary(sandbox: &SharedSandbox) -> Result<(), String> {
@@ -219,6 +285,7 @@ async fn set_shared_directory(
     path: String,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<String, String> {
+    let _operation = state.operation()?;
     let _directory_update = state.shared_root_update.lock().await;
     if state.config.read().await.config_read_only {
         return Err("配置不可读，已禁止修改共享文件夹".into());
@@ -252,6 +319,7 @@ async fn set_autostart_enabled(
     enabled: bool,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<bool, String> {
+    let _operation = state.operation()?;
     let mut cfg = state.config.write().await;
     if cfg.config_read_only {
         return Err("配置不可读，已禁止更改开机启动".into());
@@ -272,6 +340,7 @@ async fn set_autostart_enabled(
 
 #[tauri::command]
 async fn sync_now(state: tauri::State<'_, Arc<PcState>>) -> Result<(), String> {
+    let _operation = state.operation()?;
     require_saved_archive_settings(&*state.config.read().await)?;
     let sb_guard = state.sandbox.read().await;
     let Some(sb) = sb_guard.as_ref() else {
@@ -306,6 +375,7 @@ async fn keep_remote_revision(
     path: String,
     action_id: String,
 ) -> Result<(), String> {
+    let _operation = state.operation()?;
     let manager = state
         .sync_manager
         .read()
@@ -321,6 +391,7 @@ async fn copy_conflict_revision(
     path: String,
     action_id: String,
 ) -> Result<String, String> {
+    let _operation = state.operation()?;
     let manager = state
         .sync_manager
         .read()
@@ -334,6 +405,7 @@ async fn copy_conflict_revision(
 async fn preview_conflict_overwrite(
     state: tauri::State<'_, Arc<PcState>>, path: String, action_id: String,
 ) -> Result<sync::OverwritePreviewView, String> {
+    let _operation = state.operation()?;
     let manager = state.sync_manager.read().await.clone()
         .ok_or_else(|| "同步组件正在初始化".to_string())?;
     let sb = state.sandbox.read().await.clone()
@@ -344,12 +416,14 @@ async fn preview_conflict_overwrite(
 async fn confirm_conflict_overwrite(
     state: tauri::State<'_, Arc<PcState>>, nonce: String,
 ) -> Result<(), String> {
+    let _operation = state.operation()?;
     let manager = state.sync_manager.read().await.clone()
         .ok_or_else(|| "同步组件正在初始化".to_string())?;
     manager.confirm_overwrite(nonce).await
 }
 #[tauri::command]
 async fn cancel_conflict_overwrite(state: tauri::State<'_, Arc<PcState>>) -> Result<(), String> {
+    let _operation = state.operation()?;
     let manager = state.sync_manager.read().await.clone()
         .ok_or_else(|| "同步组件正在初始化".to_string())?;
     manager.cancel_overwrite().await;
@@ -358,6 +432,7 @@ async fn cancel_conflict_overwrite(state: tauri::State<'_, Arc<PcState>>) -> Res
 
 #[tauri::command]
 async fn retry_sync_pending(state: tauri::State<'_, Arc<PcState>>) -> Result<(), String> {
+    let _operation = state.operation()?;
     require_saved_archive_settings(&*state.config.read().await)?;
     let manager = state
         .sync_manager
@@ -371,6 +446,7 @@ async fn retry_sync_pending(state: tauri::State<'_, Arc<PcState>>) -> Result<(),
 
 #[tauri::command]
 async fn toggle_sync_pause(state: tauri::State<'_, Arc<PcState>>) -> Result<bool, String> {
+    let _operation = state.operation()?;
     require_saved_archive_settings(&*state.config.read().await)?;
     let manager = state
         .sync_manager
@@ -444,6 +520,7 @@ struct DownloadedArchiveView { path: String, bytes: u64 }
 
 #[tauri::command]
 async fn download_archive_to_local(path:String, window:tauri::WebviewWindow, state:tauri::State<'_,Arc<PcState>>) -> Result<Option<DownloadedArchiveView>,String> {
+    let _operation = state.operation()?;
     let _gate=state.archive_download_gate.try_lock().map_err(|_|"已有存档下载正在进行，请等待完成".to_string())?;
     let cfg=state.config.read().await.clone();require_saved_archive_settings(&cfg)?;
     let owner=window.hwnd().map_err(|_|"无法获取当前窗口")?.0 as isize;
@@ -470,6 +547,10 @@ async fn download_archive_to_local(path:String, window:tauri::WebviewWindow, sta
 
 #[tauri::command]
 async fn locate_shared_file(path:Option<String>, state:tauri::State<'_,Arc<PcState>>) -> Result<(),String> {
+    locate_shared_path(path, state.inner().as_ref()).await
+}
+
+async fn locate_shared_path(path: Option<String>, state: &PcState) -> Result<(), String> {
     let sandbox=state.sandbox.read().await.clone().ok_or_else(||"请先配置共享文件夹".to_string())?;
     let target=if let Some(relative)=path.as_deref(){
         if !shared_core::sandbox::desktop_share_eligible(relative){return Err("文件或路径不可定位".into());}
@@ -513,6 +594,7 @@ async fn preview_history_restore(
     id: String,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<history_client::PreviewView, String> {
+    let _operation = state.operation()?;
     let cfg = state.config.read().await.clone();
     let (view, intent) = history_client::preview(&cfg, id).await?;
     let current = state.config.read().await;
@@ -528,6 +610,7 @@ async fn restore_history_version(
     nonce: String,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<QuotaStatus, String> {
+    let _operation = state.operation()?;
     let cfg = state.config.read().await.clone();
     let intent = state
         .history_restore
@@ -542,6 +625,7 @@ async fn restore_history_version(
 }
 #[tauri::command]
 async fn cancel_history_restore(state: tauri::State<'_, Arc<PcState>>) -> Result<(), String> {
+    let _operation = state.operation()?;
     *state.history_restore.lock().await = None;
     *state.history_purge.lock().await = None;
     Ok(())
@@ -552,6 +636,7 @@ async fn preview_history_purge(
     id: String,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<history_client::PurgePreviewView, String> {
+    let _operation = state.operation()?;
     let cfg = state.config.read().await.clone();
     let (view, intent) = history_client::preview_purge(&cfg, id).await?;
     let current = state.config.read().await;
@@ -568,6 +653,7 @@ async fn purge_history_version(
     nonce: String,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<history_client::PurgeStatus, String> {
+    let _operation = state.operation()?;
     let cfg = state.config.read().await.clone();
     let intent = state.history_purge.lock().await.take()
         .ok_or_else(|| "历史删除预览已失效，请重新预览".to_string())?;
@@ -582,6 +668,7 @@ async fn delete_server_file(
     path: String,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<QuotaStatus, String> {
+    let _operation = state.operation()?;
     let cfg = state.config.read().await.clone();
     require_saved_archive_settings(&cfg)?;
     let url = archive_file_url(&cfg.server_url, &path)?;
@@ -629,6 +716,7 @@ async fn set_server_cleanup_settings(
     retention_days: i64,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<CleanupSettings, String> {
+    let _operation = state.operation()?;
     let cfg = state.config.read().await.clone();
     let url = format!(
         "{}/api/settings/cleanup",
@@ -716,6 +804,7 @@ async fn issue_archive_device(
     permissions: ArchivePermissions,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<ArchiveIssueView, String> {
+    let _operation = state.operation()?;
     let cfg = state.config.read().await.clone();
     require_saved_archive_settings(&cfg)?;
     let response = archive_client()
@@ -754,6 +843,7 @@ async fn revoke_archive_device(
     device_id: String,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<(), String> {
+    let _operation = state.operation()?;
     if device_id.len() != 64 || !device_id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("设备 ID 无效".to_string());
     }
@@ -778,6 +868,7 @@ async fn revoke_archive_device(
 
 #[tauri::command]
 async fn generate_lan_qr(state: tauri::State<'_, Arc<PcState>>) -> Result<QrResponse, String> {
+    let _operation = state.operation()?;
     let p2p = state
         .p2p
         .read()
@@ -850,6 +941,7 @@ async fn approve_device_pairing(
     request_id: String,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<(), String> {
+    let _operation = state.operation()?;
     let owner = state
         .owner_devices
         .read()
@@ -869,6 +961,7 @@ async fn deny_device_pairing(
     request_id: String,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<(), String> {
+    let _operation = state.operation()?;
     let owner = state
         .owner_devices
         .read()
@@ -937,6 +1030,7 @@ fn trusted_device_views(owner:&OwnerDeviceState)->Vec<TrustedDeviceView>{
 
 #[tauri::command]
 async fn rename_trusted_device(node_id:String,label:String,state:tauri::State<'_,Arc<PcState>>)->Result<(),String>{
+    let _operation = state.operation()?;
     let node_id:NodeId=node_id.parse().map_err(|_|"无效设备身份".to_string())?;
     let owner=state.owner_devices.read().await.clone().ok_or_else(||"可信设备注册表尚不可用".to_string())?;
     let mut guard=owner.lock_owned().await;
@@ -949,6 +1043,7 @@ async fn revoke_trusted_device(
     node_id: String,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<(), String> {
+    let _operation = state.operation()?;
     let node_id: NodeId = node_id.parse().map_err(|_| "无效设备身份".to_string())?;
     let owner = state
         .owner_devices
@@ -969,15 +1064,17 @@ async fn revoke_trusted_device(
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let status_item = MenuItem::with_id(app, "sync_status", "同步状态：正在读取", false, None::<&str>)?;
     let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
-    let pause_item =
-        MenuItem::with_id(app, "toggle_pause", "暂停/恢复静默同步", true, None::<&str>)?;
+    let open_item = MenuItem::with_id(app, "open_share", "打开共享目录", false, None::<&str>)?;
+    let pause_item = MenuItem::with_id(app, "toggle_pause", "暂停静默同步", false, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &pause_item, &quit_item])?;
+    let menu = Menu::with_items(app, &[&status_item, &show_item, &open_item, &pause_item, &quit_item])?;
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
-        .tooltip("P2P 文档同步助手")
+        .show_menu_on_left_click(false)
+        .tooltip("P2P 文档同步助手 · 状态未确认")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => {
                 if let Some(w) = app.get_webview_window("main") {
@@ -986,40 +1083,47 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     let _ = w.emit("desktop-visibility", true);
                 }
             }
-            "toggle_pause" => {
-                let app_handle = app.clone();
+            "open_share" => {
+                let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let state = app_handle.state::<Arc<PcState>>();
-                    let mgr = state.sync_manager.read().await.clone();
-                    if let Some(mgr) = mgr.as_ref() {
-                        let paused = match mgr.toggle_pause().await {
-                            Ok(paused) => paused,
-                            Err(error) => {
-                                let _ = app_handle.emit(
-                                    "sync-status",
-                                    sync::SyncStatusEvent {
-                                        state: "error".into(),
-                                        message: error,
-                                        quota: None,
-                                    },
-                                );
-                                return;
-                            }
-                        };
-                        let msg = if paused {
-                            "已暂停静默上传"
-                        } else {
-                            "已恢复静默上传"
-                        };
-                        let _ = app_handle.emit(
-                            "sync-status",
-                            sync::SyncStatusEvent {
-                                state: if paused { "paused" } else { "idle" }.to_string(),
-                                message: msg.to_string(),
-                                quota: None,
-                            },
-                        );
+                    let state = handle.state::<Arc<PcState>>();
+                    if locate_shared_path(None, state.inner().as_ref()).await.is_err() {
+                        if let Some(w) = handle.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                            let _ = w.emit("desktop-visibility", true);
+                            let _ = w.emit("tray-action-status", "open_failed");
+                        }
                     }
+                });
+            }
+            "toggle_pause" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = handle.state::<Arc<PcState>>();
+                    let result = async {
+                        let _operation = state.operation()?;
+                        {
+                            let cfg = state.config.read().await;
+                            require_saved_archive_settings(&cfg)?;
+                        }
+                        if state.sandbox.read().await.is_none() {
+                            return Err("请先配置共享目录".to_string());
+                        }
+                        let mgr = state.sync_manager.read().await.clone()
+                            .ok_or_else(|| "同步组件正在初始化".to_string())?;
+                        if !mgr.tray_queue().await.available {
+                            return Err("同步状态未确认".into());
+                        }
+                        mgr.toggle_pause().await
+                    }.await;
+                    let event = match result {
+                        Ok(true) => "paused",
+                        Ok(false) => "resumed",
+                        Err(_) => "pause_failed",
+                    };
+                    // Fixed allowlist only; no raw sync log or path is emitted.
+                    let _ = handle.emit("tray-action-status", event);
                 });
             }
             "quit" => app.exit(0),
@@ -1030,8 +1134,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } = event
-            {
+            } = event {
                 if let Some(w) = tray.app_handle().get_webview_window("main") {
                     let _ = w.show();
                     let _ = w.set_focus();
@@ -1043,8 +1146,45 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     if let Some(icon) = app.default_window_icon().cloned() {
         builder = builder.icon(icon);
     }
-
-    builder.build(app)?;
+    let tray = builder.build(app)?;
+    let handle = app.handle().clone();
+    // Runs while the webview is hidden. No network, filenames, URLs or tokens.
+    // Only update native controls when the scalar snapshot changes.
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+        let mut previous = None;
+        loop {
+            interval.tick().await;
+            let state = handle.state::<Arc<PcState>>();
+            let (archive, read_only, paused) = {
+                let cfg = state.config.read().await;
+                (archive_is_configured(&cfg), cfg.config_read_only, cfg.sync_paused)
+            };
+            let has_root = state.sandbox.read().await.is_some();
+            let manager = state.sync_manager.read().await.clone();
+            // The queue view projects the scalar fields under its read lock;
+            // the tray never even clones path or error-message fields.
+            let queue = if let Some(manager) = manager {
+                Some(manager.tray_queue().await)
+            } else {
+                None
+            };
+            let view = tray_policy::view(archive, has_root, read_only, paused, queue);
+            if previous.as_ref() != Some(&view) {
+                let menu_text = format!("状态：{}", view.status);
+                let tooltip = format!("P2P 文档同步助手 · {}", view.status);
+                // Retry later if any platform update failed.
+                if status_item.set_text(menu_text).is_ok()
+                    && tray.set_tooltip(Some(tooltip)).is_ok()
+                    && open_item.set_enabled(view.open_enabled).is_ok()
+                    && pause_item.set_text(view.pause_action).is_ok()
+                    && pause_item.set_enabled(view.pause_enabled).is_ok()
+                {
+                    previous = Some(view);
+                }
+            }
+        }
+    });
     Ok(())
 }
 
@@ -1093,6 +1233,8 @@ fn main() {
         archive_download_gate: Mutex::new(()),
         history_restore: Mutex::new(None),
         history_purge: Mutex::new(None),
+        lifecycle: Arc::new(RwLock::new(())),
+        relay_revision: AtomicU64::new(0),
     });
 
     let silent_launch = std::env::args().any(|a| a == "--silent");
@@ -1117,6 +1259,7 @@ fn main() {
             let app_handle = app.handle().clone();
             let state_init = state.clone();
             tauri::async_runtime::spawn(async move {
+                let _initializing = state_init.lifecycle.read().await;
                 let result = async {
                     let (key, owner) = tokio::task::spawn_blocking(|| {
                         let key = identity::load_or_create_identity()?;
@@ -1148,6 +1291,7 @@ fn main() {
                             app_handle,
                             state_init.config.clone(),
                             state_init.sandbox.clone(),
+                            state_init.lifecycle.clone(),
                             Some(node.clone()),
                         );
                         install_sync_manager(&state_init, mgr).await;
@@ -1167,6 +1311,7 @@ fn main() {
                             app_handle,
                             state_init.config.clone(),
                             state_init.sandbox.clone(),
+                            state_init.lifecycle.clone(),
                             None,
                         );
                         install_sync_manager(&state_init, mgr).await;
@@ -1193,6 +1338,7 @@ fn main() {
             save_server_settings,
             get_relay_state,
             save_relay_settings,
+            restart_client,
             choose_shared_directory,
             set_shared_directory,
             set_autostart_enabled,

@@ -152,6 +152,7 @@ impl SyncManager {
         app: AppHandle,
         config: Arc<RwLock<PcConfig>>,
         sandbox: Arc<RwLock<Option<SharedSandbox>>>,
+        lifecycle: Arc<crate::tray_policy::LifecycleGate>,
         node: Option<Arc<TrustedP2pNode>>,
     ) -> Arc<Self> {
         // A burst of watcher events cannot grow unlimited memory. If the
@@ -167,6 +168,7 @@ impl SyncManager {
             app.clone(),
             config.clone(),
             sandbox,
+            lifecycle,
             rx,
             defer_rx,
             scan_requested.clone(),
@@ -392,6 +394,17 @@ impl SyncManager {
         view
     }
 
+    pub(crate) async fn tray_queue(&self) -> crate::tray_policy::Queue {
+        let status = self.status.read().await;
+        crate::tray_policy::Queue {
+            available: status.available,
+            busy: self.worker_busy.load(Ordering::Acquire),
+            pending: status.pending,
+            retrying: status.retrying,
+            conflicts: status.conflicts,
+        }
+    }
+
     pub async fn toggle_pause(&self) -> Result<bool, String> {
         let mut cfg = self.config.write().await;
         let mut next = cfg.clone();
@@ -491,6 +504,7 @@ async fn run_sync_worker(
     app: AppHandle,
     config: Arc<RwLock<PcConfig>>,
     sandbox: Arc<RwLock<Option<SharedSandbox>>>,
+    lifecycle: Arc<crate::tray_policy::LifecycleGate>,
     mut rx: mpsc::Receiver<PathBuf>,
     mut defer_rx: mpsc::Receiver<DeferAction>,
     scan_requested: Arc<AtomicBool>,
@@ -534,6 +548,10 @@ async fn run_sync_worker(
             }
             _=tick.tick()=>{}
         }
+        // Own the read side for an entire processing iteration, including
+        // journal saves, reconciliation and upload commit. A confirmed relaunch
+        // can only acquire the exclusive side between iterations.
+        let Ok(_operation) = crate::tray_policy::operation(&lifecycle) else { continue; };
         let cfg = config.read().await.clone();
         let paused = cfg.sync_paused;
         let Some(sb) = sandbox.read().await.as_ref().cloned() else {

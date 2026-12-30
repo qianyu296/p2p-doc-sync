@@ -86,6 +86,15 @@ class TransferFailure implements Exception {
   String toString() => message;
 }
 
+/// The transport reported publication but its final metadata could not be
+/// confirmed. Keep the private output without exposing it or overwriting it
+/// with another route. The caller may redownload to a new, unique destination.
+class PublishedTransferFailure extends TransferFailure {
+  const PublishedTransferFailure() : super(TransferFailureKind.integrity);
+  @override
+  String get message => '文件已写入私有缓存，但未能确认最终校验信息，未开放预览或分享；请刷新后重新下载';
+}
+
 TransferFailure classifyTransferFailure(Object error) {
   if (error is TransferFailure) return error;
   if (error is FormatException)

@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'bounded_image_preview.dart';
 import 'document_actions.dart';
 import 'download_service.dart';
+import 'download_job.dart';
+import 'transfer_cancel_control.dart';
 import 'file_browse.dart';
 import 'file_tree.dart';
 import 'models.dart';
@@ -49,7 +51,18 @@ class GalleryScope {
   final bool Function() current;
   final ValueNotifier<int> changes;
   bool _closed = false;
-  GalleryScope(this.current, this.changes);
+  final void Function()? onJobChanged;
+  DownloadJob? job;
+  GalleryScope(this.current, this.changes, {this.onJobChanged});
+  void jobChanged() {
+    if (active) onJobChanged?.call();
+  }
+
+  void attachJob(DownloadJob value) {
+    job = value;
+    jobChanged();
+  }
+
   bool get active => !_closed && current();
   void close() => _closed = true;
   void requireActive() {
@@ -98,6 +111,8 @@ class _ImageGalleryPageState extends State<ImageGalleryPage> {
   int _request = 0;
   GalleryDocument? _loaded;
   bool _failed = false;
+  TransferCancelled? _cancelled;
+  GalleryScope? _activeRequest;
   bool _zoomed = false;
   @override
   void initState() {
@@ -114,6 +129,7 @@ class _ImageGalleryPageState extends State<ImageGalleryPage> {
       _request++;
       setState(() {
         _loaded = null;
+        _cancelled = null;
         _failed = false;
       });
     }
@@ -127,24 +143,34 @@ class _ImageGalleryPageState extends State<ImageGalleryPage> {
       _index = index;
       _loaded = null;
       _failed = false;
+      _cancelled = null;
       _zoomed = false;
     });
     try {
-      final result = await widget.load(
-        widget.entries[index],
-        GalleryScope(
-          () => mounted && request == _request && widget.scope.active,
-          widget.scope.changes,
-        ),
+      final requestScope = GalleryScope(
+        () => mounted && request == _request && widget.scope.active,
+        widget.scope.changes,
+        onJobChanged: () {
+          if (mounted && request == _request) setState(() {});
+        },
       );
+      _activeRequest = requestScope;
+      final result = await widget.load(widget.entries[index], requestScope);
       if (!mounted || request != _request || !widget.scope.active) {
         await result.discard();
         return;
       }
       setState(() => _loaded = result);
-    } catch (_) {
-      if (mounted && request == _request && widget.scope.active)
-        setState(() => _failed = true);
+    } catch (error) {
+      if (mounted && request == _request && widget.scope.active) {
+        setState(() {
+          if (error is TransferCancelled) {
+            _cancelled = error;
+          } else {
+            _failed = true;
+          }
+        });
+      }
     }
   }
 
@@ -225,6 +251,8 @@ class _ImageGalleryPageState extends State<ImageGalleryPage> {
             children: [
               if (!widget.scope.active)
                 const Text('文件来源授权已变化，请返回列表重新打开。')
+              else if (_cancelled != null)
+                Text(_cancelled.toString())
               else if (_failed) ...[
                 const Text('图片下载未完成或校验失败。'),
                 TextButton(
@@ -235,6 +263,8 @@ class _ImageGalleryPageState extends State<ImageGalleryPage> {
                 const CircularProgressIndicator(),
                 const SizedBox(height: 12),
                 const Text('正在下载并校验图片…'),
+                if (_activeRequest?.job != null)
+                  TransferCancelControl(job: _activeRequest!.job!),
               ],
             ],
           ),

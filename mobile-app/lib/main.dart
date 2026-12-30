@@ -14,6 +14,10 @@ import 'document_actions.dart';
 import 'pairing_poll.dart';
 import 'file_tree.dart';
 import 'image_gallery.dart';
+import 'download_job.dart';
+import 'transfer_history.dart';
+import 'transfer_history_widgets.dart';
+import 'transfer_cancel_control.dart';
 import 'file_browse.dart';
 import 'file_browse_widgets.dart';
 import 'archive_qr.dart';
@@ -180,12 +184,6 @@ class _ActiveDownload {
   const _ActiveDownload(this.title,this.route,this.progress);
 }
 
-class _CompletedDownload {
-  final String title;
-  final DownloadReceipt receipt;
-  const _CompletedDownload(this.title, this.receipt);
-}
-
 class TransferRecoveryNotice extends StatelessWidget {
   final String? title;
   final String message;
@@ -262,7 +260,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String? _lastTransferError;
   String? _lastFailedTitle;
   int? _lastFailedSource;
-  final List<_CompletedDownload> _recentTransfers = [];
+  final _history = TransferHistoryStore();
+  final Map<String,DownloadJob> _downloadJobs = {};
+  final Map<String,TransferHistoryTicket> _historyTickets = {};
+  bool _historyWarning=false;
+  Future<void> _loadTransferHistory() async {
+    try { await _history.load(); if(mounted && _historyWarning) setState(()=>_historyWarning=false); }
+    catch (_) { if(mounted) setState(()=>_historyWarning=true); }
+  }
+  CancellableP2pTransfer? get _cancellableP2p =>
+    RustBridge.supportsDownloadCancellation() ? RustBridge.p2pDownloadCancellable : null;
   bool _autoCleanup = false;
 
   LanQrPayload? _pairedPc;
@@ -281,6 +288,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _updateService = widget.updateService ?? AndroidUpdateService();
     unawaited(_checkAppUpdate());
+    unawaited(_loadTransferHistory());
     _initialize();
     unawaited(_pruneDownloadCaches());
   }
@@ -288,6 +296,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      unawaited(_loadTransferHistory());
       unawaited(_checkAppUpdate());
       unawaited(_pruneDownloadCaches());
       if (_archiveLoaded) unawaited(_onAppResumed());
@@ -848,33 +857,50 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  bool _startTrackedDownload(String key, String title) {
-    if(_activeDownloads.contains(key))return false;
+  DownloadJob? _startTrackedDownload(String key, String title, {GalleryScope? scope}) {
+    if(_activeDownloads.contains(key))return null;
     if(_activeDownloads.length>=4){
       _showSnack('最多同时下载四个文件，请等待现有任务完成');
-      return false;
+      return null;
     }
+    late final DownloadJob job;
+    job=DownloadJob(onChanged:() {
+      if(mounted && identical(_downloadJobs[key],job)) setState((){});
+      scope?.jobChanged();
+    });
     setState((){
       _activeDownloads.add(key);
+      _downloadJobs[key]=job;
+      _historyTickets[key]=_history.begin();
       _transferViews[key]=_ActiveDownload(title,'正在连接',null);
       _lastTransferError=null;
       _lastFailedSource=null;_lastFailedTitle=null;
     });
-    return true;
+    scope?.attachJob(job);
+    return job;
   }
 
-  void _trackDownload(String key,String title,String route,[DownloadProgress? progress]){
-    if(!mounted||!_activeDownloads.contains(key))return;
+  void _trackDownload(String key,DownloadJob job,String title,String route,[DownloadProgress? progress]){
+    if(!mounted||!identical(_downloadJobs[key],job)||job.cancelRequested)return;
     setState(()=>_transferViews[key]=_ActiveDownload(title,route,progress));
   }
 
-  void _finishTrackedDownload(String key) {
+  void _finishTrackedDownload(String key,DownloadJob job) {
+    if(!identical(_downloadJobs[key],job))return;
     _activeDownloads.remove(key);
+    _downloadJobs.remove(key);
+    _historyTickets.remove(key);
     _transferViews.remove(key);
+    job.finish();
     if(mounted)setState((){});
   }
 
   void _recordDownloadError(Object error, FileEntry file, {required int source}) {
+    if(error is TransferCancelled) {
+      // Explicit cancellation is a terminal outcome, never a failure/retry.
+      _showSnack(error.toString());
+      return;
+    }
     final message = safeDownloadError(error);
     if(mounted)setState(() {
       _lastTransferError = message;
@@ -907,59 +933,35 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     return '${(bytes/(1024*1024*1024)).toStringAsFixed(2)} GiB';
   }
 
-  void _completeTrackedDownload(String key, String title, DownloadReceipt receipt) {
-    if (!mounted) return;
-    setState(() {
-      _activeDownloads.remove(key);
-      _transferViews.remove(key);
-      _recentTransfers.insert(0, _CompletedDownload(title, receipt));
-      if (_recentTransfers.length > 20) _recentTransfers.removeLast();
-    });
+  void _completeTrackedDownload(String key,DownloadJob job,String title,DownloadReceipt receipt) {
+    if (!identical(_downloadJobs[key],job)) return;
+    final ticket=_historyTickets[key];
+    final elapsed=receipt.attemptElapsedMs;
+    if(ticket!=null && elapsed!=null) {
+      unawaited(() async {
+        try {
+          final record=TransferHistoryRecord.fromVerifiedReceipt(receipt,attemptElapsedMs:elapsed,
+            archiveResumedBytes:receipt.archiveResumedBytes);
+          final stored=await _history.add(ticket,record,sessionTitle:title);
+          if(stored && mounted && _historyWarning) setState(()=>_historyWarning=false);
+        } catch (_) {
+          if(mounted) setState(()=>_historyWarning=true);
+        }
+      }());
+    }
+    _finishTrackedDownload(key,job);
   }
 
-  String _phaseName(DownloadPhase phase) => switch (phase) {
-    DownloadPhase.receiving => '已写入暂存',
-    DownloadPhase.verifying => '最终完整性校验中',
-    DownloadPhase.published => '已校验并发布',
-  };
-
   Widget _buildTransfersTab() {
-    final scheme = Theme.of(context).colorScheme;
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
       children: [
         _sectionLabel('正在传输', '${_transferViews.length}/4 项'),
         if (_transferViews.isEmpty)
           _infoCard(Icons.swap_vert, '没有正在传输的文件', '打开文件时可以在这里查看实际下载进度。'),
-        for (final item in _transferViews.values)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 10),
-            child: Card(child: Padding(
-              padding: const EdgeInsets.all(15),
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Row(children: [
-                  Icon(Icons.insert_drive_file_outlined, color: scheme.primary),
-                  const SizedBox(width: 10),
-                  Expanded(child: Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontWeight: FontWeight.w600))),
-                ]),
-                const SizedBox(height: 5),
-                Text(item.route, style: Theme.of(context).textTheme.bodySmall),
-                const SizedBox(height: 12),
-                LinearProgressIndicator(
-                  value: item.progress == null || item.progress!.totalBytes == 0 ? null :
-                    (item.progress!.writtenBytes / item.progress!.totalBytes).clamp(0.0, 1.0).toDouble(),
-                  minHeight: 6, borderRadius: BorderRadius.circular(4),
-                ),
-                const SizedBox(height: 8),
-                if (item.progress != null)
-                  Text('${_phaseName(item.progress!.phase)} · ${_transferBytes(item.progress!.writtenBytes)} / ${_transferBytes(item.progress!.totalBytes)}'
-                    '${item.progress!.resumedBytes > 0 ? " · 续传 ${_transferBytes(item.progress!.resumedBytes)}" : ""}',
-                    style: Theme.of(context).textTheme.bodySmall)
-                else const Text('正在建立可信连接'),
-              ]),
-            )),
-          ),
+        for (final entry in _transferViews.entries)
+          ActiveTransferCard(title:entry.value.title,route:entry.value.route,
+            progress:entry.value.progress,job:_downloadJobs[entry.key]!),
         if (_lastTransferError != null)
           TransferRecoveryNotice(
             title: _lastFailedTitle,
@@ -970,15 +972,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             onRetry: _lastFailedSource != null && _lastFailedTitle != null ? _returnToRetryFile : null,
           ),
         const SizedBox(height: 16),
-        _sectionLabel('本次已完成', '${_recentTransfers.length} 项'),
-        if (_recentTransfers.isEmpty)
-          _infoCard(Icons.history, '暂无已完成记录', '此处仅展示本次应用会话中通过校验的读取记录。'),
-        for (final item in _recentTransfers)
-          Padding(padding: const EdgeInsets.only(bottom: 7), child: Card(child: ListTile(
-            leading: Icon(Icons.check_circle_outline, color: scheme.primary),
-            title: Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis),
-            subtitle: Text('${_transferBytes(item.receipt.sizeBytes)} · 校验通过 · ${item.receipt.displayLabel}'),
-          ))),
+        TransferHistoryPanel(store:_history),
+        if(_historyWarning) const Text('部分历史统计未能读取或保存；已校验文件不受影响。'),
         const SizedBox(height: 8),
         Text('通过完整性校验后可预览、分享或「保存到手机」。预览缓存会被系统回收；已保存的公共文件可离线访问。',
           style: Theme.of(context).textTheme.bodySmall),
@@ -1009,40 +1004,38 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       LanQrPayload? pc, ArchiveApiClient? archive, GalleryScope scope) async {
     scope.requireActive();
     final key = '${source == 0 ? 'lan' : 'cloud'}:${file.relativePath}';
-    if (!_startTrackedDownload(key, file.fileName)) throw StateError('download busy');
+    final job=_startTrackedDownload(key,file.fileName,scope:scope);
+    if(job==null) throw StateError('download busy');
     File? destination;
     var keep = false;
     try {
       destination = await createPreviewDestination(await getTemporaryDirectory(), file.fileName);
+      job.checkpoint();
       scope.requireActive();
       // Archive gallery entries are downloaded from the archive itself, never
       // an identically named PC file; PC entries never fall back to archive.
       final routes = source == 0 ? await _currentPcRoutes(pc!) : [const DownloadCandidate('ServerArchive')];
+      job.checkpoint();
       scope.requireActive();
-      DownloadReceipt? receipt;
-      Object? lastFailure;
-      for (final route in routes) {
-        scope.requireActive();
-        try {
-          receipt = await downloadWithFallback(routes: [route], file: file,
-            destPath: destination.path, archive: source == 1 ? archive : null,
-            p2pTransfer: RustBridge.p2pDownloadFile,
-            p2pProgressTransfer: RustBridge.p2pDownloadFile,
-            onAttempt: (r) { if (scope.active) _trackDownload(key, file.fileName, _routeLabel(r)); },
-            onProgress: (r,p) { if (scope.active) _trackDownload(key, file.fileName, _routeLabel(r),p); });
-          break;
-        } catch (error) { lastFailure = error; }
-      }
+      final receipt=await downloadWithFallback(routes:routes,file:file,
+        destPath:destination.path,archive:source==1?archive:null,
+        p2pTransfer:RustBridge.p2pDownloadFile,p2pProgressTransfer:RustBridge.p2pDownloadFile,
+        job:job,cancellableP2pTransfer:_cancellableP2p,isCurrent:()=>scope.active,
+        onAttempt:(r){if(scope.active) _trackDownload(key,job,file.fileName,_routeLabel(r));},
+        onProgress:(r,p){if(scope.active) _trackDownload(key,job,file.fileName,_routeLabel(r),p);});
       scope.requireActive();
-      if (receipt == null) throw lastFailure ?? StateError('no source route');
       final document = VerifiedDocument.fromDownload(destination.path, receipt);
-      _completeTrackedDownload(key, file.fileName, receipt);
+      _completeTrackedDownload(key, job, file.fileName, receipt);
       keep = true;
       return GalleryDocument(document, receipt);
+    } on PublishedTransferFailure {
+      keep=true;
+      rethrow;
     } finally {
-      _finishTrackedDownload(key);
+      _finishTrackedDownload(key,job);
       if (!keep && destination != null) {
-        try { await destination.parent.delete(recursive: true); } on FileSystemException { /* best effort */ }
+        try { await destination.parent.delete(recursive: true); }
+        on FileSystemException { if(job.cancelRequested) throw const TransferCancelled(cleanupFailed:true); }
       }
     }
   }
@@ -1053,18 +1046,23 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       return;
     }
     final key = 'cloud:${file.relativePath}';
-    if (!_startTrackedDownload(key,file.fileName)) return;
+    final job=_startTrackedDownload(key,file.fileName);
+    if(job==null) return;
 
     File? destination;
     var previewOpened = false;
+    var preserveUnconfirmedPublication=false;
     try {
       final api = _api;
+      final paired = _pairedPc;
+      job.checkpoint();
       final peerHints = _pairedPc != null && _rustVersion != null
           ? await _freshPeerHints()
           : const <PeerStatus>[];
+      job.checkpoint();
       final routes = planDownloadRoutes(
         rustAvailable: _rustVersion != null,
-        paired: _pairedPc,
+        paired: paired,
         onlinePeers: peerHints,
       );
       destination = await createPreviewDestination(
@@ -1079,13 +1077,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         archive: api,
         p2pTransfer: RustBridge.p2pDownloadFile,
         p2pProgressTransfer: RustBridge.p2pDownloadFile,
-        onAttempt: (route) => _trackDownload(key,file.fileName,_routeLabel(route)),
-        onProgress: (route,p) => _trackDownload(key,file.fileName,_routeLabel(route),p),
+        job:job,cancellableP2pTransfer:_cancellableP2p,
+        isCurrent:()=>mounted && identical(_verifiedArchive,api) && identical(_pairedPc,paired),
+        onAttempt: (route) => _trackDownload(key,job,file.fileName,_routeLabel(route)),
+        onProgress: (route,p) => _trackDownload(key,job,file.fileName,_routeLabel(route),p),
       );
 
-      if (!mounted) return;
+      if (!mounted || !identical(_verifiedArchive,api) || !identical(_pairedPc,paired)) return;
       final document = VerifiedDocument.fromDownload(destPath, usedRoute);
-      _completeTrackedDownload(key, file.fileName, usedRoute);
+      _completeTrackedDownload(key, job, file.fileName, usedRoute);
       if (action == DocumentAction.preview) {
         previewOpened = true;
         await Navigator.push(
@@ -1103,11 +1103,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         await presentDocumentAction(context, document, action);
       }
     } catch (e) {
-      _recordDownloadError(e, file, source: 1);
+      Object error=e;
+      if(e is PublishedTransferFailure) preserveUnconfirmedPublication=true;
+      if(e is TransferCancelled && destination!=null) {
+        try { await destination.parent.delete(recursive:true); destination=null; }
+        on FileSystemException { error=const TransferCancelled(cleanupFailed:true); }
+      }
+      _recordDownloadError(error, file, source: 1);
     } finally {
-      _finishTrackedDownload(key);
+      _finishTrackedDownload(key,job);
       // Successful previews remain in the app cache for external file viewers.
-      if (!previewOpened && destination != null) {
+      if (!previewOpened && !preserveUnconfirmedPublication && destination != null) {
         try {
           await destination.parent.delete(recursive: true);
         } on FileSystemException {
@@ -1396,9 +1402,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
     final pc = _pairedPc;
     final key = 'lan:${file.relativePath}';
-    if (pc == null || !_startTrackedDownload(key,file.fileName)) return;
+    if(pc==null) return;
+    final job=_startTrackedDownload(key,file.fileName);
+    if(job==null) return;
     File? destination;
     var previewOpened = false;
+    var preserveUnconfirmedPublication=false;
     try {
       destination = await createPreviewDestination(
         await getTemporaryDirectory(),
@@ -1413,12 +1422,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         archive: null,
         p2pTransfer: RustBridge.p2pDownloadFile,
         p2pProgressTransfer: RustBridge.p2pDownloadFile,
-        onAttempt: (route) => _trackDownload(key,file.fileName,_routeLabel(route)),
-        onProgress: (route,p) => _trackDownload(key,file.fileName,_routeLabel(route),p),
+        job:job,cancellableP2pTransfer:_cancellableP2p,
+        isCurrent:()=>mounted && identical(_pairedPc,pc),
+        onAttempt: (route) => _trackDownload(key,job,file.fileName,_routeLabel(route)),
+        onProgress: (route,p) => _trackDownload(key,job,file.fileName,_routeLabel(route),p),
       );
-      if (!mounted) return;
+      if (!mounted || !identical(_pairedPc,pc)) return;
       final document = VerifiedDocument.fromDownload(destPath, usedRoute);
-      _completeTrackedDownload(key, file.fileName, usedRoute);
+      _completeTrackedDownload(key, job, file.fileName, usedRoute);
       if (action == DocumentAction.preview) {
         previewOpened = true;
         await Navigator.push(
@@ -1436,10 +1447,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         await presentDocumentAction(context, document, action);
       }
     } catch (e) {
-      _recordDownloadError(e, file, source: 0);
+      Object error=e;
+      if(e is PublishedTransferFailure) preserveUnconfirmedPublication=true;
+      if(e is TransferCancelled && destination!=null) {
+        try { await destination.parent.delete(recursive:true); destination=null; }
+        on FileSystemException { error=const TransferCancelled(cleanupFailed:true); }
+      }
+      _recordDownloadError(error, file, source: 0);
     } finally {
-      _finishTrackedDownload(key);
-      if (!previewOpened && destination != null) {
+      _finishTrackedDownload(key,job);
+      if (!previewOpened && !preserveUnconfirmedPublication && destination != null) {
         try {
           await destination.parent.delete(recursive: true);
         } on FileSystemException {
@@ -1458,6 +1475,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _pairPoller.stop();
+    _history.dispose();
     for (final epoch in _galleryEpochs) { epoch.dispose(); }
     _serverUrlController.dispose();
     _tokenController.dispose();
@@ -1733,7 +1751,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     quotaKnown: _quota != null, quotaFull: _quota?.isFull == true,
     quotaWarning: _quota?.warningReached == true,
     relayConfigured: _relayActive.isNotEmpty, relayRestartNeeded: _relaySaved != _relayActive,
-    activeTransfers: _transferViews.length, completedTransfers: _recentTransfers.length,
+    activeTransfers: _transferViews.length, completedTransfers: _history.entries.length,
     transferFailed: _lastTransferError != null,
   );
 

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -5,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:crypto/crypto.dart';
 
 import 'models.dart';
+import 'download_job.dart';
 import 'resume_cache_hygiene.dart';
 import 'transfer_failure.dart';
 
@@ -238,11 +240,14 @@ class ArchiveApiClient {
     String relativePath, String destPath, {
     void Function(DownloadProgress progress)? onProgress,
     void Function(String digest)? onVerifiedDigest,
+    DownloadJob? job,
   }) async {
     void report(int bytes,int total,int resumed,DownloadPhase phase) {
+      if(job?.cancelRequested == true) return;
       try { onProgress?.call(DownloadProgress(bytes,total,resumed,phase)); }
       catch (_) { /* Progress observers cannot invalidate an otherwise safe download. */ }
     }
+    job?.checkpoint();
     final authorization = _headers;
     final encodedPath = relativePath
         .split('/')
@@ -258,8 +263,10 @@ class ArchiveApiClient {
         ? resumeRoot!
         : await destination.parent.createTemp('.p2p-download-');
     ArchiveResumeLease? lease;
+    var handleCleanupFailed = false;
 
     try {
+      job?.checkpoint();
       if (persistent) {
         // Validate the destination BEFORE cache maintenance might run. A
         // caller must never place a user-visible document in the cache root.
@@ -286,11 +293,13 @@ class ArchiveApiClient {
         dir, key, maintain: persistent,
       );
       lease = held;
+      job?.checkpoint();
       final partial = held.partial;
       final manifest = held.manifest;
       final newManifest = held.newManifest;
       Future<void> discard() => held.discard();
       for (var attempt = 0; attempt < 2; attempt++) {
+        job?.checkpoint();
         String? version;
         int? savedSize;
         var offset = 0;
@@ -317,16 +326,24 @@ class ArchiveApiClient {
           savedSize = null;
           offset = 0;
         }
+        job?.checkpoint();
         final client = http.Client();
+        final abort = Completer<void>();
         RandomAccessFile? output;
         var invalid = false;
         try {
+          job?.bindAbort(() {
+            if (!abort.isCompleted) abort.complete();
+            client.close();
+          });
+          job?.checkpoint();
           final request =
-              http.Request(
+              http.AbortableRequest(
                   'GET',
                   Uri.parse(
                     '$baseUrl/api/files/download-verified/$encodedPath',
                   ),
+                  abortTrigger: abort.future,
                 )
                 ..followRedirects = false
                 ..headers.addAll({
@@ -340,6 +357,7 @@ class ArchiveApiClient {
           final resp = await client
               .send(request)
               .timeout(const Duration(seconds: 15));
+          job?.checkpoint();
           if (offset > 0 &&
               (resp.statusCode == 409 || resp.statusCode == 416)) {
             await discard();
@@ -382,6 +400,7 @@ class ArchiveApiClient {
           final hasher = sha256.startChunkedConversion(digestResult);
           if (offset > 0) {
             await for (final chunk in partial.openRead(0, offset)) {
+              job?.checkpoint();
               hasher.add(chunk);
             }
           } else {
@@ -393,13 +412,16 @@ class ArchiveApiClient {
             );
             await newManifest.rename(manifest.path);
           }
+          job?.checkpoint();
           final handle = await partial.open(
             mode: offset > 0 ? FileMode.append : FileMode.write,
           );
           output = handle;
+          job?.checkpoint();
           var received = offset;
           final progressClock=Stopwatch()..start();
           report(received,expectedSize,offset,received==expectedSize?DownloadPhase.verifying:DownloadPhase.receiving);
+          job?.checkpoint();
           final trailer = <int>[];
           // Resume may require the server to rehash a large prefix before
           // sending the first suffix byte. No network bytes are retransmitted.
@@ -408,16 +430,22 @@ class ArchiveApiClient {
                 ? const Duration(minutes: 5)
                 : const Duration(seconds: 60),
           )) {
+            job?.checkpoint();
             final remaining = expectedSize - received;
             final dataCount = remaining < chunk.length
                 ? remaining
                 : chunk.length;
             if (dataCount > 0) {
-              hasher.add(
-                dataCount == chunk.length ? chunk : chunk.sublist(0, dataCount),
-              );
-              await handle.writeFrom(chunk, 0, dataCount);
-              received += dataCount;
+              // Bound each synchronous hashing step and awaited write.
+              for (var offsetInChunk = 0; offsetInChunk < dataCount;) {
+                job?.checkpoint();
+                final end = (offsetInChunk + 64*1024 < dataCount) ? offsetInChunk + 64*1024 : dataCount;
+                hasher.add(chunk.sublist(offsetInChunk,end));
+                await handle.writeFrom(chunk, offsetInChunk, end);
+                job?.checkpoint();
+                received += end-offsetInChunk;
+                offsetInChunk=end;
+              }
               if(received==expectedSize||progressClock.elapsedMilliseconds>=250){
                 report(received,expectedSize,offset,received==expectedSize?DownloadPhase.verifying:DownloadPhase.receiving);
                 progressClock.reset();
@@ -431,6 +459,7 @@ class ArchiveApiClient {
               trailer.addAll(chunk.sublist(dataCount));
             }
           }
+          job?.checkpoint();
           hasher.close();
           if (received != expectedSize ||
               trailer.length != 32 ||
@@ -444,15 +473,21 @@ class ArchiveApiClient {
           for (var i = 0; i < 32; i++) {
             if (trailer[i] != actual[i]) matches = false;
           }
+          job?.checkpoint();
           await handle.flush();
+          job?.checkpoint();
           await handle.close();
           output = null;
+          job?.checkpoint();
           if (!matches) {
             await discard();
             if (offset > 0 && attempt == 0) continue;
             throw const FormatException('存档文件 SHA-256 内容校验失败');
           }
+          // Same-isolate synchronous cancellation/publication decision.
+          job?.beginPublication();
           final published = await partial.rename(destination.path);
+          job?.markPublished();
           report(expectedSize,expectedSize,offset,DownloadPhase.published);
           // Publish an export receipt only after the server trailer matched
           // the complete bytes and the private destination rename succeeded.
@@ -464,23 +499,39 @@ class ArchiveApiClient {
           }
           return published;
         } finally {
+          job?.unbindAbort();
           client.close();
           try {
             await output?.close();
+          } catch (_) {
+            if(job?.cancelRequested == true) handleCleanupFailed=true;
+            rethrow;
           } finally {
-            if (invalid) await discard();
+            if (invalid && job?.cancelRequested != true) await discard();
           }
         }
       }
       throw const FormatException('文件版本已变化，请重试下载');
+    } catch (error) {
+      if(job?.cancelRequested == true) {
+        // Only the current held key may be discarded. A competing job's
+        // cached bytes or an already-published destination are untouched.
+        try { await lease?.discard(); } catch (_) { handleCleanupFailed=true; }
+        throw TransferCancelled(cleanupFailed:handleCleanupFailed);
+      }
+      rethrow;
     } finally {
+      final cancelled=job?.cancelRequested == true;
       try {
-        await lease?.release();
+        await lease?.release(requireClose:cancelled);
+      } catch (_) {
+        if(cancelled) throw const TransferCancelled(cleanupFailed:true);
       } finally {
         if (!persistent) {
           try {
             await dir.delete(recursive: true);
           } on FileSystemException {
+            if(cancelled) throw const TransferCancelled(cleanupFailed:true);
             // Preserve the original transfer result.
           }
         }
