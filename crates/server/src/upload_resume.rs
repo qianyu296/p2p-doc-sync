@@ -51,6 +51,10 @@ pub struct StartRequest {
     path: String,
     size_bytes: u64,
     sha256: String,
+    #[serde(default)]
+    guarded: bool,
+    #[serde(default)]
+    base_sha256: Option<String>,
 }
 #[derive(Debug, Serialize)]
 pub struct Progress {
@@ -409,17 +413,17 @@ async fn session_owner(state: &AppState, session: &SessionInfo) -> String {
 /// authorized readable target already has the exact desired bytes. Hash from
 /// one open handle and compare filesystem version before/after; no global
 /// commit lock is held during hashing, only the target path lease.
-fn matching_target(
+fn inspect_target(
     sb: &shared_core::SharedSandbox,
     path: &str,
-    size: u64,
-    digest: &str,
-) -> Result<Option<String>> {
+    expected_size: Option<u64>,
+) -> Result<Option<(String, String)>> {
     let mut file = match sb.open_read(path) {
         Ok(file) => file,
         Err(_) => return Ok(None),
     };
-    if file.metadata()?.len() != size {
+    let size = file.metadata()?.len();
+    if expected_size.is_some_and(|wanted| wanted != size) {
         return Ok(None);
     }
     let before = shared_core::integrity::file_snapshot_version(path, &file)?;
@@ -439,11 +443,8 @@ fn matching_target(
         }
         hash.update(&buffer[..count]);
     }
-    if read == size
-        && sha256_hex(&hash.finalize().into()) == digest
-        && shared_core::integrity::file_snapshot_version(path, &file)? == before
-    {
-        Ok(Some(before))
+    if read == size && shared_core::integrity::file_snapshot_version(path, &file)? == before {
+        Ok(Some((before, sha256_hex(&hash.finalize().into()))))
     } else {
         Ok(None)
     }
@@ -467,17 +468,30 @@ pub async fn start(
             "invalid resumable upload digest",
         ));
     }
+    if req
+        .base_sha256
+        .as_ref()
+        .is_some_and(|digest| !req.guarded || !is_valid_sha256(digest))
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "invalid guarded upload baseline",
+        ));
+    }
     let owner = session_owner(&state, &session).await;
     let lease = state.writes.acquire(&req.path).map_err(lease_error)?;
-    let matched = if session.allows(Access::Read) {
+    let inspected = if session.allows(Access::Read) {
         let sb = state.sandbox.clone();
         let path = req.path.clone();
-        let digest = req.sha256.clone();
-        let size = req.size_bytes;
+        let size = if req.guarded {
+            None
+        } else {
+            Some(req.size_bytes)
+        };
         let hold = lease.clone();
         tokio::task::spawn_blocking(move || {
             let _lease = hold;
-            matching_target(&sb, &path, size, &digest)
+            inspect_target(&sb, &path, size)
         })
         .await
         .map_err(storage_error)?
@@ -499,7 +513,11 @@ pub async fn start(
         sb.resolve_write(&req.path)
             .map_err(|_| err(StatusCode::BAD_REQUEST, "invalid archive path"))?;
         let (existing, version) = existing_snapshot(&sb, &req.path)?;
-        if matched.is_some() && matched == version && existing == req.size_bytes {
+        let current_digest = inspected
+            .as_ref()
+            .filter(|(snapshot, _)| Some(snapshot) == version.as_ref())
+            .map(|(_, digest)| digest.as_str());
+        if current_digest == Some(req.sha256.as_str()) && existing == req.size_bytes {
             let id = key(&owner, &req.path, req.size_bytes, &req.sha256);
             // This scope's old partial is redundant now that exact committed
             // bytes have been verified. Failure to remove is harmless.
@@ -510,6 +528,23 @@ pub async fn start(
                 size_bytes: existing,
                 completed: true,
             }));
+        }
+        if req.guarded {
+            match req.base_sha256.as_deref() {
+                None if version.is_some() => {
+                    return Err(err(
+                        StatusCode::CONFLICT,
+                        "remote file already exists without confirmed baseline",
+                    ))
+                }
+                Some(baseline) if version.is_none() || current_digest != Some(baseline) => {
+                    return Err(err(
+                        StatusCode::CONFLICT,
+                        "remote content changed or was deleted since confirmed baseline",
+                    ))
+                }
+                _ => {}
+            }
         }
         lease
             .reserve(
@@ -764,6 +799,8 @@ mod tests {
             path: "a".into(),
             size_bytes: 6,
             sha256: sha256_hex(&Sha256::digest(b"abcdef").into()),
+            guarded: false,
+            base_sha256: None,
         };
         let store = ResumeStore::open(root.clone(), 10).unwrap();
         let first = store.start(&owner, &req, None, |_| false).unwrap();
@@ -781,6 +818,8 @@ mod tests {
             path: "b".into(),
             size_bytes: 5,
             sha256: "1".repeat(64),
+            guarded: false,
+            base_sha256: None,
         };
         assert_eq!(
             store.start(&owner, &b, None, |_| false).unwrap_err().0,
@@ -815,6 +854,8 @@ mod tests {
             path: "a".into(),
             size_bytes: 6,
             sha256: "2".repeat(64),
+            guarded: false,
+            base_sha256: None,
         };
         let store = ResumeStore::open(root.clone(), 100).unwrap();
         let progress = store.start(&owner, &req, None, |_| false).unwrap();
