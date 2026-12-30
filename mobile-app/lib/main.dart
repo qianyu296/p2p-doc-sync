@@ -43,9 +43,8 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   int _tabIndex = 0;
 
-  final _serverUrlController =
-      TextEditingController(text: 'http://192.168.1.6:8080');
-  final _tokenController = TextEditingController(text: 'change-me-token');
+  final _serverUrlController = TextEditingController();
+  final _tokenController = TextEditingController();
 
   String? _rustVersion;
   bool _loadingCloud = false;
@@ -78,16 +77,30 @@ class _HomePageState extends State<HomePage> {
     final savedPair = prefs.getString('paired_pc');
 
     if (savedUrl != null && savedUrl.isNotEmpty) {
-      _serverUrlController.text = savedUrl;
+      try {
+        validateArchiveUrl(savedUrl);
+        _serverUrlController.text = savedUrl;
+      } on FormatException {
+        await prefs.remove('server_url');
+      }
     }
-    if (savedToken != null && savedToken.isNotEmpty) {
+    if (savedToken != null && isValidAccessToken(savedToken)) {
       _tokenController.text = savedToken;
+    } else if (savedToken != null) {
+      await prefs.remove('auth_token');
     }
     if (savedPair != null && savedPair.isNotEmpty) {
       try {
-        _pairedPc = LanQrPayload.fromJson(
+        final pair = LanQrPayload.fromJson(
             jsonDecode(savedPair) as Map<String, dynamic>);
-      } catch (_) {}
+        if (!isValidAccessToken(pair.token)) {
+          await prefs.remove('paired_pc');
+        } else {
+          _pairedPc = pair;
+        }
+      } catch (_) {
+        await prefs.remove('paired_pc');
+      }
     }
 
     if (mounted) setState(() {});
@@ -95,6 +108,13 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _saveSettings() async {
+    try {
+      validateArchiveSettings(
+        _serverUrlController.text.trim(), _tokenController.text.trim());
+    } on FormatException catch (e) {
+      _showSnack(e.message);
+      return;
+    }
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('server_url', _serverUrlController.text.trim());
     await prefs.setString('auth_token', _tokenController.text.trim());
@@ -242,11 +262,29 @@ class _HomePageState extends State<HomePage> {
           ? RustBridge.parseQr(raw)
           : LanQrPayload.fromJson(jsonDecode(raw) as Map<String, dynamic>);
 
+      if (!isValidAccessToken(payload.token)) {
+        throw const FormatException('配对凭据不安全，请在电脑端重新配置后扫描');
+      }
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('paired_pc', jsonEncode(payload.toJson()));
       if (payload.serverUrl != null && payload.serverUrl!.isNotEmpty) {
-        _serverUrlController.text = payload.serverUrl!;
-        await prefs.setString('server_url', payload.serverUrl!);
+        // A LAN pairing need not have a usable archive URL. Never copy a
+        // clear-text remote address into the authenticated archive client.
+        try {
+          validateArchiveUrl(payload.serverUrl!);
+          if (_serverUrlController.text.trim() != payload.serverUrl) {
+            // Never send a token for the previous archive to a new origin.
+            _tokenController.clear();
+            await prefs.remove('auth_token');
+            _onlinePeers = const [];
+            _cloudFiles = const [];
+            _quota = null;
+          }
+          _serverUrlController.text = payload.serverUrl!;
+          await prefs.setString('server_url', payload.serverUrl!);
+        } on FormatException {
+          _showSnack('配对成功；归档地址请另行填写 HTTPS 地址');
+        }
       }
 
       setState(() => _pairedPc = payload);
@@ -574,7 +612,7 @@ class _HomePageState extends State<HomePage> {
                   controller: _serverUrlController,
                   decoration: const InputDecoration(
                     labelText: '服务器地址',
-                    hintText: 'http://192.168.1.6:8080',
+                    hintText: 'https://archive.example.com',
                     border: OutlineInputBorder(),
                   ),
                 ),
