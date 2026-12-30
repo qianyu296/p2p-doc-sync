@@ -131,7 +131,7 @@ jobs:
       - name: Generate Flutter Android scaffold
         working-directory: mobile-app
         run: |
-          flutter create --platforms=android --org com.local --project-name p2p_doc_sync_mobile .
+          flutter create --no-pub --platforms=android --org com.local --project-name p2p_doc_sync_mobile .
           rm -f test/widget_test.dart
           python3 - <<'PY'
           import re, pathlib
@@ -197,10 +197,12 @@ jobs:
       - name: Flutter pub get & build APK
         working-directory: mobile-app
         run: |
-          flutter pub get
-          flutter analyze lib --no-fatal-infos
-          flutter test test/download_service_test.dart test/archive_security_test.dart test/identity_vault_test.dart test/secure_credentials_test.dart test/preview_text_test.dart test/product_shell_test.dart
-          flutter build apk --release --split-per-abi --target-platform android-arm64,android-x64
+          flutter pub get --enforce-lockfile
+          git diff --exit-code -- pubspec.yaml pubspec.lock
+          flutter analyze --no-pub lib --no-fatal-infos
+          flutter test --no-pub test/download_service_test.dart test/archive_security_test.dart test/identity_vault_test.dart test/secure_credentials_test.dart test/preview_text_test.dart test/product_shell_test.dart
+          flutter build apk --no-pub --release --split-per-abi --target-platform android-arm64,android-x64
+          git diff --exit-code -- pubspec.yaml pubspec.lock
 
       - name: Verify split APKs
         working-directory: mobile-app

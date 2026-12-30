@@ -99,3 +99,42 @@ jobs:
           name: flutter-dependency-review
           path: review/
           if-no-files-found: warn
+  field-offset-resolution:
+    name: Try only a compatible non-yanked field-offset resolution
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Generate a review-only lock candidate (never push or compile)
+        run: |
+          set -euo pipefail
+          mkdir -p review
+          printf '%s\n' "$GITHUB_SHA" > review/commit.txt
+          cp Cargo.lock review/original.lock
+          if grep -A1 '^name = "field-offset"$' Cargo.lock | grep -q '^version = "0.3.7"$'; then
+            cargo update -p field-offset --precise 0.3.6
+            python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          old=tomllib.loads(Path('review/original.lock').read_text())
+          new=tomllib.loads(Path('Cargo.lock').read_text())
+          def non_target(lock):
+              return sorted((p for p in lock['package'] if p['name']!='field-offset'),key=lambda p:(p['name'],p['version'],p.get('source','')))
+          assert non_target(old)==non_target(new), 'resolution would change other packages; manual review required'
+          versions=[p['version'] for p in new['package'] if p['name']=='field-offset']
+          assert versions==['0.3.6'], 'unexpected version'
+          PY
+            git diff -- Cargo.lock > review/field-offset.patch
+            cp Cargo.lock review/candidate.lock
+            sha256sum review/candidate.lock > review/candidate.lock.sha256
+          else
+            echo "The audited yanked version is not locked" > review/status.txt
+          fi
+      - name: Upload candidate resolution for manual diff review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: field-offset-resolution
+          path: review/
+          if-no-files-found: warn
