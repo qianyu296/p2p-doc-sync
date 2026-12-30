@@ -285,7 +285,7 @@ where
         | P2pRequest::UploadToMobileDir { token, .. } => token.as_str(),
     };
 
-    if req_token != expected_token {
+    if !crate::protocol::is_valid_access_token(expected_token) || req_token != expected_token {
         write_frame(
             send,
             &P2pResponse::Error {
@@ -498,6 +498,30 @@ pub fn select_download_route(has_lan_peer: bool, pc_status: Option<&PeerStatus>)
 #[cfg(test)]
 mod download_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unconfigured_and_weak_p2p_credentials_fail_closed() {
+        let sandbox = RwLock::new(None::<SharedSandbox>);
+        let strong = "a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3";
+        for (expected, supplied, authorized) in [
+            ("", "", false),
+            ("change-me-token", "change-me-token", false),
+            (strong, "wrong", false),
+            (strong, strong, true),
+        ] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let (mut recv, mut send) = tokio::io::split(server);
+            write_frame(&mut client, &P2pRequest::ListFiles { token: supplied.to_string() }).await.unwrap();
+            handle_stream(&mut send, &mut recv, &sandbox, expected).await.unwrap();
+            let response: P2pResponse = read_frame(&mut client).await.unwrap();
+            match response {
+                P2pResponse::Error { message } => {
+                    assert_eq!(message.contains("unauthorized"), !authorized);
+                }
+                _ => panic!("no sandbox configured, expected an error"),
+            }
+        }
+    }
 
     #[tokio::test]
     async fn complete_body_uses_declared_length() {
