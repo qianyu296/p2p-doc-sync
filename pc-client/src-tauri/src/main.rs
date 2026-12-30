@@ -4,6 +4,10 @@ mod archive_upload;
 mod autostart;
 mod config;
 #[cfg(windows)]
+mod desktop_update;
+#[cfg(windows)]
+mod desktop_update_policy;
+#[cfg(windows)]
 mod folder_picker;
 mod history_client;
 mod identity;
@@ -943,6 +947,18 @@ async fn install_sync_manager(state: &PcState, mgr: Arc<SyncManager>) {
 
 fn main() {
     let mut initial_cfg = load_config();
+    // The first installed version may replace a portable executable at a new
+    // path. Preserve an already-authorized autostart preference by pointing its
+    // existing entry at the new executable. Never enable a disabled entry or
+    // change startup settings when the saved config is damaged/read-only.
+    if !initial_cfg.config_read_only
+        && initial_cfg.autostart_enabled
+        && autostart::is_autostart_enabled()
+    {
+        if autostart::set_autostart(true).is_err() {
+            tracing::warn!("cannot refresh existing desktop autostart path");
+        }
+    }
     let initial_sandbox = initial_cfg
         .shared_dir
         .as_deref()
@@ -966,9 +982,12 @@ fn main() {
     let silent_launch = std::env::args().any(|a| a == "--silent");
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(desktop_update::UpdateManager::default())
         .manage(state.clone())
         .setup(move |app| {
             setup_tray(app)?;
+            desktop_update::start_periodic_check(app.handle().clone());
 
             if silent_launch {
                 if let Some(w) = app.get_webview_window("main") {
@@ -1051,6 +1070,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
+            desktop_update::desktop_update_status,
+            desktop_update::check_desktop_update,
+            desktop_update::install_desktop_update,
             desktop_window_visible,
             save_server_settings,
             get_relay_state,
