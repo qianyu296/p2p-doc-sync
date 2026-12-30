@@ -135,10 +135,43 @@ jobs:
         run: |
           flutter pub get
           flutter analyze lib --no-fatal-infos --no-fatal-warnings
-          flutter build apk --release --target-platform android-arm64,android-x64
+          flutter build apk --release --split-per-abi --target-platform android-arm64,android-x64
 
-      - name: Upload Android APK
+      - name: Verify split APKs
+        working-directory: mobile-app
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          output = Path("build/app/outputs/flutter-apk")
+          for abi in ("arm64-v8a", "x86_64"):
+              apk = output / f"app-{abi}-release.apk"
+              with ZipFile(apk) as archive:
+                  corrupt = archive.testzip()
+                  if corrupt:
+                      raise RuntimeError(f"{apk.name}: corrupt entry {corrupt}")
+                  native = {name for name in archive.namelist()
+                            if name.startswith("lib/") and name.endswith(".so")}
+                  actual_abis = {name.split("/")[1] for name in native}
+                  if actual_abis != {abi}:
+                      raise RuntimeError(f"{apk.name}: unexpected ABIs {actual_abis}")
+                  for library in ("libflutter.so", "libapp.so", "libmobile_core.so"):
+                      if f"lib/{abi}/{library}" not in native:
+                          raise RuntimeError(f"{apk.name}: missing {library}")
+              print(f"{apk.name}: {apk.stat().st_size / 1_000_000:.2f} MB")
+          PY
+
+      - name: Upload Android APK (ARM64)
         uses: actions/upload-artifact@v4
         with:
-          name: android-apk
-          path: mobile-app/build/app/outputs/flutter-apk/app-release.apk
+          name: android-apk-arm64-v8a
+          path: mobile-app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          if-no-files-found: error
+
+      - name: Upload Android APK (x86_64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk-x86_64
+          path: mobile-app/build/app/outputs/flutter-apk/app-x86_64-release.apk
+          if-no-files-found: error
