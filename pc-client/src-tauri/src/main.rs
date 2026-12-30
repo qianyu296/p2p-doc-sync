@@ -5,7 +5,9 @@ mod config;
 mod identity;
 mod sync;
 
-use config::{archive_client, load_config, save_config, validate_archive_settings, PcConfig};
+use config::{
+    archive_client, archive_file_url, load_config, save_config, validate_archive_settings, PcConfig,
+};
 use qrcode::{render::svg, QrCode};
 use serde::{Deserialize, Serialize};
 use shared_core::{
@@ -319,12 +321,11 @@ async fn delete_server_file(
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<QuotaStatus, String> {
     let cfg = state.config.read().await.clone();
-    let clean = path.trim_start_matches('/');
-    let url = format!("{}/api/files/{clean}", cfg.server_url.trim_end_matches('/'));
     validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+    let url = archive_file_url(&cfg.server_url, &path)?;
     let resp = archive_client()
         .map_err(|e| e.to_string())?
-        .delete(&url)
+        .delete(url)
         .bearer_auth(&cfg.auth_token)
         .send()
         .await

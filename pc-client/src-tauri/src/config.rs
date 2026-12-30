@@ -225,6 +225,27 @@ pub fn validate_archive_settings(url: &str, token: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Encode every archive path component exactly once. Never let a filename
+/// become a URL fragment/query or let dot segments change the target.
+pub fn archive_file_url(base: &str, relative: &str) -> Result<reqwest::Url, String> {
+    validate_archive_url(base)?;
+    let mut url = reqwest::Url::parse(base).map_err(|e| e.to_string())?;
+    let relative = relative.trim_start_matches('/');
+    let segments: Vec<_> = relative.split('/').collect();
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == ".." || s.contains('\\'))
+    {
+        return Err("无效归档路径".into());
+    }
+    url.path_segments_mut()
+        .map_err(|_| "无效归档 URL")?
+        .pop_if_empty()
+        .extend(["api", "files"])
+        .extend(segments);
+    Ok(url)
+}
+
 pub fn archive_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -254,6 +275,24 @@ mod tests {
         ] {
             assert!(validate_archive_url(bad).is_err());
         }
+    }
+    #[test]
+    fn archive_delete_url_encodes_filename_segments_without_ambiguity() {
+        let base = "https://archive.example.test/root/";
+        let url = archive_file_url(base, "folder/report#2?100% 中文.pdf").unwrap();
+        assert_eq!(url.as_str(), "https://archive.example.test/root/api/files/folder/report%232%3F100%25%20%E4%B8%AD%E6%96%87.pdf");
+        assert!(url.query().is_none() && url.fragment().is_none());
+        assert!(archive_file_url(base, "a/../b").is_err());
+        assert!(archive_file_url(base, "a//b").is_err());
+        assert!(archive_file_url(base, "a/./b").is_err());
+        assert_ne!(
+            archive_file_url(base, "report#2").unwrap(),
+            archive_file_url(base, "report").unwrap()
+        );
+        assert!(archive_file_url(base, "%2e%2e")
+            .unwrap()
+            .as_str()
+            .ends_with("%252e%252e"));
     }
     #[test]
     fn unconfigured_default_cannot_connect() {
