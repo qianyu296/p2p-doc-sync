@@ -7,11 +7,11 @@ import 'package:p2p_doc_sync_mobile/models.dart';
 
 const serverUrl = 'http://127.0.0.1:8080';
 final paired = LanQrPayload(
-  version: 1,
+  version: 2,
   deviceName: 'my-pc',
   irohNodeId: 'old-node',
   lanAddrs: ['192.168.0.20:4433'],
-  token: 'pair-token',
+  token: 'a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3',
   serverUrl: serverUrl,
 );
 
@@ -26,13 +26,10 @@ List<DownloadCandidate> routes(
   List<PeerStatus> peers, {
   LanQrPayload? pair,
   bool rustAvailable = true,
-  String url = serverUrl,
 }) => planDownloadRoutes(
   rustAvailable: rustAvailable,
   paired: pair,
   onlinePeers: peers,
-  serverUrl: url,
-  serverToken: 'test-server-token',
 );
 
 FileEntry document() => FileEntry(
@@ -42,7 +39,12 @@ FileEntry document() => FileEntry(
 );
 
 class FakeArchive extends ArchiveApiClient {
-  FakeArchive() : super(baseUrl: serverUrl, authToken: 'a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3');
+  FakeArchive()
+    : super(
+        baseUrl: serverUrl,
+        authToken:
+            'a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3',
+      );
   int calls = 0;
   bool fail = false;
   @override
@@ -60,35 +62,28 @@ class FakeArchive extends ArchiveApiClient {
 }
 
 void main() {
-  test('paired LAN, restarted matching WAN, then archive', () {
+  test('paired LAN, exact stable-identity WAN, then archive', () {
     final plan = routes([
       peer('other-pc', 'other-node'),
-      peer('my-pc', 'new-node'),
+      peer('my-pc', 'old-node'),
     ], pair: paired);
     expect(plan.map((r) => r.route), ['LanDirect', 'WanP2p', 'ServerArchive']);
     expect(plan[0].nodeId, 'old-node');
     expect(plan[0].lanAddrs, isNotEmpty);
-    expect(plan[1].nodeId, 'new-node');
+    expect(plan[1].nodeId, 'old-node');
     expect(plan[1].lanAddrs, isEmpty);
-    expect(plan[1].token, 'test-server-token');
+    expect(plan[1].token, paired.token);
   });
 
-  test('paired device never falls back to unrelated PC or another server', () {
+  test('paired device never falls back to an unrelated or replaced node', () {
     final plan = routes([peer('other-pc', 'other-node')], pair: paired);
     expect(plan.map((r) => r.route), ['LanDirect', 'ServerArchive']);
-    final changedServer = routes(
-      [peer('my-pc', 'other-key')],
-      pair: paired,
-      url: 'http://other:8080',
-    );
+    final changedServer = routes([peer('my-pc', 'other-key')], pair: paired);
     expect(changedServer.map((r) => r.route), ['LanDirect', 'ServerArchive']);
   });
 
-  test('unpaired one online PC uses WAN, ambiguous peers use archive', () {
-    expect(routes([peer('PC', 'node')]).map((r) => r.route), [
-      'WanP2p',
-      'ServerArchive',
-    ]);
+  test('unpaired devices may use archive only', () {
+    expect(routes([peer('PC', 'node')]).map((r) => r.route), ['ServerArchive']);
     expect(routes([peer('a', 'n1'), peer('b', 'n2')]).map((r) => r.route), [
       'ServerArchive',
     ]);
@@ -111,7 +106,7 @@ void main() {
       final attempts = <String>[];
       var p2pCalls = 0;
       final route = await downloadWithFallback(
-        routes: routes([peer('my-pc', 'new-node')], pair: paired),
+        routes: routes([peer('my-pc', 'old-node')], pair: paired),
         file: document(),
         destPath: dest.path,
         archive: archive,
@@ -149,7 +144,7 @@ void main() {
     final archive = FakeArchive();
     final attempts = <String>[];
     final route = await downloadWithFallback(
-      routes: routes([peer('my-pc', 'new-node')], pair: paired),
+      routes: routes([peer('my-pc', 'old-node')], pair: paired),
       file: document(),
       destPath: dest.path,
       archive: archive,
@@ -180,7 +175,7 @@ void main() {
     final archive = FakeArchive()..fail = true;
     await expectLater(
       downloadWithFallback(
-        routes: routes([peer('my-pc', 'new-node')], pair: paired),
+        routes: routes([peer('my-pc', 'old-node')], pair: paired),
         file: document(),
         destPath: dest.path,
         archive: archive,
@@ -223,7 +218,10 @@ void main() {
       final chunk = List<int>.generate(65536, (i) => i % 256);
       final expected = List<int>.generate(chunk.length * 24, (i) => i % 256);
       server.listen((req) async {
-        expect(req.headers.value('Authorization'), 'Bearer a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3');
+        expect(
+          req.headers.value('Authorization'),
+          'Bearer a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3',
+        );
         expect(req.uri.pathSegments.last, '中文 空格.bin');
         req.response.contentLength = expected.length;
         for (var i = 0; i < 24; i++) {
@@ -234,7 +232,8 @@ void main() {
       });
       final api = ArchiveApiClient(
         baseUrl: 'http://127.0.0.1:${server.port}',
-        authToken: 'a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3',
+        authToken:
+            'a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3',
       );
       final downloaded = await api.downloadFile(
         'folder/中文 空格.bin',
@@ -270,7 +269,8 @@ void main() {
       });
       final api = ArchiveApiClient(
         baseUrl: 'http://127.0.0.1:${server.port}',
-        authToken: 'a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3',
+        authToken:
+            'a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3',
       );
       for (final name in ['missing.txt', 'truncated.txt']) {
         final path = '${root.path}/$name';
