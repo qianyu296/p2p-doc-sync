@@ -274,6 +274,21 @@ async fn keep_remote_revision(
 }
 
 #[tauri::command]
+async fn copy_conflict_revision(
+    state: tauri::State<'_, Arc<PcState>>,
+    path: String,
+    action_id: String,
+) -> Result<String, String> {
+    let manager = state
+        .sync_manager
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "同步组件正在初始化".to_string())?;
+    manager.copy_conflict(path, action_id).await
+}
+
+#[tauri::command]
 async fn retry_sync_pending(state: tauri::State<'_, Arc<PcState>>) -> Result<(), String> {
     let manager = state
         .sync_manager
@@ -950,6 +965,7 @@ fn main() {
             sync_queue_status,
             retry_sync_pending,
             keep_remote_revision,
+            copy_conflict_revision,
             toggle_sync_pause,
             list_shared_files,
             fetch_server_quota,

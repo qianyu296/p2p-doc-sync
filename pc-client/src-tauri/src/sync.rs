@@ -69,7 +69,9 @@ pub struct SyncStatusEvent {
 struct DeferAction {
     path: String,
     action_id: String,
-    reply: oneshot::Sender<Result<(), String>>,
+    copy: bool,
+    created: Instant,
+    reply: oneshot::Sender<Result<Option<String>, String>>,
 }
 
 pub struct SyncManager {
@@ -190,7 +192,12 @@ impl SyncManager {
     pub fn retry_pending(&self) {
         self.retry_requested.store(true, Ordering::Release);
     }
-    pub async fn keep_remote(&self, path: String, action_id: String) -> Result<(), String> {
+    async fn conflict_choice(
+        &self,
+        path: String,
+        action_id: String,
+        copy: bool,
+    ) -> Result<Option<String>, String> {
         if path.len() > 4096 || !shared_core::integrity::is_valid_sha256(&action_id) {
             return Err("无效冲突任务".into());
         }
@@ -199,13 +206,30 @@ impl SyncManager {
             .try_send(DeferAction {
                 path,
                 action_id,
+                copy,
+                created: Instant::now(),
                 reply,
             })
             .map_err(|_| "同步任务繁忙，请稍后重试".to_string())?;
-        tokio::time::timeout(Duration::from_secs(30), rx)
+        let wait = if copy {
+            Duration::from_secs(4 * 3600 + 180)
+        } else {
+            Duration::from_secs(30)
+        };
+        tokio::time::timeout(wait, rx)
             .await
             .map_err(|_| "等待处理超时，请刷新状态后重试".to_string())?
             .map_err(|_| "同步任务暂不可用".to_string())?
+    }
+    pub async fn keep_remote(&self, path: String, action_id: String) -> Result<(), String> {
+        self.conflict_choice(path, action_id, false)
+            .await
+            .map(|_| ())
+    }
+    pub async fn copy_conflict(&self, path: String, action_id: String) -> Result<String, String> {
+        self.conflict_choice(path, action_id, true)
+            .await?
+            .ok_or_else(|| "未确认副本保存，请刷新状态".to_string())
     }
 
     pub async fn queue_status(&self) -> SyncQueueStatus {
@@ -471,6 +495,12 @@ async fn run_sync_worker(
             if action.reply.is_closed() {
                 continue;
             }
+            if action.created.elapsed() > Duration::from_secs(120) {
+                let _ = action
+                    .reply
+                    .send(Err("任务等待过久，请重新确认操作".into()));
+                continue;
+            }
             let result = async {
                 let stamp = j
                     .conflict_stamp(&action.path, &action.action_id)
@@ -485,30 +515,69 @@ async fn run_sync_worker(
                 if initial != stamp {
                     return Err("源文件已变化，请刷新列表".into());
                 }
-                let mut opened = tokio::fs::File::from_std(file);
-                let (_, digest) = shared_core::integrity::hash_open_file_and_rewind(&mut opened)
-                    .await
-                    .map_err(|_| "无法计算本地版本摘要".to_string())?;
+                let destination = if action.copy {
+                    Some(
+                        shared_core::sync_journal::conflict_copy_destination(
+                            &action.path,
+                            &action.action_id,
+                        )
+                        .ok_or_else(|| "副本路径不可用".to_string())?,
+                    )
+                } else {
+                    None
+                };
+                let digest = if let Some(target) = destination.as_deref() {
+                    {
+                        let latest = config.read().await;
+                        if latest.shared_dir.as_deref() != Some(root)
+                            || latest.server_url != cfg.server_url
+                            || latest.auth_token != cfg.auth_token
+                            || action.reply.is_closed()
+                        {
+                            return Err("同步范围或操作已变化，请重新确认".into());
+                        }
+                    }
+                    // Guarded upload without any remote baseline: a different
+                    // existing destination is a conflict, never an overwrite.
+                    upload_single_file(&app, &client, &cfg, file, target, None)
+                        .await
+                        .map_err(|failure| failure.message)?
+                } else {
+                    let mut opened = tokio::fs::File::from_std(file);
+                    shared_core::integrity::hash_open_file_and_rewind(&mut opened)
+                        .await
+                        .map_err(|_| "无法计算本地版本摘要".to_string())?
+                        .1
+                };
                 let current = sb
                     .open_read(&action.path)
                     .ok()
                     .and_then(|f| f.metadata().ok())
                     .and_then(|m| FileStamp::from_metadata(&m).ok());
                 if current != Some(stamp) || action.reply.is_closed() {
-                    return Err("源文件或操作已变化，请刷新列表".into());
+                    return Err(if action.copy {
+                        "副本可能已保存，但源文件或操作变化；原冲突仍保留，请刷新".into()
+                    } else {
+                        "源文件或操作已变化，请刷新列表".into()
+                    });
                 }
                 let latest = config.read().await;
-                if latest.shared_dir.as_deref() != Some(root) || latest.server_url != cfg.server_url
+                if latest.shared_dir.as_deref() != Some(root)
+                    || latest.server_url != cfg.server_url
+                    || latest.auth_token != cfg.auth_token
                 {
                     return Err("同步范围已变化，请刷新列表".into());
                 }
-                if !j
-                    .defer_conflict(&action.path, &action.action_id, digest)
-                    .map_err(|_| "冲突处理结果无法安全保存".to_string())?
+                let saved = if let Some(target) = destination.as_ref() {
+                    j.defer_conflict_copy(&action.path, &action.action_id, digest, target.clone())
+                } else {
+                    j.defer_conflict(&action.path, &action.action_id, digest)
+                };
+                if !saved.map_err(|_| "冲突处理结果无法安全保存，请刷新".to_string())?
                 {
                     return Err("冲突任务已变化，请刷新列表".into());
                 }
-                Ok(())
+                Ok(destination)
             }
             .await;
             if result.is_ok() {
@@ -517,7 +586,11 @@ async fn run_sync_worker(
                     Some(j),
                     paused,
                     true,
-                    "已保留远端，本地文件原样保留",
+                    if action.copy {
+                        "已安全保存副本，本地及原远端文件保持不变"
+                    } else {
+                        "已保留远端，本地文件原样保留"
+                    },
                 )
                 .await;
             }
