@@ -5,11 +5,11 @@ use crate::auth::{
 use crate::config::ServerConfig;
 use crate::quota::{quota_status, walk_files};
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{
         ConnectInfo, DefaultBodyLimit, MatchedPath, Path as AxumPath, Query, Request, State,
     },
-    http::{header, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -18,7 +18,9 @@ use axum::{
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use shared_core::failure_budget::FailureBudget;
+use shared_core::integrity::{is_valid_sha256, sha256_hex};
 use shared_core::{
     trusted_p2p::normalize_reachability, FileEntry, NodeId, PeerReachability, PeerStatus,
     QuotaStatus, SharedSandbox,
@@ -101,6 +103,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/files", get(list_files))
         .route("/api/files/upload", post(upload_file))
         .route("/api/files/download/{*path}", get(download_file))
+        .route(
+            "/api/files/download-verified/{*path}",
+            get(download_verified_file),
+        )
         .route("/api/files/{*path}", delete(delete_file))
         .route("/api/peers/heartbeat", post(peer_heartbeat))
         .route("/api/peers", get(list_peers))
@@ -201,6 +207,7 @@ async fn require_auth(
             "/api/quota"
             | "/api/files"
             | "/api/files/download/{*path}"
+            | "/api/files/download-verified/{*path}"
             | "/api/peers"
             | "/api/settings/cleanup",
         ) => Access::Read,
@@ -325,6 +332,7 @@ async fn upload_file(
     State(state): State<AppState>,
     Extension(session): Extension<SessionInfo>,
     Query(query): Query<UploadQuery>,
+    headers: HeaderMap,
     body: Body,
 ) -> Result<Json<QuotaStatus>, (StatusCode, String)> {
     fn internal(_: impl std::fmt::Display) -> (StatusCode, String) {
@@ -333,6 +341,15 @@ async fn upload_file(
             "archive storage operation failed".into(),
         )
     }
+    let expected_digest = headers
+        .get("x-p2p-sha256")
+        .and_then(|v| v.to_str().ok())
+        .filter(|value| is_valid_sha256(value))
+        .ok_or((
+            StatusCode::BAD_REQUEST,
+            "valid X-P2P-SHA256 upload digest required".into(),
+        ))?
+        .to_owned();
     // Serialize all archive mutations (including cleanup) to prevent
     // competing quota calculations and same-path temporary-file races.
     let _guard = state.write_guard.try_lock().map_err(|_| {
@@ -378,6 +395,7 @@ async fn upload_file(
     let mut tmp = tokio::fs::File::from_std(std_file);
     let base_used = status.used_bytes.saturating_sub(existing_len);
     let mut written = 0u64;
+    let mut hash = Sha256::new();
     let mut stream = body.into_data_stream();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(4 * 3600);
     loop {
@@ -410,6 +428,7 @@ async fn upload_file(
         {
             return Err((StatusCode::FORBIDDEN, "upload authorization revoked".into()));
         }
+        hash.update(&chunk);
         tokio::time::timeout_at(idle_deadline, tmp.write_all(&chunk))
             .await
             .map_err(|_| {
@@ -419,6 +438,12 @@ async fn upload_file(
                 )
             })?
             .map_err(internal)?;
+    }
+    if sha256_hex(&hash.finalize().into()) != expected_digest {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "upload SHA-256 verification failed".into(),
+        ));
     }
     tmp.flush().await.map_err(internal)?;
     tmp.sync_all().await.map_err(internal)?;
@@ -500,6 +525,122 @@ async fn download_file(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, size)
+        .body(Body::from_stream(stream))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// Verified streaming archive representation v1: exactly N file bytes followed
+/// by 32 raw SHA-256 digest bytes. Legacy raw download remains a separate
+/// endpoint so no client accidentally saves digest bytes as file contents.
+struct VerifiedArchiveStream {
+    file: tokio::fs::File,
+    remaining: u64,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    hash: Sha256,
+    store: Arc<RwLock<ArchiveAuthStore>>,
+    session: SessionInfo,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+async fn download_verified_file(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionInfo>,
+    AxumPath(path): AxumPath<String>,
+) -> Result<Response, StatusCode> {
+    let permit = state
+        .download_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let file = tokio::fs::File::from_std(
+        state
+            .sandbox
+            .open_read(&path)
+            .map_err(|_| StatusCode::NOT_FOUND)?,
+    );
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let size = meta.len();
+    let body_size = size
+        .checked_add(32)
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let initial = VerifiedArchiveStream {
+        file,
+        remaining: size,
+        size,
+        modified: meta.modified().ok(),
+        hash: Sha256::new(),
+        store: state.archive_auth.clone(),
+        session,
+        _permit: permit,
+    };
+    let stream = futures_util::stream::unfold(Some(initial), |state| async move {
+        let mut state = state?;
+        if !state
+            .store
+            .read()
+            .await
+            .session_allows(&state.session, Access::Read)
+        {
+            return Some((
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "download authorization revoked",
+                )),
+                None,
+            ));
+        }
+        if state.remaining == 0 {
+            let meta = match state.file.metadata().await {
+                Ok(meta) => meta,
+                Err(error) => return Some((Err(error), None)),
+            };
+            if meta.len() != state.size || meta.modified().ok() != state.modified {
+                return Some((
+                    Err(std::io::Error::other(
+                        "archive file changed during transfer",
+                    )),
+                    None,
+                ));
+            }
+            let digest = state.hash.finalize();
+            return Some((Ok(Bytes::copy_from_slice(&digest)), None));
+        }
+        let want = state.remaining.min(64 * 1024) as usize;
+        let mut data = vec![0u8; want];
+        match tokio::time::timeout(Duration::from_secs(30), state.file.read(&mut data)).await {
+            Ok(Ok(count)) if count != 0 => {
+                data.truncate(count);
+                state.remaining -= count as u64;
+                state.hash.update(&data);
+                Some((Ok(Bytes::from(data)), Some(state)))
+            }
+            Ok(Err(error)) => Some((Err(error), None)),
+            Ok(Ok(_)) => Some((
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "archive file truncated",
+                )),
+                None,
+            )),
+            Err(_) => Some((
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "archive read stalled",
+                )),
+                None,
+            )),
+        }
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header("x-p2p-integrity", "sha256-trailer-v1")
+        .header("x-p2p-file-size", size.to_string())
+        .header(header::CONTENT_LENGTH, body_size)
         .body(Body::from_stream(stream))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
