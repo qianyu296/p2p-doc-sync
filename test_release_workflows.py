@@ -97,6 +97,46 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('release-signing',self.build["jobs"]["android-apk"]["environment"])
         self.assertNotIn('contents: write',self.build_text)
 
+    def test_exact_tauri_nsis_marker_is_only_allowed_transformation(self):
+        import hashlib
+        import json
+        import os
+        import tempfile
+        from unittest.mock import patch
+        code = next(
+            match for job in self.lab["jobs"].values() for step in job["steps"]
+            for match in re.findall(r"@'\n(.*?)\n'@ \|", step.get("run", ""), re.S)
+            if "source_marker = b'__TAURI_BUNDLE_TYPE_VAR_UNK'" in match
+        )
+        marker = b"__TAURI_BUNDLE_TYPE_VAR_UNK"
+        nsis = b"__TAURI_BUNDLE_TYPE_VAR_NSS"
+        original = b"MZheader" + marker + b"body"
+        installed = original.replace(marker, nsis)
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path.cwd()
+            try:
+                os.chdir(tmp)
+                receipt_dir = Path("artifacts/installer")
+                receipt_dir.mkdir(parents=True)
+                original_path = Path(tmp) / "original.exe"
+                installed_path = Path(tmp) / "installed.exe"
+                original_path.write_bytes(original)
+                (receipt_dir / "signing-receipt.json").write_text(json.dumps({
+                    "client": {"size": len(original), "sha256": hashlib.sha256(original).hexdigest()}
+                }))
+                with patch.dict(os.environ, {
+                    "P2P_LAB_ORIGINAL_PATH": str(original_path),
+                    "P2P_LAB_INSTALLED_PATH": str(installed_path),
+                }):
+                    installed_path.write_bytes(installed)
+                    exec(compile(code, "nsis-check", "exec"), {})
+                    for corrupt in (original, installed + b"!", installed[:-1] + b"!"):
+                        installed_path.write_bytes(corrupt)
+                        with self.assertRaises(RuntimeError):
+                            exec(compile(code, "nsis-check", "exec"), {})
+            finally:
+                os.chdir(cwd)
+
     def test_inline_python_syntax_and_current_android_navigation(self):
         count=0
         for workflow in (self.build,self.lab):
@@ -105,7 +145,7 @@ class WorkflowTests(unittest.TestCase):
                     for script in re.findall(r"(?:<<'PY(?:THON)?'\n|@'\n)(.*?)(?:\nPY(?:THON)?(?:\n|$)|\n'@ \|)",step.get("run",""),re.S):
                         ast.parse(script)
                         count+=1
-        self.assertEqual(count,5)
+        self.assertEqual(count,6)
         self.assertIn("text_is('服务器存档')",self.lab_text)
         self.assertIn("text_is('连接存档服务')",self.lab_text)
         self.assertNotIn("text_contains('连接存档服务')",self.lab_text)
