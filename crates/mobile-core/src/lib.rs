@@ -2,7 +2,7 @@ use chrono::Utc;
 use serde::Serialize;
 use shared_core::{
     p2p::select_download_route,
-    trusted_p2p::{validate_private_relay, ClaimResult, TrustedP2pNode},
+    trusted_p2p::{validate_private_relay, ClaimResult, DownloadPhase, DownloadProgress, TrustedP2pNode},
     LanQrPayload, PeerReachability, PeerStatus,
 };
 use std::ffi::{CStr, CString};
@@ -451,7 +451,7 @@ pub unsafe extern "C" fn mobile_core_p2p_download_file(
         ) else {
             return err_json("invalid arguments");
         };
-        run_p2p_download(node_id, addrs_raw, token, relative_path, dest_path, None)
+        run_p2p_download(node_id, addrs_raw, token, relative_path, dest_path, None, None)
     })
     .unwrap_or_else(|_| err_json("panic in mobile_core_p2p_download_file"))
 }
@@ -490,9 +490,37 @@ pub unsafe extern "C" fn mobile_core_p2p_download_resumable(
             relative_path,
             dest_path,
             Some(cache),
+            None,
         )
     })
     .unwrap_or_else(|_| err_json("panic in resumable P2P download"))
+}
+
+/// Progress conveys actual bytes written to private staging and final publication.
+/// The optional callback must remain callable until this function returns. It
+/// receives numeric data only (never credentials, paths, or remote content).
+/// # Safety
+/// All string pointers must be readable and NUL-terminated; a non-null callback
+/// must remain valid and callable from the native transfer thread.
+#[no_mangle]
+pub unsafe extern "C" fn mobile_core_p2p_download_resumable_with_progress(
+    node_id: *const c_char,
+    lan_addrs_json: *const c_char,
+    token: *const c_char,
+    relative_path: *const c_char,
+    dest_path: *const c_char,
+    private_cache: *const c_char,
+    callback: Option<extern "C" fn(u64, u64, u64, u8)>,
+) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let (Ok(node_id), Ok(addrs_raw), Ok(token), Ok(relative_path), Ok(dest_path), Ok(cache)) = (
+            read_c_str(node_id), read_c_str(lan_addrs_json), read_c_str(token),
+            read_c_str(relative_path), read_c_str(dest_path), read_c_str(private_cache),
+        ) else { return err_json("invalid resumable download arguments"); };
+        if !Path::new(&cache).is_absolute() { return err_json("invalid private cache path"); }
+        run_p2p_download(node_id,addrs_raw,token,relative_path,dest_path,Some(cache),callback)
+    })
+    .unwrap_or_else(|_| err_json("panic in resumable P2P progress download"))
 }
 
 fn run_p2p_download(
@@ -502,6 +530,7 @@ fn run_p2p_download(
     relative_path: String,
     dest_path: String,
     private_cache: Option<String>,
+    progress: Option<extern "C" fn(u64, u64, u64, u8)>,
 ) -> *mut c_char {
     let addrs: DialHints = match serde_json::from_str(&addrs_raw) {
         Ok(hints) => hints,
@@ -521,12 +550,23 @@ fn run_p2p_download(
                 .map_err(|_| anyhow::anyhow!("P2P 连接超时"))??;
         let connect_ms = connect_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let receipt = if let Some(cache) = private_cache.as_deref() {
+            let mut last = std::time::Instant::now();
+            let mut phase: Option<DownloadPhase> = None;
             session
-                .download_resumable_with_receipt(
+                .download_resumable_with_progress(
                     &token,
                     &relative_path,
                     Path::new(&dest_path),
                     Path::new(cache),
+                    |p: DownloadProgress| {
+                        if let Some(callback) = progress {
+                            if phase != Some(p.phase) || last.elapsed() >= std::time::Duration::from_millis(250) {
+                                last = std::time::Instant::now();
+                                phase = Some(p.phase);
+                                callback(p.written_bytes,p.total_bytes,p.resumed_bytes,p.phase as u8);
+                            }
+                        }
+                    },
                 )
                 .await?
         } else {
