@@ -1,0 +1,113 @@
+/* Browser-only integration test of the actual Tauri frontend entry point.
+ * Isolated fixture backend: no real device, server, file or credentials.
+ * The file is not imported by the production HTML.
+ */
+const { chromium } = require('playwright');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const http = require('node:http');
+(async () => {
+  const appRoot = path.resolve(__dirname,'src');
+  const files = {'/':'index.html','/index.html':'index.html','/main.js':'main.js','/app.css':'app.css'};
+  const server = http.createServer(async (req,res) => {
+    const file = files[req.url];
+    if (!file) { res.writeHead(404);res.end();return; }
+    const type = file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':'text/html';
+    res.writeHead(200,{'Content-Type':type+'; charset=utf-8'});
+    res.end(await fs.readFile(path.join(appRoot,file)));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const url = 'http://127.0.0.1:'+server.address().port;
+  const browser = await chromium.launch({headless:true,...(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{})});
+  try {
+    const page = await browser.newPage({viewport:{width:1280,height:850},deviceScaleFactor:1});
+    const errors=[];
+    page.on('pageerror',error=>errors.push(error.message));
+    await page.route('**/*',route=>route.request().url().startsWith(url+'/')||route.request().url().startsWith('data:')?route.continue():route.abort());
+    await page.addInitScript(()=>{
+      const calls=[],listeners={},files=[{relative_path:'产品路线图.pdf',size_bytes:24680,modified_at:'2026-12-30T11:00:00Z'},{relative_path:'nested/会议纪要.docx',size_bytes:1024,modified_at:'2026-12-29T10:00:00Z'}];
+      let paused=false,deleted=false,serverFailed=false,listFailed=false;
+      const quota={limit_bytes:10737418240,used_bytes:12345,warning_reached:false,is_full:false};
+      const data={
+        desktop_window_visible:()=>true,
+        get_config:()=>({shared_dir:'D:/fixture/Documents',server_url:'https://mock.invalid',has_archive_token:true,config_read_only:false,autostart_enabled:false,relay_url:''}),
+        list_shared_files:()=>{if(listFailed)throw Error('fixture list failed');return files;},
+        list_server_files:()=>deleted?[]:[{relative_path:'archive.pdf',size_bytes:42,modified_at:'2026-12-30T10:00:00Z'}],
+        fetch_server_quota:()=>{if(serverFailed)throw Error('fixture offline');return quota;},
+        get_server_cleanup_settings:()=>({auto_cleanup_enabled:false}),
+        sync_queue_status:()=>({available:true,pending:2,retrying:1,conflicts:0,deferred:0,completed:5,message:'测试队列',paused,conflict_actions:[]}),
+        toggle_sync_pause:()=>{paused=!paused;},
+        retry_sync_pending:()=>{},
+        pending_device_pairing:()=>null,
+        trusted_devices:()=>[{label:'我的手机',node_id:'fixture-public-id'}],
+        get_relay_state:()=>({active_url:'',saved_url:'',node_id:'fixture-public-id',online:false}),
+        generate_lan_qr:()=>({svg:'<svg viewBox="0 0 40 40"><rect width="40" height="40" fill="black"/></svg>',payload:{fixture:'not-a-credential'}}),
+        list_archive_devices:()=>[],
+        delete_server_file:()=>{deleted=true;return quota;},
+        cancel_history_restore:()=>{},
+        list_archive_history:()=>({versions:[],total_records:0,history_used_bytes:0,history_limit_bytes:10737418240,next_after:null}),
+      };
+      window.__fixture={calls, emit:(event,payload)=>listeners[event]?.({payload}),
+        fail:()=>{serverFailed=true;listFailed=true;}};
+      window.__TAURI__={core:{invoke:async(cmd,args)=>{calls.push({cmd,args});if(!(cmd in data))throw Error('unexpected fixture command: '+cmd);return data[cmd](args);}},
+        event:{listen:async(event,fn)=>{listeners[event]=fn;return ()=>delete listeners[event];}}};
+    });
+    await page.goto(url+'/');
+    await page.locator('#metricFiles').filter({hasText:'2'}).waitFor();
+    await page.locator('#metricDevices').filter({hasText:'1'}).waitFor();
+    await page.locator('#metricTasks').filter({hasText:'2'}).waitFor();
+    await page.locator('#overviewConnection').filter({hasText:'存档服务已验证'}).waitFor();
+    assert.equal(await page.locator('#overviewPath').textContent(),'D:/fixture/Documents');
+    assert.equal(await page.locator('#page-files').isVisible(),false);
+    // Test-only CJK fallback for screenshots on minimal Linux runners; native
+    // Windows uses its normal full system fonts and no font is bundled here.
+    const mock = await fs.readFile(path.resolve(appRoot,'../../M4_UI_PROTOTYPE.html'),'utf8');
+    const face = mock.match(/@font-face\{font-family:"DocSync Prototype CJK";[^}]+\}/)?.[0];
+    if(face){await page.addStyleTag({content:face+' body{font-family:"Segoe UI","DocSync Prototype CJK",sans-serif}'});await page.evaluate(()=>document.fonts.ready);}
+    await page.screenshot({path:'/tmp/desktop-ui-light.png',fullPage:true});
+    await page.getByRole('button',{name:'打开文件',exact:true}).click();
+    await page.locator('#page-files').waitFor();
+    await page.locator('#localFileSearch').fill('路线图');
+    assert.equal(await page.locator('#fileListBody tr[data-file-row]:visible').count(),1);
+    await page.locator('#localFileSearch').fill('no-result');
+    await page.locator('#fileListBody tr[data-filter-empty]').waitFor();
+    await page.locator('#localFileSearch').clear();
+    assert.equal(await page.locator('#fileListBody tr[data-file-row]:visible').count(),2);
+    await page.locator('#serverFileListBody button[data-del]').waitFor();
+    page.once('dialog',d=>d.dismiss());await page.locator('#serverFileListBody button[data-del]').click();
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='delete_server_file').length),0);
+    page.once('dialog',d=>d.accept());await page.locator('#serverFileListBody button[data-del]').click();
+    await page.locator('#serverFileListBody').filter({hasText:'服务器暂无存档'}).waitFor();
+    await page.locator('#historyRefresh').click();
+    await page.locator('#historyStatus').filter({hasText:'全部 0 个版本'}).waitFor();
+    await page.getByRole('navigation',{name:'应用导航'}).getByRole('button',{name:'传输',exact:true}).click();
+    await page.locator('#pauseSyncBtn').click();
+    await page.locator('#pauseSyncBtn').filter({hasText:'恢复同步'}).waitFor();
+    await page.evaluate(()=>window.__fixture.emit('upload-progress',{relative_path:'fixture.zip',total_bytes:128,acknowledged_bytes:32,resumed_bytes:16,phase:'receiving'}));
+    await page.locator('#transferProgressBar').waitFor();
+    assert.equal(await page.locator('#transferProgressBar').evaluate(e=>e.value),32);
+    assert.equal(await page.locator('#transferProgressBar').evaluate(e=>e.max),128);
+    assert.equal(await page.locator('#transferProgressArea').getAttribute('data-phase'),'receiving');
+    await page.locator('#themeMode').selectOption('dark');assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');
+    await page.screenshot({path:'/tmp/desktop-ui-dark.png',fullPage:true});
+    await page.getByRole('navigation',{name:'应用导航'}).getByRole('button',{name:'设备',exact:true}).click();
+    assert.equal(await page.locator('#qrDetails').isVisible(),false);
+    await page.locator('#genQrBtn').click();await page.locator('#qrDetails').waitFor();
+    assert.equal(await page.locator('#qrPayload').isVisible(),false);
+    await page.getByRole('navigation',{name:'应用导航'}).getByRole('button',{name:'设置',exact:true}).click();
+    assert.equal(await page.locator('#serverUrl').isVisible(),false);
+    await page.locator('details.advanced summary').click();
+    await page.locator('#serverUrl').waitFor();
+    assert.equal(await page.locator('#authToken').inputValue(),'');
+    await page.evaluate(()=>window.__fixture.fail());
+    await page.getByRole('navigation',{name:'应用导航'}).getByRole('button',{name:'概览',exact:true}).click();
+    await page.locator('#overviewRefresh').click();
+    await page.locator('#overviewConnection').filter({hasText:'存档暂不可用'}).waitFor();
+    await page.locator('#metricFiles').filter({hasText:'—'}).waitFor();
+    await page.setViewportSize({width:540,height:800});
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=540),true);
+    assert.deepEqual(errors,[]);
+    console.log('PASS real desktop entry: confirmed overview, navigation, file filtering, cancel/confirm deletion, history, queue, acknowledged bytes, hidden invite/config, themes, failure and 540px layout');
+  }finally{await browser.close();server.close();}
+})().catch(error=>{console.error(error);process.exit(1)});
