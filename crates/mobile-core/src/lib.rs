@@ -442,6 +442,7 @@ pub extern "C" fn mobile_core_p2p_download_file(
             Ok((receipt, connect_ms)) => ok_json(serde_json::json!({
                 "dest_path": dest_path,
                 "size_bytes": receipt.size_bytes,
+                "sha256": receipt.sha256,
                 "elapsed_ms": receipt.elapsed_ms,
                 "connect_ms": connect_ms,
                 "transport": receipt.transport,
