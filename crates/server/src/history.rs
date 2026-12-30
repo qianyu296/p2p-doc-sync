@@ -45,15 +45,24 @@ fn open_source(sb: &SharedSandbox, path: &str) -> Result<File> {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Version {
+pub struct Version {
     schema: u8,
-    id: String,
-    relative_path: String,
-    source_version: String,
-    sha256: String,
-    size_bytes: u64,
-    saved_at: i64,
-    reason: String,
+    pub id: String,
+    pub relative_path: String,
+    pub source_version: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub saved_at: i64,
+    pub reason: String,
+}
+
+#[derive(Serialize)]
+pub struct HistoryPage {
+    pub versions: Vec<Version>,
+    pub next_after: Option<String>,
+    pub history_used_bytes: u64,
+    pub history_limit_bytes: u64,
+    pub total_records: usize,
 }
 
 pub struct HistoryStore {
@@ -121,7 +130,10 @@ fn record(root: &Path, id: &str) -> Result<Version> {
         || !relative_valid(&v.relative_path)
         || !is_valid_sha256(&v.source_version)
         || !is_valid_sha256(&v.sha256)
-        || !matches!(v.reason.as_str(), "delete" | "replace" | "cleanup")
+        || !matches!(
+            v.reason.as_str(),
+            "delete" | "replace" | "cleanup" | "restore"
+        )
         || id_for(&v.relative_path, &v.source_version, &v.reason)? != id
         || regular(&path.join("content"))?.len() != v.size_bytes
     {
@@ -226,7 +238,95 @@ impl HistoryStore {
         }
         Ok((count, bytes))
     }
-    /// Call with the archive path lease and mutation commit guard held. The
+    pub fn get(&self, id: &str) -> Result<Option<Version>> {
+        if !is_valid_sha256(id) {
+            return Ok(None);
+        }
+        let dir = self.root.join(id);
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => record(&self.root, id).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn list(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        path: Option<&str>,
+    ) -> Result<HistoryPage> {
+        if !(1..=50).contains(&limit)
+            || after.is_some_and(|v| !is_valid_sha256(v))
+            || path.is_some_and(|p| !relative_valid(p))
+        {
+            bail!("invalid history query");
+        }
+        let _guard = self
+            .gate
+            .lock()
+            .map_err(|_| anyhow!("history store unavailable"))?;
+        let mut ids = Vec::new();
+        for e in fs::read_dir(&self.root)? {
+            let e = e?;
+            if ids.len() >= MAX_RECORDS {
+                bail!("too many history records");
+            }
+            ids.push(
+                e.file_name()
+                    .into_string()
+                    .map_err(|_| anyhow!("invalid history filename"))?,
+            );
+        }
+        ids.sort_unstable();
+        let count = ids.len();
+        let mut used = 0u64;
+        let mut page = Vec::new();
+        let mut more = false;
+        for id in ids {
+            let v = record(&self.root, &id)?;
+            used = used
+                .checked_add(v.size_bytes)
+                .ok_or_else(|| anyhow!("history size overflow"))?;
+            if after.is_some_and(|a| id.as_str() <= a) || path.is_some_and(|p| v.relative_path != p)
+            {
+                continue;
+            }
+            if page.len() == limit {
+                more = true;
+                continue;
+            }
+            page.push(v);
+        }
+        let next_after = if more {
+            page.last().map(|v| v.id.clone())
+        } else {
+            None
+        };
+        Ok(HistoryPage {
+            versions: page,
+            next_after,
+            history_used_bytes: used,
+            history_limit_bytes: self.limit,
+            total_records: count,
+        })
+    }
+
+    /// Copy only verified immutable saved bytes into the archive's private
+    /// stage; the caller publishes after rechecking the target precondition.
+    pub fn copy_version(&self, id: &str, output: &mut File) -> Result<Version> {
+        let v = self
+            .get(id)?
+            .ok_or_else(|| anyhow!("history record missing"))?;
+        let input = File::open(self.root.join(id).join("content"))?;
+        if copy_hash(input, &mut *output, v.size_bytes)? != v.sha256 {
+            bail!("history digest mismatch");
+        }
+        output.sync_all()?;
+        Ok(v)
+    }
+
+    /// Call with the archive path lease held. The
     /// history store also serializes its own bounded writes.
     pub fn capture(
         &self,
@@ -237,7 +337,7 @@ impl HistoryStore {
     ) -> Result<()> {
         if !relative_valid(path)
             || !is_valid_sha256(expected_version)
-            || !matches!(reason, "delete" | "replace" | "cleanup")
+            || !matches!(reason, "delete" | "replace" | "cleanup" | "restore")
         {
             bail!("invalid history capture request");
         }

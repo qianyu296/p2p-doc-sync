@@ -98,6 +98,15 @@ pub fn build_router(state: AppState) -> Router {
             get(list_archive_devices).post(issue_archive_device),
         )
         .route("/api/admin/devices/{id}", delete(revoke_archive_device))
+        .route("/api/admin/history", get(crate::history_routes::list))
+        .route(
+            "/api/admin/history/{id}/preview",
+            get(crate::history_routes::preview),
+        )
+        .route(
+            "/api/admin/history/{id}/restore",
+            post(crate::history_routes::restore),
+        )
         .route("/api/quota", get(get_quota))
         .route("/api/files", get(list_files))
         .route("/api/files/upload", post(upload_file))
@@ -232,9 +241,15 @@ async fn require_auth(
         (&Method::DELETE, "/api/files/{*path}") => Access::Delete,
         (
             &Method::POST,
-            "/api/peers/heartbeat" | "/api/settings/cleanup" | "/api/admin/devices",
+            "/api/peers/heartbeat"
+            | "/api/settings/cleanup"
+            | "/api/admin/devices"
+            | "/api/admin/history/{id}/restore",
         ) => Access::Admin,
-        (&Method::GET, "/api/admin/devices") => Access::Admin,
+        (
+            &Method::GET,
+            "/api/admin/devices" | "/api/admin/history" | "/api/admin/history/{id}/preview",
+        ) => Access::Admin,
         (&Method::DELETE, "/api/admin/devices/{id}") => Access::Admin,
         _ => return Err(StatusCode::FORBIDDEN),
     };

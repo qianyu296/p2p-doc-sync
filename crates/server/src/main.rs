@@ -1,6 +1,7 @@
 mod auth;
 mod config;
 mod history;
+mod history_routes;
 mod quota;
 mod routes;
 mod upload_resume;
