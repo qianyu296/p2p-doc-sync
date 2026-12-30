@@ -1,0 +1,152 @@
+"""Isolated, repeatable archive role/credential tests; no real data or network.
+
+Run: python3 crates/server/archive_auth_smoke.py /path/to/archive-server
+"""
+import contextlib
+import json
+import os
+import pathlib
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+
+def verify(executable: pathlib.Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="p2p-archive-auth-") as temp:
+        base = pathlib.Path(temp)
+        archive = base / "archive"
+        state = base / "security"
+        master = secrets.token_hex(32)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        url = f"http://127.0.0.1:{port}"
+        env = dict(os.environ, ARCHIVE_LISTEN_ADDR=f"127.0.0.1:{port}",
+                   ARCHIVE_STORAGE_DIR=str(archive), ARCHIVE_AUTH_TOKEN=master,
+                   ARCHIVE_STATE_DIR=str(state), ARCHIVE_AUTO_CLEANUP="false")
+
+        def req(method, path, token=None, data=None):
+            headers = {}
+            if token:
+                headers["Authorization"] = "Bearer " + token
+            if isinstance(data, dict):
+                headers["Content-Type"] = "application/json"
+                data = json.dumps(data).encode()
+            request = urllib.request.Request(url + path, data=data,
+                                             method=method, headers=headers)
+            try:
+                with urllib.request.urlopen(request, timeout=4) as response:
+                    return response.status, response.read()
+            except urllib.error.HTTPError as error:
+                return error.code, error.read()
+
+        @contextlib.contextmanager
+        def running():
+            with open(base / "server.log", "ab") as log:
+                process = subprocess.Popen([str(executable)], cwd=base, env=env,
+                                           stdout=log, stderr=log)
+                try:
+                    for _ in range(80):
+                        try:
+                            if req("GET", "/api/health")[0] == 200:
+                                break
+                        except OSError:
+                            pass
+                        if process.poll() is not None:
+                            raise RuntimeError("server exited before health check")
+                        time.sleep(.1)
+                    else:
+                        raise RuntimeError("server did not start")
+                    yield
+                finally:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+
+        role_reader = {"read": True, "upload": False, "delete": False}
+        role_writer = {"read": True, "upload": True, "delete": False}
+
+        def issue(label, permissions):
+            code, body = req("POST", "/api/admin/devices", master,
+                             {"label": label, "permissions": permissions})
+            assert code == 201, code
+            return json.loads(body)
+
+        with running():
+            assert req("GET", "/api/session")[0] == 401
+            assert json.loads(req("GET", "/api/session", master)[1])["admin"]
+            print("PASS missing auth denied; bootstrap session is admin")
+
+            reader = issue("Test phone", role_reader)
+            writer = issue("Test PC", role_writer)
+            assert reader["token"] != writer["token"]
+            assert not json.loads(req("GET", "/api/session", reader["token"])[1])["admin"]
+            print("PASS independent device credentials and session roles")
+
+            code, devices = req("GET", "/api/admin/devices", master)
+            assert code == 200 and len(json.loads(devices)) == 2
+            assert reader["token"].encode() not in devices
+            assert b"digest" not in devices
+            assert req("GET", "/api/admin/devices", reader["token"])[0] == 403
+            print("PASS device records visible only to admin, no token/digest disclosure")
+
+            fixture = b"archive role fixture"
+            assert req("POST", "/api/files/upload?path=private.txt", writer["token"], fixture)[0] == 200
+            assert req("GET", "/api/files/download/private.txt", reader["token"])[1] == fixture
+            print("PASS authorized writer uploads; reader downloads exact data")
+
+            assert req("GET", "/api/files", reader["token"])[0] == 200
+            assert req("POST", "/api/files/upload?path=forbidden.txt", reader["token"], b"x")[0] == 403
+            assert not (archive / "forbidden.txt").exists()
+            print("PASS read-only device cannot upload")
+
+            for token in [reader["token"], writer["token"]]:
+                assert req("DELETE", "/api/files/private.txt", token)[0] == 403
+            assert (archive / "private.txt").read_bytes() == fixture
+            print("PASS delete without explicit permission denied")
+
+            assert req("POST", "/api/settings/cleanup", reader["token"],
+                       {"auto_cleanup_enabled": True, "retention_days": 3})[0] == 403
+            assert req("POST", "/api/peers/heartbeat", writer["token"],
+                       {"device_id": "fake", "iroh_node_id": "fake"})[0] == 403
+            assert req("POST", "/api/admin/devices", writer["token"],
+                       {"label": "attack", "permissions": role_writer})[0] == 403
+            print("PASS non-admin cannot change settings, spoof heartbeat or issue credentials")
+
+            registry = (state / "archive-devices.json").read_text()
+            assert master not in registry and reader["token"] not in registry and writer["token"] not in registry
+            assert not (archive / "archive-devices.json").exists()
+            print("PASS credential digests kept outside shared archive")
+
+            delete_device = issue("Manager", {"read": True, "upload": False, "delete": True})
+            assert req("DELETE", "/api/files/private.txt", delete_device["token"])[0] == 200
+            print("PASS deliberate per-device deletion grant works")
+
+            assert req("DELETE", "/api/admin/devices/" + reader["device"]["id"], master)[0] == 204
+            assert req("GET", "/api/files", reader["token"])[0] == 401
+            assert req("GET", "/api/files", writer["token"])[0] == 200
+            print("PASS revoke one device without affecting others")
+
+        with running():
+            assert req("GET", "/api/files", reader["token"])[0] == 401
+            assert req("GET", "/api/files", writer["token"])[0] == 200
+            print("PASS revocation and other authorization survive service restart")
+
+        malformed = dict(env, ARCHIVE_STATE_DIR=str(archive / "forbidden-state"))
+        exit_result = subprocess.run([str(executable)], cwd=base, env=malformed,
+                                     capture_output=True, timeout=4)
+        assert exit_result.returncode != 0
+        assert not (archive / "forbidden-state" / "archive-devices.json").exists()
+        print("PASS authorization store cannot be placed inside shared data")
+
+
+if __name__ == "__main__":
+    verify(pathlib.Path(sys.argv[1]).resolve())
