@@ -30,8 +30,8 @@ def verify(executable: pathlib.Path) -> None:
                    ARCHIVE_STORAGE_DIR=str(archive), ARCHIVE_AUTH_TOKEN=master,
                    ARCHIVE_STATE_DIR=str(state), ARCHIVE_AUTO_CLEANUP="false")
 
-        def req(method, path, token=None, data=None):
-            headers = {}
+        def req(method, path, token=None, data=None, extra_headers=None):
+            headers = dict(extra_headers or {})
             if token:
                 headers["Authorization"] = "Bearer " + token
             if isinstance(data, dict):
@@ -139,6 +139,21 @@ def verify(executable: pathlib.Path) -> None:
             assert req("GET", "/api/files", reader["token"])[0] == 401
             assert req("GET", "/api/files", writer["token"])[0] == 200
             print("PASS revocation and other authorization survive service restart")
+            # Same actual socket source, changing untrusted forwarded header
+            # cannot reset its budget. Authenticate legitimate traffic first.
+            assert json.loads(req("GET", "/api/health")[1]) == {"status": "ok"}
+            for index in range(6):
+                assert req("GET", "/api/session", secrets.token_hex(32),
+                    extra_headers={"X-Forwarded-For": f"192.0.2.{index+1}"})[0] == 401
+            assert req("GET", "/api/session", secrets.token_hex(32),
+                extra_headers={"X-Forwarded-For": "198.51.100.2"})[0] == 429
+            assert req("GET", "/api/session", writer["token"])[0] == 200
+            assert req("GET", "/api/session", master)[0] == 200
+            assert req("GET", "/api/session", master,
+                extra_headers={"X-Large-Header": "a" * (17 * 1024)})[0] == 431
+            print("PASS failure throttling uses actual source, valid credentials survive, oversized headers denied")
+            print("PASS public health exposes liveness only")
+
 
         malformed = dict(env, ARCHIVE_STATE_DIR=str(archive / "forbidden-state"))
         exit_result = subprocess.run([str(executable)], cwd=base, env=malformed,
