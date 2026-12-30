@@ -279,7 +279,15 @@ jobs:
           export PATH="$tools_dir:$sdk/platform-tools:$sdk/emulator:$PATH"
           printf '%s\n' "$tools_dir" "$sdk/platform-tools" "$sdk/emulator" >> "$GITHUB_PATH"
           "$manager" --sdk_root="$sdk" "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
-          echo no | "$tools_dir/avdmanager" create avd --force --name p2p_lab --package "system-images;android-35;google_apis;x86_64"
+          # Use a single explicit device directory for both avdmanager and emulator.
+          export ANDROID_USER_HOME="$RUNNER_TEMP/p2p-android-user"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/p2p-avds"
+          mkdir -p "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME" reports
+          printf 'ANDROID_USER_HOME=%s\nANDROID_AVD_HOME=%s\n' "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          echo no | "$tools_dir/avdmanager" create avd --force --name p2p_lab --package "system-images;android-35;google_apis;x86_64" --path "$ANDROID_AVD_HOME/p2p_lab.avd"
+          "$tools_dir/avdmanager" list avd | tee reports/avd-list.txt
+          test -f "$ANDROID_AVD_HOME/p2p_lab.ini"
+          emulator -list-avds | tee -a reports/avd-list.txt | grep -Fx p2p_lab
       - name: Start AVD and test the already built APK
         shell: bash
         run: |
@@ -375,9 +383,15 @@ jobs:
           emulator -avd p2p_lab -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect -memory 3072 > reports/emulator.log 2>&1 &
           emulator_pid=$!
           trap 'adb emu kill >/dev/null 2>&1 || true; kill "$emulator_pid" 2>/dev/null || true' EXIT
-          timeout 360 adb wait-for-device
-          for i in $(seq 1 90); do
-            if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1" ]; then break; fi
+          # Fail immediately if the emulator process exits instead of waiting on adb.
+          for i in $(seq 1 120); do
+            if ! kill -0 "$emulator_pid" 2>/dev/null; then
+              cat reports/emulator.log
+              echo "::error::Android emulator exited before boot"
+              exit 1
+            fi
+            boot="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+            if [ "$boot" = "1" ]; then break; fi
             sleep 3
           done
           test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1"
