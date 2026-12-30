@@ -78,6 +78,11 @@ impl Default for UpdateManager {
 }
 
 impl UpdateManager {
+    // Relaunch must not race a verified installer or its check admission.
+    pub(crate) fn try_relaunch_guard(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        self.operation.try_lock().map_err(|_| "更新操作正在进行，请稍后重启".into())
+    }
+
     fn read(&self) -> UpdateStatus {
         self.snapshot
             .lock()
