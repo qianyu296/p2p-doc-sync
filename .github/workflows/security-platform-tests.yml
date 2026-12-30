@@ -40,7 +40,7 @@ jobs:
         run: cargo check --locked -p pc-client
 
   mobile-analysis:
-    name: Flutter analysis and secure-storage mocks (no APK build)
+    name: Flutter analysis, archive device permissions and secure-storage mocks (no APK build)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

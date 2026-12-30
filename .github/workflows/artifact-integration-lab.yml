@@ -352,6 +352,10 @@ jobs:
                       data=b'P2P_LAB_PREVIEW_123'
                       req=urllib.request.Request(url+'/api/files/upload?path=lab-preview.txt',data=data,headers={'Authorization':'Bearer '+token},method='POST')
                       with urllib.request.urlopen(req,timeout=10) as r: assert r.status==200
+                      issue=urllib.request.Request(url+'/api/admin/devices',data=json.dumps({'label':'android-lab','permissions':{'read':True,'upload':False,'delete':False}}).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},method='POST')
+                      with urllib.request.urlopen(issue,timeout=10) as r:
+                          assert r.status==201
+                          device_token=json.load(r)['token']
                       adb('reverse',f'tcp:{port}',f'tcp:{port}')
                       print(adb('install','-r',str(apk),timeout=120).decode(errors='replace'),flush=True)
                       activity=adb('shell','cmd','package','resolve-activity','--brief',package).decode().strip().splitlines()[-1]
@@ -359,7 +363,7 @@ jobs:
                       adb('shell','am','start','-W','-n',activity)
                       tap(wait_node('settings',text_is('设置'),45))
                       wait_node('server config',text_contains('服务器连接设置'))
-                      edit(0,url); edit(1,token)
+                      edit(0,url); edit(1,device_token)
                       tap(wait_node('save and connect',text_contains('保存并连接')))
                       tap(wait_node('cloud library',text_is('文档库')))
                       entry=wait_node('test document',text_contains('lab-preview.txt'),45)
