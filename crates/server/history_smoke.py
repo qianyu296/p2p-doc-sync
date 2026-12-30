@@ -13,7 +13,7 @@ import time
 import urllib.error
 import urllib.request
 
-def verify(executable):
+def verify(executable, desktop=None):
     with tempfile.TemporaryDirectory(prefix="p2p-history-") as tmp:
         root = pathlib.Path(tmp)
         archive, state = root / "archive", root / "state"
@@ -131,7 +131,13 @@ def verify(executable):
             print("PASS admin-only pagination and preview, restore deleted file, stale precondition and full-history rejection")
         env["ARCHIVE_HISTORY_BYTES"]="20"
         with running():
-            assert request("POST",replace_route+"/restore",{"expected_current":current})[0] == 200
+            if desktop:
+                lab = subprocess.run([desktop,url,token,other["id"]],capture_output=True,text=True,timeout=60)
+                assert lab.returncode==0, lab.stderr
+                assert "PASS exact desktop history" in lab.stdout
+                print(lab.stdout.strip())
+            else:
+                assert request("POST",replace_route+"/restore",{"expected_current":current})[0] == 200
             assert request("GET","/api/files/download/doc.txt")[1] == b"bbbb"
             previous = next((v,b,d) for v,b,d in versions() if v["reason"]=="restore")
             assert previous[1] == b"aaaa"
@@ -144,4 +150,4 @@ def verify(executable):
             assert request("GET","/api/files/download/doc.txt")[1] == b"bbbb"
             print("PASS overwrite restore snapshots current version; corrupted historical bytes cannot overwrite archive")
 if __name__ == "__main__":
-    verify(str(pathlib.Path(sys.argv[1]).resolve()))
+    verify(str(pathlib.Path(sys.argv[1]).resolve()),str(pathlib.Path(sys.argv[2]).resolve()) if len(sys.argv)>2 else None)
