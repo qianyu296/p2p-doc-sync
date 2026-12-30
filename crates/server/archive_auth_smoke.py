@@ -113,6 +113,24 @@ def verify(executable: pathlib.Path) -> None:
             code, verified = req("GET", "/api/files/download-verified/private.txt", reader["token"])
             assert code==200 and verified[:-32]==fixture and verified[-32:]==hashlib.sha256(fixture).digest()
             assert req("GET", "/api/files/download-verified/private.txt")[0] == 401
+            verified_path = "/api/files/download-verified/private.txt"
+            request = urllib.request.Request(url + verified_path, headers={"Authorization": "Bearer " + reader["token"]})
+            with urllib.request.urlopen(request, timeout=4) as response:
+                version = response.headers["X-P2P-Version"]
+                assert len(version) == 64 and response.headers["X-P2P-File-Offset"] == "0"
+                assert response.read() == fixture + hashlib.sha256(fixture).digest()
+            offset = 7
+            resume = {"X-P2P-Resume-Offset": str(offset), "X-P2P-Resume-Version": version}
+            assert req("GET", verified_path, reader["token"], extra_headers=resume) == (200, fixture[offset:] + hashlib.sha256(fixture).digest())
+            assert req("GET", verified_path, reader["token"], extra_headers={**resume, "X-P2P-Resume-Offset": str(len(fixture))}) == (200, hashlib.sha256(fixture).digest())
+            assert req("GET", verified_path, reader["token"], extra_headers={**resume, "X-P2P-Resume-Version": "0"*64})[0] == 409
+            assert req("GET", verified_path, reader["token"], extra_headers={**resume, "X-P2P-Resume-Offset": str(len(fixture)+1)})[0] == 416
+            assert req("GET", verified_path, extra_headers=resume)[0] == 401
+            assert req("GET", verified_path, reader["token"], extra_headers={"X-P2P-Resume-Offset": "invalid"})[0] == 400
+            # A same-sized atomic replacement invalidates the old snapshot.
+            assert req("POST", "/api/files/upload?path=private.txt", writer["token"], b"Z"*len(fixture))[0] == 200
+            assert req("GET", verified_path, reader["token"], extra_headers=resume)[0] == 409
+            assert req("POST", "/api/files/upload?path=private.txt", writer["token"], fixture)[0] == 200
             assert req("POST", "/api/files/upload?path=private.txt", writer["token"],
                        b"X"*len(fixture), extra_headers={"X-P2P-SHA256":hashlib.sha256(fixture).hexdigest()})[0] == 422
             assert req("POST", "/api/files/upload?path=private.txt", writer["token"],
@@ -122,7 +140,7 @@ def verify(executable: pathlib.Path) -> None:
             assert req("POST", "/api/files/upload?path=empty.bin", writer["token"], b"")[0] == 200
             assert req("GET", "/api/files/download-verified/empty.bin", reader["token"])[1] == hashlib.sha256(b"").digest()
             assert req("DELETE", "/api/files/empty.bin", master)[0] == 200
-            print("PASS verified archive streaming, mandatory upload digest, corruption and zero bytes")
+            print("PASS verified archive streaming, SHA-256 upload, corruption, zero bytes and version-bound resume")
 
 
             # Existing links cannot be followed, even before directory creation.
