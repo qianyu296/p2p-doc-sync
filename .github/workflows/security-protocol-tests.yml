@@ -89,15 +89,16 @@ jobs:
           python3 crates/server/upload_resume_client_smoke.py target/debug/archive-server target/debug/archive-upload-client-lab
           python3 crates/server/history_smoke.py target/debug/archive-server target/debug/history
       - name: Opt-in large-file interruption experiment
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[large-lab]'))
         run: python3 crates/server/large_resume_lab.py target/debug/archive-server target/debug/archive-upload-client-lab
       - name: Opt-in large native direct and forced private relay recovery
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[large-lab]'))
         env:
           P2P_LARGE_LAB: '1'
         run: |
-          cargo test --locked -p shared-core trusted_p2p::tests::real_interrupted_native_resume_persists_partial_and_retries -- --ignored --nocapture
-          cargo test --locked -p shared-core trusted_p2p::tests::real_self_hosted_relay_only_transfer_and_allowlist -- --ignored --nocapture
+          set -o pipefail
+          cargo test --locked -p shared-core trusted_p2p::tests::real_interrupted_native_resume_persists_partial_and_retries -- --ignored --nocapture | tee large-direct-lab.log
+          cargo test --locked -p shared-core trusted_p2p::tests::real_self_hosted_relay_only_transfer_and_allowlist -- --ignored --nocapture | tee large-relay-lab.log
       - name: Summarize isolated connection metrics
         if: always()
         run: |
@@ -117,11 +118,26 @@ jobs:
               for r in rows:
                   print(f'|{r["route"]}|{r["successful"]}/{r["attempts"]}|{r["sha256_matches"]}/{r["attempts"]}|{r["connect_ms_p50"]:.1f}/{r["connect_ms_p95"]:.1f}|{r["transfer_ms_p50"]:.1f}/{r["transfer_ms_p95"]:.1f}|',file=report)
           pathlib.Path("local-connection-metrics.json").write_text(json.dumps(rows,indent=2))
+          large=[]
+          for name in ["large-direct-lab.log","large-relay-lab.log"]:
+              path=pathlib.Path(name)
+              if path.exists():
+                  for line in path.read_text().splitlines():
+                      if line.startswith("LARGE_P2P_METRICS "):
+                          large.append(json.loads(line.split(" ",1)[1]))
+          if large:
+              with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as report:
+                  print("## Large native resume (isolated fixtures)",file=report)
+                  for r in large:
+                      print(f'- {r["scope"]}: {r["file_bytes"]} bytes; reused {r["prefix_bytes"]}; downloaded {r["suffix_bytes"]}; integrity {r["sha256_matched"]}',file=report)
+              pathlib.Path("large-p2p-metrics.json").write_text(json.dumps(large,indent=2))
           PYCODE
       - name: Save lab metrics only (no application package)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: isolated-connection-metrics
-          path: local-connection-metrics.json
+          path: |
+            local-connection-metrics.json
+            large-p2p-metrics.json
           if-no-files-found: ignore
