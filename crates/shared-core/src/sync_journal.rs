@@ -601,6 +601,40 @@ impl SyncJournal {
         Ok(true)
     }
 
+    /// Only a verified explicit overwrite receipt updates the remote baseline.
+    /// If the source changed during transmission, keep its new revision queued.
+    pub fn complete_conflict_overwrite(
+        &mut self,
+        path: &str,
+        action_id: &str,
+        digest: String,
+        current: Option<FileStamp>,
+        now: u64,
+    ) -> Result<bool> {
+        if !is_valid_sha256(&digest) {
+            bail!("invalid committed overwrite digest");
+        }
+        let Some(previous) = self.conflict_stamp(path, action_id) else {
+            return Ok(false);
+        };
+        let mut next = self.data.clone();
+        match current {
+            None => { next.entries.remove(path); }
+            Some(stamp) if stamp == previous => {
+                let entry = next.entries.get_mut(path).unwrap();
+                entry.last_confirmed_sha256 = Some(digest.clone());
+                entry.status = TaskState::Complete { sha256: digest };
+            }
+            Some(stamp) => {
+                let mut entry = pending(stamp, now);
+                entry.last_confirmed_sha256 = Some(digest);
+                next.entries.insert(path.into(), entry);
+            }
+        }
+        self.commit(next)?;
+        Ok(true)
+    }
+
     pub fn conflict_paths(&self, limit: usize) -> Vec<String> {
         self.data
             .entries
@@ -800,6 +834,23 @@ mod tests {
                 .len()
                 < 200
         );
+    }
+
+    #[test]
+    fn explicit_overwrite_receipt_preserves_new_local_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = SyncJournal::open(dir.path(), scope("https://a.test"), 0).unwrap();
+        j.observe_edits(vec![("doc".into(), stamp(1))], 0).unwrap();
+        let task = j.next_due(900).unwrap();
+        j.mark_conflict(&task).unwrap();
+        let action = j.conflicts(1).pop().unwrap();
+        assert!(!j.complete_conflict_overwrite("doc", "invalid", DIGEST.into(), Some(stamp(1)), 1000).unwrap());
+        assert_eq!(j.last_confirmed_digest("doc"), None);
+        assert!(j.complete_conflict_overwrite("doc", &action.action_id, DIGEST.into(), Some(stamp(2)), 1000).unwrap());
+        assert_eq!(j.last_confirmed_digest("doc"), Some(DIGEST));
+        assert_eq!(j.summary().pending, 1);
+        assert_eq!(j.next_due(1800).unwrap().stamp, stamp(2));
+        assert!(!j.complete_conflict_overwrite("doc", &action.action_id, DIGEST.into(), Some(stamp(2)), 2000).unwrap());
     }
 
     #[test]
