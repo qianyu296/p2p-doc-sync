@@ -31,6 +31,7 @@ const serverFileCount = document.getElementById("serverFileCount");
 // sync settings or connection policy.
 const workspaceView = { configured: false, sharedPath: null, localFiles: null, pairedCount: null, pendingCount: null, archive: "unknown" };
 const el = (id) => document.getElementById(id);
+let recentRendered, localListRequest=0, archiveListRequest=0, archiveConfigVersion=0, serverChanging=false;
 function safeCount(value) { return Number.isSafeInteger(value) && value >= 0 ? String(value) : "—"; }
 function updateOverview() {
   el("metricFiles").textContent = safeCount(workspaceView.localFiles?.length);
@@ -43,9 +44,11 @@ function updateOverview() {
     workspaceView.archive === "not_configured" ? "未连接存档服务；局域网不受影响" : "正在检查存档状态";
   el("overviewConnection").textContent = connection;
   el("railState").textContent = workspaceView.sharedPath ? "本地共享已配置" : workspaceView.configured ? "尚未设置共享" : "配置未读取";
+  const files = workspaceView.localFiles;
+  if (recentRendered === files) return;
+  recentRendered=files;
   const rows = el("overviewRecent");
   rows.replaceChildren();
-  const files = workspaceView.localFiles;
   if (!files?.length) {
     const tr = document.createElement("tr"), td = document.createElement("td");
     td.colSpan = 3; td.className = "status";
@@ -137,8 +140,10 @@ function renderQuota(quota) {
 
 async function refreshFileList() {
   if (!invoke) return;
+  const request=++localListRequest;
   try {
     const files = await invoke("list_shared_files");
+    if(request!==localListRequest)return;
     workspaceView.localFiles=files;updateOverview();
     fileCount.textContent = `共 ${files.length} 个文件`;
     if (files.length === 0) {
@@ -153,6 +158,7 @@ async function refreshFileList() {
       .join("");
     applyFileFilter(fileListBody,el("localFileSearch"));
   } catch (err) {
+    if(request!==localListRequest)return;
     workspaceView.localFiles=null;updateOverview();
     fileCount.textContent = "";
     fileListBody.innerHTML = `<tr><td colspan="3" class="status">${escapeHtml(err)}</td></tr>`;
@@ -160,31 +166,39 @@ async function refreshFileList() {
 }
 
 async function refreshServerState() {
-  if (!invoke) return;
+  if (!invoke || serverChanging) return;
+  const configVersion=archiveConfigVersion;
   try {
     const quota = await invoke("fetch_server_quota");
+    if(configVersion!==archiveConfigVersion||serverChanging)return;
     renderQuota(quota);
     workspaceView.archive="verified";updateOverview();
   } catch (err) {
+    if(configVersion!==archiveConfigVersion||serverChanging)return;
     workspaceView.archive=workspaceView.archive==="not_configured"?"not_configured":"unavailable";updateOverview();
     quotaStatus.textContent = `获取空间状态失败: ${err}`;
-    quotaStatus.className = "status";
+    quotaStatus.className = "status";quotaBar.style.width="0%";
   }
 
   try {
     const cleanup = await invoke("get_server_cleanup_settings");
+    if(configVersion!==archiveConfigVersion||serverChanging)return;
     cleanupToggle.checked = !!cleanup.auto_cleanup_enabled;
   } catch {
     // Server might be offline
   }
 
-  await refreshServerFiles();
+  if(configVersion===archiveConfigVersion&&!serverChanging)await refreshServerFiles();
 }
 
 async function refreshServerFiles() {
-  if (!invoke) return;
+  if (!invoke||serverChanging) return;
+  const configVersion=archiveConfigVersion,request=++archiveListRequest;
+  serverFileCount.textContent="正在读取存档";
+  serverFileListBody.innerHTML='<tr><td colspan="4" class="status">正在读取存档…</td></tr>';
   try {
     const files = await invoke("list_server_files");
+    if(configVersion!==archiveConfigVersion||request!==archiveListRequest||serverChanging)return;
     serverFileCount.textContent = `共 ${files.length} 个存档`;
     if (files.length === 0) {
       serverFileListBody.innerHTML = '<tr><td colspan="4" class="status">服务器暂无存档</td></tr>';
@@ -207,19 +221,22 @@ async function refreshServerFiles() {
     serverFileListBody.querySelectorAll("button[data-del]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const rel = btn.getAttribute("data-del");
+        if(configVersion!==archiveConfigVersion||request!==archiveListRequest||serverChanging)return;
         if (!window.confirm(`确认将服务器存档 ${rel} 移入回收站？本地共享文件不会删除。`))return;
         btn.disabled=true;
         try {
           const updatedQuota = await invoke("delete_server_file", { path: rel });
+          if(configVersion!==archiveConfigVersion||serverChanging)return;
           renderQuota(updatedQuota);
           await refreshServerFiles();
           syncLog.textContent = `已从服务器删除: ${rel}`;
         } catch (err) {
-          syncLog.textContent = `删除失败: ${err}`;
+          if(configVersion===archiveConfigVersion)syncLog.textContent = `删除失败: ${err}`;
         } finally { btn.disabled=false; }
       });
     });
   } catch (err) {
+    if(configVersion!==archiveConfigVersion||request!==archiveListRequest||serverChanging)return;
     serverFileCount.textContent = "";
     serverFileListBody.innerHTML = `<tr><td colspan="4" class="status">${escapeHtml(err)}</td></tr>`;
   }
@@ -363,7 +380,7 @@ async function init() {
       area.dataset.phase=p.phase;
       bar.max=Math.max(1,total);
       bar.value=total===0 && p.phase==="complete" ? 1 : ack;
-      const mib=(v)=>(v/1048576).toFixed(1)+" MB";
+      const mib=formatSize;
       const phase=p.phase==="complete" ? "已提交" : p.phase==="verifying" ? "服务器校验并提交中" : "已确认分块";
       document.getElementById("transferProgressText").textContent=`${p.relative_path} · ${phase} ${mib(ack)} / ${mib(total)}${resumed>0 ? " · 断点恢复 "+mib(resumed):""}`;
     });
@@ -391,22 +408,28 @@ async function init() {
 serverUrlInput.addEventListener("input", () => { authTokenInput.value = ""; });
 
 document.getElementById("saveServerBtn").addEventListener("click", async () => {
-  if (!invoke) return;
+  if (!invoke||serverChanging) return;
+  serverChanging=true;
+  el("saveServerBtn").disabled=true;
   try {
     await invoke("save_server_settings", {
       serverUrl: serverUrlInput.value.trim(),
       authToken: authTokenInput.value.trim(),
     });
+    archiveConfigVersion++;archiveListRequest++;
+    serverFileListBody.replaceChildren();serverFileCount.textContent="";
+    quotaStatus.textContent="正在验证新服务";quotaBar.style.width="0%";cleanupToggle.checked=false;
     authTokenInput.value = "";
     authTokenInput.placeholder = "管理员 Token 已安全保存（同地址可留空）";
     resetArchiveDevices();
     resetHistory();
     workspaceView.archive="unknown";updateOverview();
     syncLog.textContent = "服务器配置已安全保存";
+    serverChanging=false;
     await refreshServerState();
   } catch (err) {
     syncLog.textContent = `保存失败: ${err}`;
-  }
+  } finally {serverChanging=false;el("saveServerBtn").disabled=historyBusy;}
 });
 
 document.getElementById("refreshServerBtn").addEventListener("click", refreshServerState);
@@ -431,6 +454,7 @@ document.getElementById("saveDirBtn").addEventListener("click", async () => {
   if (!invoke) return;
   try {
     const res = await invoke("set_shared_directory", { path: sharedDirInput.value.trim() });
+    localListRequest++;workspaceView.localFiles=null;fileListBody.replaceChildren();fileCount.textContent="";
     workspaceView.sharedPath=res;workspaceView.configured=true;updateOverview();
     dirStatus.textContent = `已启用沙箱隔离目录: ${res}`;
     await refreshFileList();
