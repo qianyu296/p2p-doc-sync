@@ -1,15 +1,20 @@
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
-use shared_core::QuotaStatus;
+use shared_core::{QuotaStatus, SharedSandbox};
 use std::path::{Path, PathBuf};
 
 /// Computes total used bytes inside the archive directory.
 pub fn compute_used_bytes(root: &Path) -> Result<u64> {
     let mut total = 0u64;
-    for entry in walk_files(root)? {
-        if let Ok(meta) = std::fs::metadata(&entry) {
-            total = total.saturating_add(meta.len());
-        }
+    let sb = SharedSandbox::new(root)?;
+    for entry in sb.walk_files(100_000)? {
+        let relative = entry
+            .strip_prefix(sb.root())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        total = total
+            .checked_add(sb.open_read(&relative)?.metadata()?.len())
+            .ok_or_else(|| anyhow::anyhow!("archive quota overflow"))?;
     }
     Ok(total)
 }
@@ -24,15 +29,25 @@ pub fn cleanup_expired_files(root: &Path, retention_days: i64) -> Result<usize> 
     let cutoff = Utc::now() - Duration::days(retention_days);
     let mut removed = 0usize;
 
-    for path in walk_files(root)? {
-        let Ok(meta) = std::fs::metadata(&path) else {
+    let sb = SharedSandbox::new(root)?;
+    for path in sb.walk_files(100_000)? {
+        let relative = path
+            .strip_prefix(sb.root())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let Ok(file) = sb.open_read(&relative) else {
             continue;
         };
+        let Ok(meta) = file.metadata() else { continue };
+        drop(file);
         let Ok(modified) = meta.modified() else {
             continue;
         };
         let modified_dt: DateTime<Utc> = modified.into();
-        if modified_dt < cutoff && std::fs::remove_file(&path).is_ok() {
+        if modified_dt < cutoff
+            && sb.resolve_read(&relative).is_ok()
+            && std::fs::remove_file(&path).is_ok()
+        {
             removed += 1;
         }
     }
@@ -40,23 +55,7 @@ pub fn cleanup_expired_files(root: &Path, retention_days: i64) -> Result<usize> 
 }
 
 pub fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    if !root.exists() {
-        return Ok(files);
-    }
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.is_file() {
-                files.push(path);
-            }
-        }
-    }
-    Ok(files)
+    Ok(SharedSandbox::new(root)?.walk_files(100_000)?)
 }
 
 #[cfg(test)]

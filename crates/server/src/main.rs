@@ -44,8 +44,10 @@ async fn main() -> anyhow::Result<()> {
         auth_backoff_slots: Arc::new(Semaphore::new(16)),
         request_slots: Arc::new(Semaphore::new(32)),
         download_slots: Arc::new(Semaphore::new(16)),
+        write_guard: Arc::new(Mutex::new(())),
     };
 
+    let write_guard = state.write_guard.clone();
     // Background task: periodically clean up files with mtime > 3 days when enabled.
     tokio::spawn(async move {
         let mut ticker = interval(Duration::from_secs(3600));
@@ -53,6 +55,9 @@ async fn main() -> anyhow::Result<()> {
             ticker.tick().await;
             let cfg = shared_config.read().await.clone();
             if cfg.auto_cleanup_enabled {
+                let Ok(_guard) = write_guard.try_lock() else {
+                    continue;
+                };
                 match cleanup_expired_files(sandbox.root(), cfg.retention_days) {
                     Ok(count) if count > 0 => info!("auto-cleanup removed {count} expired files"),
                     Err(err) => warn!("auto-cleanup failed: {err}"),

@@ -250,6 +250,25 @@ impl ArchiveAuthStore {
             })
     }
 
+    /// Revalidate a previously authenticated session before committing writes.
+    /// Existing authenticated admin sessions remain bounded by the process's
+    /// immutable bootstrap master credential.
+    pub fn session_allows(&self, session: &SessionInfo, access: Access) -> bool {
+        if session.admin {
+            return session.allows(access);
+        }
+        self.healthy
+            && self.data.devices.iter().any(|entry| {
+                Some(&entry.device.id) == session.device_id.as_ref()
+                    && SessionInfo {
+                        admin: false,
+                        device_id: session.device_id.clone(),
+                        permissions: entry.device.permissions,
+                    }
+                    .allows(access)
+            })
+    }
+
     pub fn issue(&mut self, request: IssueRequest) -> Result<IssuedCredential, MutationError> {
         if !self.healthy {
             return Err(MutationError::Unavailable);

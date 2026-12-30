@@ -12,7 +12,7 @@ pub struct ServerConfig {
     /// `retention_days` (default 3) are periodically removed.
     pub auto_cleanup_enabled: bool,
     pub retention_days: i64,
-    /// Shared bearer token for PC & mobile API authentication.
+    /// Master administrator bearer token; mobile devices use independent grants.
     pub auth_token: String,
 }
 
@@ -24,10 +24,13 @@ impl ServerConfig {
             Err(_) => bail!("ARCHIVE_LISTEN_ADDR must be a UTF-8 loopback address"),
         };
         let listen_addr = validate_listen_addr(&listen_addr)?;
-        let auth_token = std::env::var("ARCHIVE_AUTH_TOKEN")
-            .map_err(|_| anyhow!("ARCHIVE_AUTH_TOKEN is required; generate a new random credential"))?;
+        let auth_token = std::env::var("ARCHIVE_AUTH_TOKEN").map_err(|_| {
+            anyhow!("ARCHIVE_AUTH_TOKEN is required; generate a new random credential")
+        })?;
         if !is_valid_access_token(&auth_token) {
-            bail!("ARCHIVE_AUTH_TOKEN is invalid; use 32 OS-random bytes encoded as hex or base64url");
+            bail!(
+                "ARCHIVE_AUTH_TOKEN is invalid; use 32 OS-random bytes encoded as hex or base64url"
+            );
         }
         Ok(Self {
             listen_addr,
@@ -45,7 +48,9 @@ impl ServerConfig {
 }
 
 fn validate_listen_addr(value: &str) -> Result<SocketAddr> {
-    let addr: SocketAddr = value.parse().context("ARCHIVE_LISTEN_ADDR must be an IP socket address")?;
+    let addr: SocketAddr = value
+        .parse()
+        .context("ARCHIVE_LISTEN_ADDR must be an IP socket address")?;
     if !addr.ip().is_loopback() {
         bail!("Archive HTTP must listen on loopback; use a local HTTPS reverse proxy for remote access");
     }
@@ -60,7 +65,13 @@ mod tests {
         for good in ["127.0.0.1:8080", "[::1]:8080", "127.0.0.2:0"] {
             assert!(validate_listen_addr(good).is_ok());
         }
-        for bad in ["0.0.0.0:8080", "[::]:8080", "192.168.1.6:8080", "localhost:8080", "bad"] {
+        for bad in [
+            "0.0.0.0:8080",
+            "[::]:8080",
+            "192.168.1.6:8080",
+            "localhost:8080",
+            "bad",
+        ] {
             assert!(validate_listen_addr(bad).is_err());
         }
     }

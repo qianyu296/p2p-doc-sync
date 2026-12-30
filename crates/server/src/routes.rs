@@ -25,7 +25,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio_util::io::ReaderStream;
 
@@ -39,6 +39,7 @@ pub struct AppState {
     pub auth_backoff_slots: Arc<Semaphore>,
     pub request_slots: Arc<Semaphore>,
     pub download_slots: Arc<Semaphore>,
+    pub write_guard: Arc<Mutex<()>>,
 }
 
 #[derive(Serialize)]
@@ -273,15 +274,18 @@ async fn list_files(State(state): State<AppState>) -> Result<Json<Vec<FileEntry>
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
         };
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
-        };
+        let relative = rel.to_string_lossy().replace('\\', "/");
+        let meta = state
+            .sandbox
+            .open_read(&relative)
+            .and_then(|file| file.metadata().map_err(Into::into))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let modified_at: DateTime<Utc> = meta
             .modified()
             .map(Into::into)
             .unwrap_or_else(|_| Utc::now());
         entries.push(FileEntry {
-            relative_path: rel.to_string_lossy().replace('\\', "/"),
+            relative_path: relative,
             size_bytes: meta.len(),
             modified_at,
             is_dir: false,
@@ -294,90 +298,139 @@ async fn list_files(State(state): State<AppState>) -> Result<Json<Vec<FileEntry>
 /// Rejects new uploads with 507 Insufficient Storage when the 10GB quota is full or exceeded mid-stream.
 async fn upload_file(
     State(state): State<AppState>,
+    Extension(session): Extension<SessionInfo>,
     Query(query): Query<UploadQuery>,
     body: Body,
 ) -> Result<Json<QuotaStatus>, (StatusCode, String)> {
+    fn internal(_: impl std::fmt::Display) -> (StatusCode, String) {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "archive storage operation failed".into(),
+        )
+    }
+    // Serialize all archive mutations (including cleanup) to prevent
+    // competing quota calculations and same-path temporary-file races.
+    let _guard = state.write_guard.try_lock().map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "another archive write is in progress; retry".into(),
+        )
+    })?;
     let cfg = state.config.read().await.clone();
-    let status = quota_status(state.sandbox.root(), cfg.quota_bytes)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let target = state
-        .sandbox
-        .resolve_write(&query.path)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-
-    let existing_len = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+    let status = quota_status(state.sandbox.root(), cfg.quota_bytes).map_err(internal)?;
+    let target = state.sandbox.resolve_write(&query.path).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "invalid or forbidden archive path".into(),
+        )
+    })?;
+    let existing_len = match state.sandbox.open_read(&query.path) {
+        Ok(file) => file.metadata().map_err(internal)?.len(),
+        Err(shared_core::SandboxError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid or forbidden archive path".into(),
+            ))
+        }
+    };
     if status.is_full && existing_len == 0 {
         return Err((
             StatusCode::INSUFFICIENT_STORAGE,
-            "10GB storage quota is full; delete old files before uploading".to_string(),
+            "archive quota is full".into(),
         ));
     }
-
-    // Write stream to a sibling temporary file first, then atomically replace target.
-    let tmp_name = format!(
-        ".{}.uploading",
-        target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file")
-    );
-    let tmp_path = target.with_file_name(tmp_name);
-    let mut tmp_file = tokio::fs::File::create(&tmp_path)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
+    let parent = target
+        .parent()
+        .ok_or((StatusCode::BAD_REQUEST, "invalid archive path".into()))?;
+    // Unique exclusive stage, automatically removed on any error, cancellation,
+    // quota failure or disconnect. Stages cannot be addressed via the API.
+    let stage = tempfile::Builder::new()
+        .prefix(shared_core::sandbox::STAGE_PREFIX)
+        .tempfile_in(parent)
+        .map_err(internal)?;
+    let std_file = stage.as_file().try_clone().map_err(internal)?;
+    let mut tmp = tokio::fs::File::from_std(std_file);
     let base_used = status.used_bytes.saturating_sub(existing_len);
     let mut written = 0u64;
     let mut stream = body.into_data_stream();
-
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = match chunk_res {
-            Ok(c) => c,
-            Err(err) => {
-                drop(tmp_file);
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    format!("upload stream error: {err}"),
-                ));
-            }
-        };
-        written = written.saturating_add(chunk.len() as u64);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4 * 3600);
+    loop {
+        let idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(30)).min(deadline);
+        let next = tokio::time::timeout_at(idle_deadline, stream.next())
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::REQUEST_TIMEOUT,
+                    "upload stalled or exceeded deadline".into(),
+                )
+            })?;
+        let Some(chunk) = next else { break };
+        let chunk = chunk.map_err(|_| (StatusCode::BAD_REQUEST, "upload interrupted".into()))?;
+        written = written.checked_add(chunk.len() as u64).ok_or((
+            StatusCode::INSUFFICIENT_STORAGE,
+            "file exceeds archive quota".into(),
+        ))?;
         if base_used.saturating_add(written) > cfg.quota_bytes {
-            drop(tmp_file);
-            let _ = tokio::fs::remove_file(&tmp_path).await;
             return Err((
                 StatusCode::INSUFFICIENT_STORAGE,
-                "file exceeds remaining 10GB quota".to_string(),
+                "file exceeds archive quota".into(),
             ));
         }
-        if let Err(err) = tmp_file.write_all(&chunk).await {
-            drop(tmp_file);
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()));
+        if !state
+            .archive_auth
+            .read()
+            .await
+            .session_allows(&session, Access::Upload)
+        {
+            return Err((StatusCode::FORBIDDEN, "upload authorization revoked".into()));
         }
+        tokio::time::timeout_at(idle_deadline, tmp.write_all(&chunk))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::REQUEST_TIMEOUT,
+                    "archive write timed out".into(),
+                )
+            })?
+            .map_err(internal)?;
     }
-
-    if let Err(err) = tmp_file.flush().await {
-        drop(tmp_file);
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()));
+    tmp.flush().await.map_err(internal)?;
+    tmp.sync_all().await.map_err(internal)?;
+    drop(tmp);
+    // Revalidate destination after streaming. Archive roots are service-owned;
+    // unrelated OS-level writers must not mutate the server storage tree.
+    let final_target = state.sandbox.resolve_write(&query.path).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "destination changed during upload".into(),
+        )
+    })?;
+    if final_target != target {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "destination changed during upload".into(),
+        ));
     }
-    drop(tmp_file);
-
-    // Overwrite existing file directly as specified.
-    tokio::fs::rename(&tmp_path, &target)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let updated = quota_status(state.sandbox.root(), cfg.quota_bytes)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let auth = state.archive_auth.read().await;
+    if !auth.session_allows(&session, Access::Upload) {
+        return Err((StatusCode::FORBIDDEN, "upload authorization revoked".into()));
+    }
+    // persist uses atomic replacement in the same directory; no partial file
+    // is ever published. Retain the old file on unsuccessful replacement.
+    stage.persist(&target).map_err(internal)?;
+    drop(auth);
+    #[cfg(unix)]
+    std::fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(internal)?;
+    let updated = quota_status(state.sandbox.root(), cfg.quota_bytes).map_err(internal)?;
     Ok(Json(updated))
 }
 
 async fn download_file(
     State(state): State<AppState>,
+    Extension(session): Extension<SessionInfo>,
     AxumPath(path): AxumPath<String>,
 ) -> Result<Response, StatusCode> {
     let permit = state
@@ -389,24 +442,39 @@ async fn download_file(
         .sandbox
         .resolve_read(&path)
         .map_err(|_| StatusCode::NOT_FOUND)?;
-    let file = tokio::fs::File::open(&resolved)
+    let file = tokio::fs::File::from_std(
+        state
+            .sandbox
+            .open_read(&path)
+            .map_err(|_| StatusCode::NOT_FOUND)?,
+    );
+    let size = file
+        .metadata()
         .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-    let meta = file.metadata().await.ok();
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .len();
     let content_type = guess_content_type(&resolved);
     // Keep the slot until the body is consumed or the client disconnects.
-    let stream = ReaderStream::new(file).map(move |chunk| {
+    let store = state.archive_auth.clone();
+    let stream = ReaderStream::new(file.take(size)).then(move |chunk| {
         let _permit = &permit;
-        chunk
+        let store = store.clone();
+        let session = session.clone();
+        async move {
+            if !store.read().await.session_allows(&session, Access::Read) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "download authorization revoked",
+                ));
+            }
+            chunk
+        }
     });
 
-    let mut builder = Response::builder()
+    Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, content_type);
-    if let Some(m) = meta {
-        builder = builder.header(header::CONTENT_LENGTH, m.len());
-    }
-    builder
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, size)
         .body(Body::from_stream(stream))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
@@ -435,8 +503,22 @@ fn guess_content_type(path: &Path) -> &'static str {
 
 async fn delete_file(
     State(state): State<AppState>,
+    Extension(session): Extension<SessionInfo>,
     AxumPath(path): AxumPath<String>,
 ) -> Result<Json<QuotaStatus>, StatusCode> {
+    let _guard = state
+        .write_guard
+        .try_lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let auth = state.archive_auth.read().await;
+    if !auth.session_allows(&session, Access::Delete) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let file = state
+        .sandbox
+        .open_read(&path)
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    drop(file);
     let resolved = state
         .sandbox
         .resolve_read(&path)
@@ -497,7 +579,7 @@ async fn update_cleanup_settings(
 ) -> Json<CleanupSettings> {
     let mut cfg = state.config.write().await;
     cfg.auto_cleanup_enabled = req.auto_cleanup_enabled;
-    if req.retention_days > 0 {
+    if (1..=3650).contains(&req.retention_days) {
         cfg.retention_days = req.retention_days;
     }
     Json(CleanupSettings {
