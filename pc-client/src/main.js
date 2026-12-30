@@ -503,10 +503,49 @@ async function refreshSyncQueue() {
   try {
     const state = await invoke("sync_queue_status");
     place.textContent = state.available
-      ? `待同步 ${state.pending} · 待重试 ${state.retrying} · 冲突待处理 ${state.conflicts || 0} · 已确认上传 ${state.completed} · ${state.message}`
+      ? `待同步 ${state.pending} · 待重试 ${state.retrying} · 冲突待处理 ${state.conflicts || 0} · 暂不上传 ${state.deferred || 0} · 已确认上传 ${state.completed} · ${state.message}`
       : state.message || "同步任务暂不可用";
     if (state.conflicts > 0 && Array.isArray(state.conflict_paths)) {
       place.textContent += `；冲突文件：${state.conflict_paths.join("、")}${state.conflicts > state.conflict_paths.length ? " 等" : ""}`;
+    }
+    const actions=document.getElementById("conflictActions");
+    const conflicts=state.available && Array.isArray(state.conflict_actions) ? state.conflict_actions : [];
+    const key=JSON.stringify(conflicts);
+    if (actions.dataset.key!==key) {
+      actions.dataset.key=key;
+      actions.replaceChildren();
+      for (const item of conflicts) {
+        const row=document.createElement("div");
+        row.className="row";
+        const caption=document.createElement("span");
+        caption.textContent=item.relative_path;
+        const button=document.createElement("button");
+        button.className="secondary";
+        button.textContent="保留远端，暂不上传";
+        const cancel=document.createElement("button");
+        cancel.className="secondary"; cancel.textContent="取消"; cancel.hidden=true;
+        cancel.addEventListener("click",()=>{button.dataset.confirm="";button.textContent="保留远端，暂不上传";cancel.hidden=true;});
+        button.addEventListener("click", async () => {
+          // A second click is required so keeping the remote is a deliberate choice.
+          if (button.dataset.confirm!=="yes") {
+            button.dataset.confirm="yes"; cancel.hidden=false;
+            button.textContent="确认（本地文件保持原样）";
+            return;
+          }
+          button.disabled=true; cancel.disabled=true;
+          try {
+            await invoke("keep_remote_revision",{path:item.relative_path,actionId:item.action_id});
+            actions.dataset.key="";
+            await refreshSyncQueue();
+          } catch (err) {
+            syncLog.textContent="未能处理冲突："+err;
+            button.dataset.confirm=""; cancel.hidden=true;
+            button.textContent="保留远端，暂不上传";
+          } finally {button.disabled=false;cancel.disabled=false;}
+        });
+        row.append(caption,button,cancel);
+        actions.append(row);
+      }
     }
     document.getElementById("pauseSyncBtn").textContent = state.paused ? "恢复同步" : "暂停同步";
   } catch (_) { place.textContent = "同步任务正在初始化"; }
