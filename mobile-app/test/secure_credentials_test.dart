@@ -50,4 +50,30 @@ void main() {
       expect(await SecureCredentials.readPeerToken('deviceB'), isNull);
     },
   );
+
+  test(
+    'removal is bound to the same normalized archive URL and exact token',
+    () async {
+      final prefs = await SharedPreferences.getInstance();
+      await SecureCredentials.saveArchiveToken('$archive/', token, prefs);
+      await SecureCredentials.removeArchiveTokenIfMatches(
+        'https://other.example.test',
+        token,
+        prefs,
+      );
+      expect(await SecureCredentials.loadArchiveToken(prefs, archive), token);
+      await SecureCredentials.removeArchiveTokenIfMatches(
+        archive,
+        'wrong',
+        prefs,
+      );
+      expect(await SecureCredentials.loadArchiveToken(prefs, archive), token);
+      await SecureCredentials.removeArchiveTokenIfMatches(
+        archive,
+        token,
+        prefs,
+      );
+      expect(await SecureCredentials.loadArchiveToken(prefs, archive), isNull);
+    },
+  );
 }
