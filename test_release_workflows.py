@@ -58,6 +58,17 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("flutter create --no-pub",self.build_text)
         self.assertIn("flutter build apk --no-pub",self.build_text)
 
+    def test_android_scaffold_preserves_locked_application_and_checks_early(self):
+        steps = self.build["jobs"]["android-apk"]["steps"]
+        scaffold = next(s["run"] for s in steps if s.get("name") == "Generate Flutter Android scaffold")
+        self.assertIn('mktemp -d "$RUNNER_TEMP/p2p-android-scaffold.', scaffold)
+        self.assertIn('--project-name p2p_doc_sync_mobile "$scaffold"', scaffold)
+        self.assertIn('cp -a "$scaffold/android" ./android', scaffold)
+        self.assertIn("git diff --exit-code -- pubspec.yaml pubspec.lock lib test", scaffold)
+        locked = next(i for i,s in enumerate(steps) if "flutter pub get --enforce-lockfile" in s.get("run",""))
+        native = next(i for i,s in enumerate(steps) if "cargo ndk -t" in s.get("run",""))
+        self.assertLess(locked, native)
+
     def test_inline_python_syntax_and_current_android_navigation(self):
         count=0
         for workflow in (self.build,self.lab):
