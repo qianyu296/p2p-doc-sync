@@ -87,7 +87,23 @@ def run(server, client):
             assert "already_committed" in duplicate.stdout and f"resumed_bytes={len(payload)}" in duplicate.stdout,duplicate.stdout
             assert (archive / "folder/document.bin").read_bytes() == payload
 
+            # Explicit conflict-copy uses the exact same guarded module with
+            # no baseline at a different, deterministic name. An occupied
+            # name with different bytes must never be overwritten.
+            copy_path="folder/document (冲突副本-0123456789abcdef).bin"
+            copy_source=base/"conflict-source.bin"
+            copy_source.write_bytes(b"local conflicting revision")
+            created=subprocess.run([client,url,token,str(copy_source),copy_path],capture_output=True,text=True,timeout=30)
+            assert created.returncode==0,created.stderr
+            same=subprocess.run([client,url,token,str(copy_source),copy_path],capture_output=True,text=True,timeout=30)
+            assert same.returncode==0 and "already_committed" in same.stdout
+            copy_source.write_bytes(b"different content")
+            refused=subprocess.run([client,url,token,str(copy_source),copy_path],capture_output=True,text=True,timeout=30)
+            assert refused.returncode!=0
+            assert (archive/copy_path).read_bytes()==b"local conflicting revision"
+            assert (archive/"folder/document.bin").read_bytes()==payload
         print("PASS exact desktop upload helper resumed at 4194304 bytes after server restart; 6 MiB full SHA-256 verified; duplicate retry did not reupload")
+        print("PASS guarded conflict copy leaves original and existing copy intact; repeated copy idempotent")
 
 
 if __name__ == "__main__":
