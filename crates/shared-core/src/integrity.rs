@@ -56,6 +56,50 @@ pub async fn hash_open_file_and_rewind(
     Ok((size, sha256_hex(&hash.finalize().into())))
 }
 
+/// Opaque snapshot validator for resumable reads. It binds path, size,
+/// modification time and the actual filesystem identity where supported.
+/// It is not a substitute for the final complete-content SHA-256.
+pub fn file_snapshot_version(relative: &str, file: &std::fs::File) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        anyhow::bail!("not a regular snapshot");
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"p2p-doc-sync/verified-archive-snapshot/v1");
+    hash.update((relative.len() as u64).to_le_bytes());
+    hash.update(relative.as_bytes());
+    hash.update(metadata.len().to_le_bytes());
+    let modified = metadata.modified()?;
+    let since = match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos() as i128,
+        Err(error) => -(error.duration().as_nanos() as i128),
+    };
+    hash.update(since.to_le_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        hash.update(metadata.dev().to_le_bytes());
+        hash.update(metadata.ino().to_le_bytes());
+        hash.update(metadata.ctime().to_le_bytes());
+        hash.update(metadata.ctime_nsec().to_le_bytes());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        hash.update(info.dwVolumeSerialNumber.to_le_bytes());
+        hash.update(info.nFileIndexHigh.to_le_bytes());
+        hash.update(info.nFileIndexLow.to_le_bytes());
+    }
+    Ok(sha256_hex(&hash.finalize().into()))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,6 +120,25 @@ mod tests {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).await.unwrap();
         assert_eq!(bytes, b"abc");
+    }
+
+    #[test]
+    fn snapshot_versions_are_stable_and_change_on_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("document");
+        std::fs::write(&path, b"abc").unwrap();
+        let old = std::fs::File::open(&path).unwrap();
+        let original = file_snapshot_version("document", &old).unwrap();
+        assert_eq!(original, file_snapshot_version("document", &old).unwrap());
+        assert_ne!(original, file_snapshot_version("different", &old).unwrap());
+        let staged = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        std::fs::write(staged.path(), b"xyz").unwrap();
+        staged.persist(&path).unwrap();
+        let changed = std::fs::File::open(&path).unwrap();
+        assert_ne!(
+            original,
+            file_snapshot_version("document", &changed).unwrap()
+        );
     }
 
     #[test]
