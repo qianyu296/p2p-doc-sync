@@ -72,12 +72,17 @@ impl FileStamp {
 enum TaskState {
     Pending { failures: u32, due_ms: u64 },
     Complete { sha256: String },
+    Conflict,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Entry {
     stamp: FileStamp,
     status: TaskState,
+    // Optional for existing version-1 journals; derive from old Complete
+    // entries during transition. This is the last known remote content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_confirmed_sha256: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -92,6 +97,7 @@ pub struct QueueSummary {
     pub pending: usize,
     pub retrying: usize,
     pub completed: usize,
+    pub conflicts: usize,
 }
 #[derive(Debug, Clone)]
 pub struct PendingTask {
@@ -133,7 +139,19 @@ fn pending(stamp: FileStamp, now: u64) -> Entry {
             failures: 0,
             due_ms: now.saturating_add(DEBOUNCE_MS),
         },
+        last_confirmed_sha256: None,
     }
+}
+fn entry_baseline(entry: &Entry) -> Option<&str> {
+    match &entry.status {
+        TaskState::Complete { sha256 } => Some(sha256),
+        _ => entry.last_confirmed_sha256.as_deref(),
+    }
+}
+fn pending_from(stamp: FileStamp, now: u64, previous: Option<&Entry>) -> Entry {
+    let mut entry = pending(stamp, now);
+    entry.last_confirmed_sha256 = previous.and_then(entry_baseline).map(str::to_owned);
+    entry
 }
 fn validate(data: &JournalData, scope: &JournalScope) -> Result<()> {
     if data.version != 1 || &data.scope != scope || data.entries.len() > MAX_ENTRIES {
@@ -142,6 +160,13 @@ fn validate(data: &JournalData, scope: &JournalScope) -> Result<()> {
     for (path, entry) in &data.entries {
         if !valid_relative(path) {
             bail!("invalid journal path");
+        }
+        if entry
+            .last_confirmed_sha256
+            .as_ref()
+            .is_some_and(|digest| !is_valid_sha256(digest))
+        {
+            bail!("invalid remote baseline digest");
         }
         if let TaskState::Complete { sha256 } = &entry.status {
             if !is_valid_sha256(sha256) {
@@ -216,6 +241,10 @@ impl SyncJournal {
         }
     }
 
+    pub fn last_confirmed_digest(&self, path: &str) -> Option<&str> {
+        self.data.entries.get(path).and_then(entry_baseline)
+    }
+
     pub fn clamp_deadlines(&mut self, now: u64) -> Result<()> {
         let bound = now.saturating_add(MAX_RETRY_MS);
         if !self
@@ -279,7 +308,7 @@ impl SyncJournal {
             let entry = if !force && current.is_some_and(|e| e.stamp == stamp) {
                 current.unwrap().clone()
             } else {
-                pending(stamp, now)
+                pending_from(stamp, now, current)
             };
             next.entries.insert(path, entry);
         }
@@ -294,7 +323,8 @@ impl SyncJournal {
             if !valid_relative(&path) {
                 bail!("invalid edited relative path");
             }
-            next.entries.insert(path, pending(stamp, now));
+            let entry = pending_from(stamp, now, next.entries.get(&path));
+            next.entries.insert(path, entry);
         }
         self.commit(next)
     }
@@ -319,7 +349,45 @@ impl SyncJournal {
         if e.stamp != task.stamp || !matches!(e.status, TaskState::Pending { .. }) {
             return Ok(false);
         }
+        e.last_confirmed_sha256 = Some(digest.clone());
         e.status = TaskState::Complete { sha256: digest };
+        self.commit(next)?;
+        Ok(true)
+    }
+
+    /// Server committed the uploaded bytes but the local file changed again
+    /// during I/O. Record the actual new remote baseline for the next task.
+    pub fn observe_after_commit(
+        &mut self,
+        task: &PendingTask,
+        new_stamp: FileStamp,
+        digest: String,
+        now: u64,
+    ) -> Result<bool> {
+        if !is_valid_sha256(&digest) {
+            bail!("invalid remote baseline digest");
+        }
+        let mut next = self.data.clone();
+        let Some(entry) = next.entries.get_mut(&task.relative_path) else {
+            return Ok(false);
+        };
+        if entry.stamp != task.stamp || !matches!(entry.status, TaskState::Pending { .. }) {
+            return Ok(false);
+        }
+        *entry = pending(new_stamp, now);
+        entry.last_confirmed_sha256 = Some(digest);
+        self.commit(next)?;
+        Ok(true)
+    }
+    pub fn mark_conflict(&mut self, task: &PendingTask) -> Result<bool> {
+        let mut next = self.data.clone();
+        let Some(entry) = next.entries.get_mut(&task.relative_path) else {
+            return Ok(false);
+        };
+        if entry.stamp != task.stamp || !matches!(entry.status, TaskState::Pending { .. }) {
+            return Ok(false);
+        }
+        entry.status = TaskState::Conflict;
         self.commit(next)?;
         Ok(true)
     }
@@ -349,8 +417,15 @@ impl SyncJournal {
     pub fn retry_pending_now(&mut self, now: u64) -> Result<()> {
         let mut next = self.data.clone();
         for e in next.entries.values_mut() {
-            if let TaskState::Pending { due_ms, .. } = &mut e.status {
-                *due_ms = now;
+            match &mut e.status {
+                TaskState::Pending { due_ms, .. } => *due_ms = now,
+                TaskState::Conflict => {
+                    e.status = TaskState::Pending {
+                        failures: 0,
+                        due_ms: now,
+                    }
+                }
+                TaskState::Complete { .. } => {}
             }
         }
         self.commit(next)
@@ -382,6 +457,16 @@ impl SyncJournal {
             .map(|(_, task)| task)
     }
 
+    pub fn conflict_paths(&self, limit: usize) -> Vec<String> {
+        self.data
+            .entries
+            .iter()
+            .filter(|(_, entry)| matches!(entry.status, TaskState::Conflict))
+            .take(limit)
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
     pub fn summary(&self) -> QueueSummary {
         let mut summary = QueueSummary::default();
         for e in self.data.entries.values() {
@@ -393,6 +478,7 @@ impl SyncJournal {
                     }
                 }
                 TaskState::Complete { .. } => summary.completed += 1,
+                TaskState::Conflict => summary.conflicts += 1,
             }
         }
         summary
@@ -457,6 +543,40 @@ mod tests {
             .unwrap();
         assert_eq!(j.next_due(10800).unwrap().stamp, stamp(4));
     }
+    #[test]
+    fn confirmed_baseline_survives_edits_conflict_and_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let s = scope("https://a.test");
+        let mut j = SyncJournal::open(temp.path(), s.clone(), 100).unwrap();
+        j.observe_edits(vec![("doc".into(), stamp(1))], 100)
+            .unwrap();
+        let first = j.next_due(1000).unwrap();
+        j.complete(&first, DIGEST.into()).unwrap();
+        j.observe_edits(vec![("doc".into(), stamp(2))], 1200)
+            .unwrap();
+        assert_eq!(j.last_confirmed_digest("doc"), Some(DIGEST));
+        drop(j);
+        let mut j = SyncJournal::open(temp.path(), s, 2000).unwrap();
+        assert_eq!(j.last_confirmed_digest("doc"), Some(DIGEST));
+        let task = j.next_due(2200).unwrap();
+        j.mark_conflict(&task).unwrap();
+        assert_eq!(j.summary().conflicts, 1);
+        assert_eq!(j.conflict_paths(5), vec!["doc".to_string()]);
+        assert!(j.next_due(u64::MAX).is_none());
+        drop(j);
+        let mut j = SyncJournal::open(temp.path(), scope("https://a.test"), 2250).unwrap();
+        assert_eq!(j.summary().conflicts, 1);
+        assert_eq!(j.last_confirmed_digest("doc"), Some(DIGEST));
+        assert!(j.next_due(u64::MAX).is_none());
+        j.retry_pending_now(2300).unwrap();
+        let task = j.next_due(2300).unwrap();
+        let newer = "b".repeat(64);
+        j.observe_after_commit(&task, stamp(3), newer.clone(), 2400)
+            .unwrap();
+        assert_eq!(j.last_confirmed_digest("doc"), Some(newer.as_str()));
+        assert_eq!(j.summary().pending, 1);
+    }
+
     #[test]
     fn changing_scope_never_replays_previous_pending_files() {
         let temp = tempfile::tempdir().unwrap();
