@@ -34,7 +34,7 @@ jobs:
         run: cargo test --locked -p shared-core trusted_p2p::tests::real_restart_updates_address_preserves_identity_and_permissions -- --ignored --nocapture
       - name: Verify fail-closed relay deployment preflight
         run: python3 relay_config_check.py --self-test
-      - name: Actual archive roles, safe writes and private reachability metadata checks
+      - name: Actual archive roles, verified upload and streamed digest checks
         run: |
           cargo build --locked -p archive-server
           python3 crates/server/archive_auth_smoke.py target/debug/archive-server

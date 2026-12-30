@@ -58,6 +58,7 @@ jobs:
                           h={}
                           if auth: h['Authorization']='Bearer '+(token if auth is True else auth)
                           if json_body: h['Content-Type']='application/json'; body=json.dumps(body).encode()
+                          if method=='POST' and path.startswith('/api/files/upload') and isinstance(body,bytes): h['X-P2P-SHA256']=hashlib.sha256(body).hexdigest()
                           r=urllib.request.Request(base+path,data=body,headers=h,method=method)
                           try:
                               with urllib.request.urlopen(r,timeout=8) as response:
@@ -297,7 +298,7 @@ jobs:
           chmod +x artifacts/server/archive-server
           cat > android_smoke.py <<'PYTHON'
           """Run real Flutter app UI against the shipped Linux archive server on an AVD."""
-          import json, os, pathlib, re, secrets, subprocess, tempfile, time, urllib.request, xml.etree.ElementTree as ET
+          import hashlib, json, os, pathlib, re, secrets, subprocess, tempfile, time, urllib.request, xml.etree.ElementTree as ET
           base=pathlib.Path('reports').resolve(); base.mkdir(exist_ok=True)
           apk=pathlib.Path('artifacts/android/app-x86_64-release.apk').resolve()
           exe=pathlib.Path('artifacts/server/archive-server').resolve()
@@ -351,7 +352,7 @@ jobs:
                           except OSError: time.sleep(.2)
                       else: raise RuntimeError('Archive server unavailable')
                       data=b'P2P_LAB_PREVIEW_123'
-                      req=urllib.request.Request(url+'/api/files/upload?path=lab-preview.txt',data=data,headers={'Authorization':'Bearer '+token},method='POST')
+                      req=urllib.request.Request(url+'/api/files/upload?path=lab-preview.txt',data=data,headers={'Authorization':'Bearer '+token,'X-P2P-SHA256':hashlib.sha256(data).hexdigest()},method='POST')
                       with urllib.request.urlopen(req,timeout=10) as r: assert r.status==200
                       issue=urllib.request.Request(url+'/api/admin/devices',data=json.dumps({'label':'android-lab','permissions':{'read':True,'upload':False,'delete':False}}).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},method='POST')
                       with urllib.request.urlopen(issue,timeout=10) as r:
