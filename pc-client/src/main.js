@@ -27,6 +27,88 @@ const fileCount = document.getElementById("fileCount");
 const serverFileListBody = document.getElementById("serverFileListBody");
 const serverFileCount = document.getElementById("serverFileCount");
 
+// The shell renders only confirmed backend state. Navigation never changes grants,
+// sync settings or connection policy.
+const workspaceView = { configured: false, sharedPath: null, localFiles: null, pairedCount: null, pendingCount: null, archive: "unknown" };
+const el = (id) => document.getElementById(id);
+function safeCount(value) { return Number.isSafeInteger(value) && value >= 0 ? String(value) : "—"; }
+function updateOverview() {
+  el("metricFiles").textContent = safeCount(workspaceView.localFiles?.length);
+  el("metricDevices").textContent = safeCount(workspaceView.pairedCount);
+  el("metricTasks").textContent = safeCount(workspaceView.pendingCount);
+  el("overviewPath").textContent = workspaceView.sharedPath || (workspaceView.configured ? "尚未设置共享位置" : "尚未读取配置");
+  el("overviewTitle").textContent = workspaceView.sharedPath ? "共享位置已设置" : workspaceView.configured ? "开始使用：设置共享位置" : "等待工作区配置";
+  const connection = workspaceView.archive === "verified" ? "存档服务已验证" :
+    workspaceView.archive === "unavailable" ? "存档暂不可用；局域网仍可独立访问" :
+    workspaceView.archive === "not_configured" ? "未连接存档服务；局域网不受影响" : "正在检查存档状态";
+  el("overviewConnection").textContent = connection;
+  el("railState").textContent = workspaceView.sharedPath ? "本地共享已配置" : workspaceView.configured ? "尚未设置共享" : "配置未读取";
+  const rows = el("overviewRecent");
+  rows.replaceChildren();
+  const files = workspaceView.localFiles;
+  if (!files?.length) {
+    const tr = document.createElement("tr"), td = document.createElement("td");
+    td.colSpan = 3; td.className = "status";
+    td.textContent = files ? "当前共享目录为空" : "尚未取得共享文件列表";
+    tr.append(td); rows.append(tr); return;
+  }
+  for (const file of [...files].sort((a,b)=>new Date(b.modified_at)-new Date(a.modified_at)).slice(0,5)) {
+    const row = document.createElement("tr");
+    for (const value of [file.relative_path,new Date(file.modified_at).toLocaleString(),formatSize(file.size_bytes)]) {
+      const td=document.createElement("td");td.textContent=value;row.append(td);
+    }
+    rows.append(row);
+  }
+}
+function applyFileFilter(body, search) {
+  const query = search.value.trim().toLocaleLowerCase();
+  const rows = [...body.querySelectorAll("tr[data-file-row]")];
+  for (const row of rows) row.hidden = query !== "" && !row.cells[0].textContent.toLocaleLowerCase().includes(query);
+  body.querySelector("tr[data-filter-empty]")?.remove();
+  if (query && rows.length && rows.every(row=>row.hidden)) {
+    const row=document.createElement("tr"),cell=document.createElement("td");
+    row.dataset.filterEmpty="true";cell.colSpan=body===fileListBody?3:4;cell.className="status";cell.textContent="未找到匹配的文件";
+    row.append(cell);body.append(row);
+  }
+}
+function setupWorkspaceShell() {
+  const theme = el("themeMode");
+  let stored = "system";
+  try { stored = localStorage.getItem("docsync.theme") || "system"; } catch (_) {}
+  const applyTheme = (mode) => {
+    if (!["system","light","dark"].includes(mode)) mode = "system";
+    theme.value=mode;
+    if (mode==="system") document.documentElement.removeAttribute("data-theme");
+    else document.documentElement.dataset.theme=mode;
+    try { localStorage.setItem("docsync.theme",mode); } catch (_) {}
+  };
+  applyTheme(stored);
+  theme.addEventListener("change",()=>applyTheme(theme.value));
+  const pages = [...document.querySelectorAll(".page")];
+  function navigate(id, trigger) {
+    const selected=el("page-"+id);
+    if(!selected || !pages.includes(selected))return;
+    for(const page of pages)page.hidden=page!==selected;
+    for(const item of document.querySelectorAll(".nav")) {
+      if(item.dataset.pageTarget===id)item.setAttribute("aria-current","page");
+      else item.removeAttribute("aria-current");
+    }
+    if(trigger && !trigger.classList.contains("nav")){
+      const heading=selected.querySelector("h1");heading.tabIndex=-1;heading.focus();
+    }
+    if(id==="files"&&shouldPoll()) {refreshFileList();refreshServerFiles();}
+    if(id==="devices"&&shouldPoll()) pollDevices();
+    if(id==="transfer"&&shouldPoll()) pollQueue();
+  }
+  for(const trigger of document.querySelectorAll("[data-page-target]"))trigger.addEventListener("click",()=>navigate(trigger.dataset.pageTarget,trigger));
+  el("localFileSearch").addEventListener("input",()=>applyFileFilter(fileListBody,el("localFileSearch")));
+  el("archiveFileSearch").addEventListener("input",()=>applyFileFilter(serverFileListBody,el("archiveFileSearch")));
+  el("overviewRefresh").addEventListener("click",async()=>{
+    if(!invoke)return;
+    await Promise.allSettled([refreshFileList(),refreshServerState(),pollQueue(),pollDevices()]);
+  });
+}
+
 function escapeHtml(str) {
   return String(str)
     .replaceAll("&", "&amp;")
@@ -57,6 +139,7 @@ async function refreshFileList() {
   if (!invoke) return;
   try {
     const files = await invoke("list_shared_files");
+    workspaceView.localFiles=files;updateOverview();
     fileCount.textContent = `共 ${files.length} 个文件`;
     if (files.length === 0) {
       fileListBody.innerHTML = '<tr><td colspan="3" class="status">当前共享目录为空</td></tr>';
@@ -65,10 +148,12 @@ async function refreshFileList() {
     fileListBody.innerHTML = files
       .map((f) => {
         const time = new Date(f.modified_at).toLocaleString();
-        return `<tr><td>${escapeHtml(f.relative_path)}</td><td>${formatSize(f.size_bytes)}</td><td>${escapeHtml(time)}</td></tr>`;
+        return `<tr data-file-row><td>${escapeHtml(f.relative_path)}</td><td>${formatSize(f.size_bytes)}</td><td>${escapeHtml(time)}</td></tr>`;
       })
       .join("");
+    applyFileFilter(fileListBody,el("localFileSearch"));
   } catch (err) {
+    workspaceView.localFiles=null;updateOverview();
     fileCount.textContent = "";
     fileListBody.innerHTML = `<tr><td colspan="3" class="status">${escapeHtml(err)}</td></tr>`;
   }
@@ -79,7 +164,9 @@ async function refreshServerState() {
   try {
     const quota = await invoke("fetch_server_quota");
     renderQuota(quota);
+    workspaceView.archive="verified";updateOverview();
   } catch (err) {
+    workspaceView.archive=workspaceView.archive==="not_configured"?"not_configured":"unavailable";updateOverview();
     quotaStatus.textContent = `获取空间状态失败: ${err}`;
     quotaStatus.className = "status";
   }
@@ -107,7 +194,7 @@ async function refreshServerFiles() {
       .map((f) => {
         const time = new Date(f.modified_at).toLocaleString();
         const safePath = escapeHtml(f.relative_path);
-        return `<tr>
+        return `<tr data-file-row>
           <td>${safePath}</td>
           <td>${formatSize(f.size_bytes)}</td>
           <td>${escapeHtml(time)}</td>
@@ -116,9 +203,12 @@ async function refreshServerFiles() {
       })
       .join("");
 
+    applyFileFilter(serverFileListBody,el("archiveFileSearch"));
     serverFileListBody.querySelectorAll("button[data-del]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const rel = btn.getAttribute("data-del");
+        if (!window.confirm(`确认将服务器存档 ${rel} 移入回收站？本地共享文件不会删除。`))return;
+        btn.disabled=true;
         try {
           const updatedQuota = await invoke("delete_server_file", { path: rel });
           renderQuota(updatedQuota);
@@ -126,7 +216,7 @@ async function refreshServerFiles() {
           syncLog.textContent = `已从服务器删除: ${rel}`;
         } catch (err) {
           syncLog.textContent = `删除失败: ${err}`;
-        }
+        } finally { btn.disabled=false; }
       });
     });
   } catch (err) {
@@ -232,6 +322,8 @@ async function init() {
   try {
     desktopVisible = await invoke("desktop_window_visible");
     const cfg = await invoke("get_config");
+    workspaceView.configured=true;workspaceView.sharedPath=cfg.shared_dir||null;
+    workspaceView.archive=cfg.server_url&&cfg.has_archive_token?"unknown":"not_configured";updateOverview();
     serverUrlInput.value = cfg.server_url || "";
     authTokenInput.value = "";
     document.getElementById("relayUrl").value = cfg.relay_url || "";
@@ -247,8 +339,9 @@ async function init() {
       dirStatus.textContent = `已启用沙箱隔离目录: ${cfg.shared_dir}`;
       await refreshFileList();
     }
-    await refreshServerState();
+    if(workspaceView.archive!=="not_configured")await refreshServerState();
   } catch (err) {
+    workspaceView.configured=false;workspaceView.sharedPath=null;updateOverview();
     syncLog.textContent = `加载配置失败: ${err}`;
   }
 
@@ -308,6 +401,7 @@ document.getElementById("saveServerBtn").addEventListener("click", async () => {
     authTokenInput.placeholder = "管理员 Token 已安全保存（同地址可留空）";
     resetArchiveDevices();
     resetHistory();
+    workspaceView.archive="unknown";updateOverview();
     syncLog.textContent = "服务器配置已安全保存";
     await refreshServerState();
   } catch (err) {
@@ -337,6 +431,7 @@ document.getElementById("saveDirBtn").addEventListener("click", async () => {
   if (!invoke) return;
   try {
     const res = await invoke("set_shared_directory", { path: sharedDirInput.value.trim() });
+    workspaceView.sharedPath=res;workspaceView.configured=true;updateOverview();
     dirStatus.textContent = `已启用沙箱隔离目录: ${res}`;
     await refreshFileList();
   } catch (err) {
@@ -375,6 +470,7 @@ function clearInvitation() {
   clearTimeout(qrTimer);
   qrBox.replaceChildren();
   qrPayload.textContent = "";
+  el("qrDetails").hidden=true;el("qrDetails").open=false;
 }
 
 function makeButton(label, action) {
@@ -424,6 +520,7 @@ async function refreshTrustedDevices() {
         );
       }
     }
+    workspaceView.pairedCount=devices.length;updateOverview();
     trustedDeviceList.replaceChildren();
     if (devices.length === 0) {
       trustedDeviceList.textContent = "尚无已配对设备";
@@ -432,7 +529,9 @@ async function refreshTrustedDevices() {
       const row = document.createElement("div");
       row.className = "row";
       const text = document.createElement("span");
-      text.textContent = `${device.label} · ${device.node_id} · 只读`;
+      text.textContent = `${device.label} · 只读`;
+      const details=document.createElement("details"),summary=document.createElement("summary"),fingerprint=document.createElement("p");
+      summary.textContent="设备公钥";fingerprint.className="status identity";fingerprint.textContent=device.node_id;details.append(summary,fingerprint);text.append(details);
       row.append(text, makeButton("撤销访问", async () => {
         if (!window.confirm(`确认撤销 ${device.label} 的文件访问权限？`)) return;
         await invoke("revoke_trusted_device", { nodeId: device.node_id });
@@ -441,6 +540,7 @@ async function refreshTrustedDevices() {
       trustedDeviceList.append(row);
     }
   } catch (error) {
+    workspaceView.pairedCount=null;updateOverview();
     pairStatus.textContent = `可信设备状态暂不可用：${error}`;
     pendingPair.replaceChildren();
     trustedDeviceList.replaceChildren();
@@ -456,6 +556,7 @@ document.getElementById("genQrBtn").addEventListener("click", async () => {
     const result = await invoke("generate_lan_qr");
     qrBox.innerHTML = result.svg;
     qrPayload.textContent = JSON.stringify(result.payload, null, 2);
+    el("qrDetails").hidden=false;
     pairStatus.textContent = "邀请已创建，120 秒内有效";
     qrTimer = setTimeout(() => {
       clearInvitation();
@@ -601,6 +702,7 @@ async function refreshSyncQueue() {
   const place = document.getElementById("syncQueueStatus");
   try {
     const state = await invoke("sync_queue_status");
+    workspaceView.pendingCount=state.available?state.pending:null;updateOverview();
     place.textContent = state.available
       ? `待同步 ${state.pending} · 待重试 ${state.retrying} · 冲突待处理 ${state.conflicts || 0} · 暂不上传 ${state.deferred || 0} · 已确认上传 ${state.completed} · ${state.message}`
       : state.message || "同步任务暂不可用";
@@ -681,7 +783,7 @@ async function refreshSyncQueue() {
       }
     }
     document.getElementById("pauseSyncBtn").textContent = state.paused ? "恢复同步" : "暂停同步";
-  } catch (_) { place.textContent = "同步任务正在初始化"; }
+  } catch (_) {workspaceView.pendingCount=null;updateOverview();place.textContent = "同步任务正在初始化"; }
 }
 document.getElementById("pauseSyncBtn").addEventListener("click", async (event) => {
   if (!invoke) return;
@@ -701,6 +803,8 @@ const pollDevices = guardedPoll(refreshTrustedDevices);
 document.addEventListener("visibilitychange", () => {
   if (shouldPoll()) { pollQueue(); pollDevices(); }
 });
+setupWorkspaceShell();
+updateOverview();
 init().then(() => {
   if (shouldPoll()) { refreshRelayState(); pollQueue(); pollDevices(); }
 });
