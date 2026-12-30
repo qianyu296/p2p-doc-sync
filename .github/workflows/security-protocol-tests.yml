@@ -3,10 +3,10 @@ name: Security Protocol Tests
 on:
   push:
     branches: [ main, master, 'feat/**', 'fix/**' ]
-    paths: ['crates/**', 'Cargo.toml', 'Cargo.lock', 'relay_config_check.py', 'relay.example.toml', '.github/workflows/security-protocol-tests.yml']
+    paths: ['crates/**', 'pc-client/src-tauri/src/archive_upload.rs', 'Cargo.toml', 'Cargo.lock', 'relay_config_check.py', 'relay.example.toml', '.github/workflows/security-protocol-tests.yml']
   pull_request:
     branches: [ main, master ]
-    paths: ['crates/**', 'Cargo.toml', 'Cargo.lock', 'relay_config_check.py', 'relay.example.toml', '.github/workflows/security-protocol-tests.yml']
+    paths: ['crates/**', 'pc-client/src-tauri/src/archive_upload.rs', 'Cargo.toml', 'Cargo.lock', 'relay_config_check.py', 'relay.example.toml', '.github/workflows/security-protocol-tests.yml']
   workflow_dispatch:
 
 concurrency:
@@ -57,6 +57,32 @@ jobs:
         run: |
           cargo build --locked -p archive-server
           python3 crates/server/archive_auth_smoke.py target/debug/archive-server
+      - name: Actual desktop resumable transport against isolated restarted archive
+        run: |
+          lab="$RUNNER_TEMP/archive-upload-client-lab"
+          mkdir -p "$lab/src"
+          cp crates/server/upload_resume_client_lab.rs "$lab/src/main.rs"
+          cp pc-client/src-tauri/src/archive_upload.rs "$lab/src/archive_upload.rs"
+          cp crates/shared-core/src/integrity.rs "$lab/src/integrity.rs"
+          cat > "$lab/Cargo.toml" <<'TOML'
+          [package]
+          name = "archive-upload-client-lab"
+          version = "0.0.0"
+          edition = "2021"
+          [dependencies]
+          anyhow = "1"
+          reqwest = { version = "=0.12.28", default-features = false, features = ["json"] }
+          tokio = { version = "1", features = ["full"] }
+          serde = { version = "1", features = ["derive"] }
+          serde_json = "1"
+          sha2 = "0.10"
+          tempfile = "3"
+          [workspace]
+          TOML
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          cargo test --manifest-path "$lab/Cargo.toml"
+          cargo build --manifest-path "$lab/Cargo.toml"
+          python3 crates/server/upload_resume_client_smoke.py target/debug/archive-server target/debug/archive-upload-client-lab
       - name: Summarize isolated connection metrics
         if: always()
         run: |
