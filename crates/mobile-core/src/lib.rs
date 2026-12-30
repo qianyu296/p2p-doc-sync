@@ -2,8 +2,8 @@ use chrono::Utc;
 use serde::Serialize;
 use shared_core::{
     p2p::select_download_route,
-    trusted_p2p::{ClaimResult, TrustedP2pNode},
-    LanQrPayload, PeerStatus,
+    trusted_p2p::{validate_private_relay, ClaimResult, TrustedP2pNode},
+    LanQrPayload, PeerReachability, PeerStatus,
 };
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -62,6 +62,72 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 }
 
 static NODE_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+static NODE_RELAY: OnceLock<Option<String>> = OnceLock::new();
+
+fn normalized_relay(raw: &str) -> Result<Option<String>, String> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    validate_private_relay(raw.trim())
+        .map(|url| Some(url.to_string()))
+        .map_err(|_| "请输入自建 HTTPS 中继地址，禁止内置公共中继".to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn mobile_core_validate_relay_url(value: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(
+        || match read_c_str(value).and_then(|raw| normalized_relay(&raw)) {
+            Ok(relay) => ok_json(relay.unwrap_or_default()),
+            Err(error) => err_json(error),
+        },
+    )
+    .unwrap_or_else(|_| err_json("invalid relay configuration"))
+}
+
+#[no_mangle]
+pub extern "C" fn mobile_core_set_relay_url(value: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let relay = match read_c_str(value).and_then(|raw| normalized_relay(&raw)) {
+            Ok(value) => value,
+            Err(error) => return err_json(error),
+        };
+        if NODE_RELAY.set(relay.clone()).is_err() && NODE_RELAY.get() != Some(&relay) {
+            return err_json("中继配置已初始化，需彻底关闭并重新打开应用");
+        }
+        ok_json(relay.unwrap_or_default())
+    })
+    .unwrap_or_else(|_| err_json("relay initialization failed"))
+}
+
+#[no_mangle]
+pub extern "C" fn mobile_core_local_node_id() -> *mut c_char {
+    std::panic::catch_unwind(|| match NODE_KEY.get() {
+        Some(key) => {
+            let id = shared_core::trusted_p2p::public_node_id(key);
+            ok_json(id)
+        }
+        None => err_json("设备身份尚未初始化"),
+    })
+    .unwrap_or_else(|_| err_json("node identity unavailable"))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum DialHints {
+    Lan(Vec<String>),
+    Fresh(PeerReachability),
+}
+
+async fn dial_node(
+    node: &TrustedP2pNode,
+    id: &str,
+    hints: &DialHints,
+) -> anyhow::Result<shared_core::trusted_p2p::TrustedSession> {
+    match hints {
+        DialHints::Lan(addresses) => node.connect_by_id(id, addresses).await,
+        DialHints::Fresh(hints) => node.connect_by_reachability(id, hints).await,
+    }
+}
 
 fn configure_node_key(key: [u8; 32]) -> Result<(), String> {
     if NODE_KEY.set(key).is_err() && NODE_KEY.get() != Some(&key) {
@@ -108,8 +174,12 @@ fn p2p_node() -> Result<Arc<TrustedP2pNode>, String> {
     if let Some(node) = NODE.get() {
         return Ok(node.clone());
     }
+    let relay = NODE_RELAY.get_or_init(|| None);
     let node = runtime()
-        .block_on(TrustedP2pNode::bind_from_bytes(key))
+        .block_on(TrustedP2pNode::bind_from_bytes_with_relay(
+            key,
+            relay.as_deref(),
+        ))
         .map(Arc::new)
         .map_err(|e| e.to_string())?;
     let _ = NODE.set(node.clone());
@@ -168,6 +238,7 @@ pub extern "C" fn mobile_core_select_route(
                 iroh_node_id: nid,
                 online: pc_online,
                 last_seen: Utc::now(),
+                reachability: PeerReachability::default(),
             })
         } else {
             None
@@ -280,7 +351,10 @@ pub extern "C" fn mobile_core_p2p_list_files(
             Ok(s) => s,
             Err(e) => return err_json(e),
         };
-        let addrs: Vec<String> = serde_json::from_str(&addrs_raw).unwrap_or_default();
+        let addrs: DialHints = match serde_json::from_str(&addrs_raw) {
+            Ok(hints) => hints,
+            Err(_) => return err_json("invalid peer address hints"),
+        };
 
         let node = match p2p_node() {
             Ok(n) => n,
@@ -290,7 +364,7 @@ pub extern "C" fn mobile_core_p2p_list_files(
         let result = runtime().block_on(async {
             let session = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
-                node.connect_by_id(&node_id, &addrs),
+                dial_node(&node, &node_id, &addrs),
             )
             .await
             .map_err(|_| anyhow::anyhow!("P2P 连接超时"))??;
@@ -324,7 +398,10 @@ pub extern "C" fn mobile_core_p2p_download_file(
         ) else {
             return err_json("invalid arguments");
         };
-        let addrs: Vec<String> = serde_json::from_str(&addrs_raw).unwrap_or_default();
+        let addrs: DialHints = match serde_json::from_str(&addrs_raw) {
+            Ok(hints) => hints,
+            Err(_) => return err_json("invalid peer address hints"),
+        };
 
         let node = match p2p_node() {
             Ok(n) => n,
@@ -334,7 +411,7 @@ pub extern "C" fn mobile_core_p2p_download_file(
         let result = runtime().block_on(async {
             let session = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
-                node.connect_by_id(&node_id, &addrs),
+                dial_node(&node, &node_id, &addrs),
             )
             .await
             .map_err(|_| anyhow::anyhow!("P2P 连接超时"))??;
@@ -369,6 +446,30 @@ pub extern "C" fn mobile_core_p2p_upload_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_relay_config_and_fresh_hints_are_explicit() {
+        assert_eq!(normalized_relay("").unwrap(), None);
+        assert_eq!(
+            normalized_relay("https://relay.example.test")
+                .unwrap()
+                .as_deref(),
+            Some("https://relay.example.test/")
+        );
+        assert!(normalized_relay("http://relay.example.test").is_err());
+        assert!(matches!(
+            serde_json::from_str::<DialHints>(r#"["192.168.1.5:1234"]"#).unwrap(),
+            DialHints::Lan(_)
+        ));
+        let fresh = r#"{"wire":1,"direct_addrs":["192.168.1.5:1234"],"relay_url":"https://relay.example.test"}"#;
+        assert!(matches!(
+            serde_json::from_str::<DialHints>(fresh).unwrap(),
+            DialHints::Fresh(_)
+        ));
+        assert!(
+            serde_json::from_str::<DialHints>(r#"{"wire":1,"token":"not an address"}"#).is_err()
+        );
+    }
 
     #[test]
     fn node_key_ffi_refuses_invalid_length_and_identity_replacement() {
