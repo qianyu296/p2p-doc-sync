@@ -109,6 +109,24 @@
   </div>
 
   <div class="card">
+    <h3>历史版本与回收站</h3>
+    <p class="status">恢复会保留当前服务器文件的版本，不修改本地共享文件夹。此功能仅管理员可用。</p>
+    <div class="row">
+      <input id="historyPath" type="text" maxlength="4096" placeholder="按完整文件相对路径筛选（可留空）" />
+      <button id="historyRefresh" class="secondary">查看历史</button>
+      <button id="historyMore" class="secondary" hidden>下一页</button>
+    </div>
+    <p id="historyStatus" class="status" aria-live="polite">按需查看已保存的旧版本和回收站记录</p>
+    <div id="historyPreview" class="card" hidden>
+      <p id="historyPreviewText" class="status warn"></p>
+      <div class="row"><button id="historyRestore">确认恢复此版本</button><button id="historyCancel" class="secondary">取消</button></div>
+    </div>
+    <table><thead><tr><th>文件</th><th>容量</th><th>保存时间</th><th>原因</th><th>操作</th></tr></thead>
+      <tbody id="historyBody"><tr><td colspan="5" class="status">尚未查询</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="card">
     <h3>5. 静默后台与开机自启</h3>
     <label><input type="checkbox" id="autostartToggle" /> 开机自启（静默最小化到系统托盘）</label>
   </div>

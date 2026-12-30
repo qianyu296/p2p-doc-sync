@@ -135,6 +135,98 @@ async function refreshServerFiles() {
   }
 }
 
+const historyBody=document.getElementById("historyBody");
+const historyStatus=document.getElementById("historyStatus");
+const historyPanel=document.getElementById("historyPreview");
+const historyRefresh=document.getElementById("historyRefresh");
+const historyMore=document.getElementById("historyMore");
+const historyPath=document.getElementById("historyPath");
+const historyRestore=document.getElementById("historyRestore");
+const historyCancel=document.getElementById("historyCancel");
+let historyAfter=null, historyFilter=null, historyGeneration=0, historyNonce=null, historyBusy=false;
+function resetHistory() {
+  historyGeneration++;
+  historyAfter=null; historyFilter=null; historyNonce=null; historyPanel.hidden=true; historyMore.hidden=true;
+  historyBody.replaceChildren();
+  historyStatus.textContent="按需查看已保存的旧版本和回收站记录";
+}
+function historyEmpty(text) {
+  const row=document.createElement("tr"),cell=document.createElement("td");
+  cell.colSpan=5; cell.className="status"; cell.textContent=text;
+  row.append(cell); historyBody.replaceChildren(row);
+}
+function setHistoryBusy(busy) {
+  historyBusy=busy; historyRefresh.disabled=busy; historyMore.disabled=busy; historyPath.disabled=busy;
+  document.getElementById("saveServerBtn").disabled=busy;
+  historyRestore.disabled=busy; historyCancel.disabled=busy;
+  for(const button of historyBody.querySelectorAll("button"))button.disabled=busy;
+}
+async function readHistory(more=false){
+  if(!invoke || historyBusy)return;
+  const generation=++historyGeneration;
+  if(!more){historyFilter=historyPath.value.trim()||null;historyAfter=null;}
+  historyNonce=null; historyPanel.hidden=true;
+  setHistoryBusy(true);
+  try{
+    await invoke("cancel_history_restore");
+    const page=await invoke("list_archive_history",{after:historyAfter,path:historyFilter});
+    if(generation!==historyGeneration)return;
+    historyAfter=page.next_after;
+    historyMore.hidden=!historyAfter;
+    historyStatus.textContent=`历史容量 ${formatSize(page.history_used_bytes)} / ${formatSize(page.history_limit_bytes)} · 全部 ${page.total_records} 个版本`;
+    historyBody.replaceChildren();
+    if(!page.versions.length)historyEmpty("未找到历史版本");
+    for(const v of page.versions){
+      const row=document.createElement("tr");
+      for(const value of [v.relative_path,formatSize(v.size_bytes),new Date(v.saved_at*1000).toLocaleString(),
+        ({delete:"回收站·手动删除",cleanup:"回收站·自动清理",replace:"旧版本",restore:"恢复前版本"})[v.reason]||"历史版本"]){
+        const cell=document.createElement("td");cell.textContent=value;row.append(cell);
+      }
+      const cell=document.createElement("td"),button=document.createElement("button");
+      button.className="secondary";button.textContent="预览恢复";
+      button.addEventListener("click",()=>previewHistory(v.id));
+      cell.append(button);row.append(cell);historyBody.append(row);
+    }
+  }catch(err){if(generation===historyGeneration){historyAfter=null;historyMore.hidden=true;historyEmpty("历史暂不可用");historyStatus.textContent=String(err);}}
+  finally{setHistoryBusy(false);}
+}
+async function previewHistory(id){
+  if(!invoke || historyBusy)return;
+  const generation=++historyGeneration;
+  historyNonce=null;historyPanel.hidden=true;setHistoryBusy(true);
+  try{
+    const view=await invoke("preview_history_restore",{id});
+    if(generation!==historyGeneration)return;
+    historyNonce=view.nonce;
+    document.getElementById("historyPreviewText").textContent=`恢复 ${view.version.relative_path} 的 ${new Date(view.version.saved_at*1000).toLocaleString()} 版本（${formatSize(view.version.size_bytes)}）。`+
+      (view.current_exists?"当前服务器文件会先保存为历史版本，再替换。":"目标已不存在，将恢复原路径。")+
+      " 本地文件不变，预览2分钟内有效。";
+    historyPanel.hidden=false;
+  }catch(err){if(generation===historyGeneration)historyStatus.textContent=String(err);}
+  finally{setHistoryBusy(false);}
+}
+historyRefresh.addEventListener("click",()=>readHistory());
+historyMore.addEventListener("click",()=>readHistory(true));
+historyCancel.addEventListener("click",async()=>{
+  historyGeneration++;historyNonce=null;historyPanel.hidden=true;
+  if(invoke)try{await invoke("cancel_history_restore");}catch(_){}
+});
+historyRestore.addEventListener("click",async()=>{
+  if(!invoke||!historyNonce||historyBusy)return;
+  const generation=++historyGeneration,nonce=historyNonce;
+  historyNonce=null;historyPanel.hidden=true;setHistoryBusy(true);historyStatus.textContent="恢复中，正在验证文件...";
+  try{
+    const updated=await invoke("restore_history_version",{nonce});
+    if(generation!==historyGeneration)return;
+    renderQuota(updated);
+    await refreshServerFiles();
+    setHistoryBusy(false);
+    await readHistory();
+    historyStatus.textContent="恢复成功。"+historyStatus.textContent;
+  }catch(err){if(generation===historyGeneration)historyStatus.textContent=`恢复未确认：${err}。请刷新文件状态并重新预览。`;}
+  finally{setHistoryBusy(false);}
+});
+
 async function init() {
   if (!invoke) return;
   try {
@@ -215,6 +307,7 @@ document.getElementById("saveServerBtn").addEventListener("click", async () => {
     authTokenInput.value = "";
     authTokenInput.placeholder = "管理员 Token 已安全保存（同地址可留空）";
     resetArchiveDevices();
+    resetHistory();
     syncLog.textContent = "服务器配置已安全保存";
     await refreshServerState();
   } catch (err) {
