@@ -26,9 +26,12 @@ class UpdateFileProvider : FileProvider()
 class MainActivity : FlutterActivity() {
     private val updater = Executors.newSingleThreadExecutor()
     private val installing = AtomicBoolean(false)
+    private val documents by lazy { DocumentActions(this) }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        documents.install(MethodChannel(flutterEngine.dartExecutor.binaryMessenger,
+            "com.local.p2p_doc_sync_mobile/documents"))
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger,
             "com.local.p2p_doc_sync_mobile/app_update").setMethodCallHandler { call, result ->
             when (call.method) {
@@ -194,7 +197,14 @@ class MainActivity : FlutterActivity() {
         result.success("installer_launched")
     }
 
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (!documents.onActivityResult(requestCode, resultCode, data))
+            super.onActivityResult(requestCode, resultCode, data)
+    }
+
     override fun onDestroy() {
+        documents.destroy()
         updater.shutdown()
         super.onDestroy()
     }
