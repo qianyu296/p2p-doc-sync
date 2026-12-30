@@ -1,7 +1,8 @@
 use chrono::Utc;
 use serde::Serialize;
 use shared_core::{
-    p2p::{select_download_route, P2pNode},
+    p2p::select_download_route,
+    trusted_p2p::{ClaimResult, TrustedP2pNode},
     LanQrPayload, PeerStatus,
 };
 use std::ffi::{CStr, CString};
@@ -92,8 +93,8 @@ pub unsafe extern "C" fn mobile_core_set_node_key(bytes: *const u8, len: usize) 
     .unwrap_or_else(|_| err_json("identity initialization failed"))
 }
 
-fn p2p_node() -> Result<Arc<P2pNode>, String> {
-    static NODE: OnceLock<Arc<P2pNode>> = OnceLock::new();
+fn p2p_node() -> Result<Arc<TrustedP2pNode>, String> {
+    static NODE: OnceLock<Arc<TrustedP2pNode>> = OnceLock::new();
     static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let key = NODE_KEY
         .get()
@@ -108,7 +109,7 @@ fn p2p_node() -> Result<Arc<P2pNode>, String> {
         return Ok(node.clone());
     }
     let node = runtime()
-        .block_on(P2pNode::bind_with_secret_bytes(key))
+        .block_on(TrustedP2pNode::bind_from_bytes(key))
         .map(Arc::new)
         .map_err(|e| e.to_string())?;
     let _ = NODE.set(node.clone());
@@ -177,6 +178,88 @@ pub extern "C" fn mobile_core_select_route(
     .unwrap_or_else(|_| err_json("panic in mobile_core_select_route"))
 }
 
+/// Present a one-time v2 invite. The desktop owner must confirm the
+/// authenticated phone NodeId before any long-lived credential is created.
+#[no_mangle]
+pub extern "C" fn mobile_core_request_device_pairing(
+    node_id: *const c_char,
+    lan_addrs_json: *const c_char,
+    invite: *const c_char,
+    label: *const c_char,
+) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let (Ok(node_id), Ok(addrs_raw), Ok(invite), Ok(label)) = (
+            read_c_str(node_id),
+            read_c_str(lan_addrs_json),
+            read_c_str(invite),
+            read_c_str(label),
+        ) else {
+            return err_json("invalid pairing arguments");
+        };
+        let Ok(addrs) = serde_json::from_str::<Vec<String>>(&addrs_raw) else {
+            return err_json("invalid LAN addresses");
+        };
+        let node = match p2p_node() {
+            Ok(node) => node,
+            Err(_) => return err_json("protected P2P identity unavailable"),
+        };
+        let result = runtime().block_on(async {
+            let session = node.connect_by_id(&node_id, &addrs).await?;
+            session.request_pair(&invite, &label).await
+        });
+        match result {
+            Ok(request_id) => ok_json(serde_json::json!({
+                "request_id": request_id,
+                "device_node_id": node.node_id().to_string()
+            })),
+            Err(_) => {
+                err_json("trusted pairing request failed; verify invite and LAN connectivity")
+            }
+        }
+    })
+    .unwrap_or_else(|_| err_json("pairing request failed"))
+}
+
+#[no_mangle]
+pub extern "C" fn mobile_core_claim_device_pairing(
+    node_id: *const c_char,
+    lan_addrs_json: *const c_char,
+    request_id: *const c_char,
+) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let (Ok(node_id), Ok(addrs_raw), Ok(request_id)) = (
+            read_c_str(node_id),
+            read_c_str(lan_addrs_json),
+            read_c_str(request_id),
+        ) else {
+            return err_json("invalid claim arguments");
+        };
+        let Ok(addrs) = serde_json::from_str::<Vec<String>>(&addrs_raw) else {
+            return err_json("invalid LAN addresses");
+        };
+        let node = match p2p_node() {
+            Ok(node) => node,
+            Err(_) => return err_json("protected P2P identity unavailable"),
+        };
+        let result = runtime().block_on(async {
+            let session = node.connect_by_id(&node_id, &addrs).await?;
+            session.claim(&request_id).await
+        });
+        match result {
+            Ok(ClaimResult::Waiting) => ok_json(serde_json::json!({"status": "waiting"})),
+            Ok(ClaimResult::Granted { token, device }) => ok_json(serde_json::json!({
+                "status": "granted", "token": token,
+                "device_node_id": device.node_id.to_string(),
+                "permissions": device.permissions
+            })),
+            Err(_) => {
+                err_json("trusted pairing claim rejected or expired; generate a fresh invite")
+            }
+        }
+    })
+    .unwrap_or_else(|_| err_json("pairing claim failed"))
+}
+
 /// Lists files inside the PC's shared sandbox via `iroh` QUIC P2P.
 #[no_mangle]
 pub extern "C" fn mobile_core_p2p_list_files(
@@ -207,11 +290,11 @@ pub extern "C" fn mobile_core_p2p_list_files(
         let result = runtime().block_on(async {
             let session = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
-                node.connect(&node_id, &addrs),
+                node.connect_by_id(&node_id, &addrs),
             )
             .await
             .map_err(|_| anyhow::anyhow!("P2P 连接超时"))??;
-            session.list_files(&token).await
+            session.list(&token).await
         });
 
         match result {
@@ -251,12 +334,12 @@ pub extern "C" fn mobile_core_p2p_download_file(
         let result = runtime().block_on(async {
             let session = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
-                node.connect(&node_id, &addrs),
+                node.connect_by_id(&node_id, &addrs),
             )
             .await
             .map_err(|_| anyhow::anyhow!("P2P 连接超时"))??;
             session
-                .download_file(&relative_path, &token, Path::new(&dest_path))
+                .download(&token, &relative_path, Path::new(&dest_path))
                 .await
         });
 
@@ -271,50 +354,16 @@ pub extern "C" fn mobile_core_p2p_download_file(
     .unwrap_or_else(|_| err_json("panic in mobile_core_p2p_download_file"))
 }
 
-/// Uploads a local phone file to the PC's fixed `MobileUploads/` directory via `iroh` QUIC P2P.
+/// Existing ABI callers receive an explicit fail-closed error until secure,
+/// atomic upload and directory-race protections are implemented for v2.
 #[no_mangle]
 pub extern "C" fn mobile_core_p2p_upload_file(
-    node_id: *const c_char,
-    lan_addrs_json: *const c_char,
-    token: *const c_char,
-    local_path: *const c_char,
+    _node_id: *const c_char,
+    _lan_addrs_json: *const c_char,
+    _token: *const c_char,
+    _local_path: *const c_char,
 ) -> *mut c_char {
-    std::panic::catch_unwind(|| {
-        let (Ok(node_id), Ok(addrs_raw), Ok(token), Ok(local_path)) = (
-            read_c_str(node_id),
-            read_c_str(lan_addrs_json),
-            read_c_str(token),
-            read_c_str(local_path),
-        ) else {
-            return err_json("invalid arguments");
-        };
-        let addrs: Vec<String> = serde_json::from_str(&addrs_raw).unwrap_or_default();
-
-        let node = match p2p_node() {
-            Ok(n) => n,
-            Err(e) => return err_json(format!("P2P 初始化失败: {e}")),
-        };
-
-        let result = runtime().block_on(async {
-            let session = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                node.connect(&node_id, &addrs),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("P2P 连接超时"))??;
-            session
-                .upload_to_mobile_dir(Path::new(&local_path), &token)
-                .await
-        });
-
-        match result {
-            Ok(saved_path) => ok_json(serde_json::json!({
-                "saved_path": saved_path,
-            })),
-            Err(e) => err_json(e.to_string()),
-        }
-    })
-    .unwrap_or_else(|_| err_json("panic in mobile_core_p2p_upload_file"))
+    err_json("trusted v2 is read-only; secure upload is not yet enabled")
 }
 
 #[cfg(test)]
