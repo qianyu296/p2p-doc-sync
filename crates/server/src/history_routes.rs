@@ -1,4 +1,4 @@
-//! Admin-only history browsing and compare-and-swap restoration. History is
+//! Explicitly authorized history browsing and compare-and-swap restoration. History is
 //! never sent through the ordinary archive file list or download APIs.
 use crate::{
     auth::{Access, SessionInfo},
@@ -26,6 +26,7 @@ pub struct ListQuery {
 }
 pub async fn list(
     State(state): State<AppState>,
+    Extension(session): Extension<SessionInfo>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<HistoryPage>, UploadError> {
     let limit = query.limit.unwrap_or(30);
@@ -45,13 +46,16 @@ pub async fn list(
         return Err((StatusCode::BAD_REQUEST, "invalid history query".into()));
     }
     let store = state.history_store.clone();
-    tokio::task::spawn_blocking(move || {
+    let page = tokio::task::spawn_blocking(move || {
         store.list(query.after.as_deref(), limit, query.path.as_deref())
     })
     .await
     .map_err(storage_error)?
-    .map(Json)
-    .map_err(storage_error)
+    .map_err(storage_error)?;
+    if !state.archive_auth.read().await.session_allows(&session, Access::HistoryRead) {
+        return Err((StatusCode::FORBIDDEN, "history authorization revoked".into()));
+    }
+    Ok(Json(page))
 }
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
@@ -106,20 +110,25 @@ async fn load(state: &AppState, id: String) -> Result<Version, UploadError> {
 }
 pub async fn preview(
     State(state): State<AppState>,
+    Extension(session): Extension<SessionInfo>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<RestorePreview>, UploadError> {
     let v = load(&state, id).await?;
     let sb = state.sandbox.clone();
-    tokio::task::spawn_blocking(move || {
+    let preview = tokio::task::spawn_blocking(move || {
         let (size, current) = existing_snapshot(&sb, &v.relative_path)?;
-        Ok(Json(RestorePreview {
+        Ok::<_, UploadError>(RestorePreview {
             version: v,
             current: TargetVersion::from_snapshot(current),
             current_size_bytes: size,
-        }))
+        })
     })
     .await
-    .map_err(storage_error)?
+    .map_err(storage_error)??;
+    if !state.archive_auth.read().await.session_allows(&session, Access::HistoryRead) {
+        return Err((StatusCode::FORBIDDEN, "history authorization revoked".into()));
+    }
+    Ok(Json(preview))
 }
 pub async fn restore(
     State(state): State<AppState>,
@@ -205,10 +214,10 @@ pub async fn restore(
 
     let commit = state.writes.commit.clone().lock_owned().await;
     let auth = state.archive_auth.clone().read_owned().await;
-    if !auth.session_allows(&session, Access::Admin) {
+    if !auth.session_allows(&session, Access::HistoryRestore) {
         return Err((
             StatusCode::FORBIDDEN,
-            "administrator authorization revoked".into(),
+            "history restoration authorization revoked".into(),
         ));
     }
     let sb = state.sandbox.clone();

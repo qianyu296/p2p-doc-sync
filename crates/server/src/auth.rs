@@ -23,6 +23,13 @@ pub struct ArchivePermissions {
     pub read: bool,
     pub upload: bool,
     pub delete: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub history_read: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub history_restore: bool,
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl ArchivePermissions {
@@ -30,16 +37,22 @@ impl ArchivePermissions {
         read: true,
         upload: true,
         delete: true,
+        history_read: true,
+        history_restore: true,
     };
     #[cfg(test)]
     pub const READER: Self = Self {
         read: true,
         upload: false,
         delete: false,
+        history_read: false,
+        history_restore: false,
     };
 
-    fn any(self) -> bool {
-        self.read || self.upload || self.delete
+    fn valid(self) -> bool {
+        (self.read || self.upload || self.delete)
+            && (!self.history_read || self.read)
+            && (!self.history_restore || (self.read && self.upload && self.history_read))
     }
 }
 
@@ -65,6 +78,8 @@ pub enum Access {
     Read,
     Upload,
     Delete,
+    HistoryRead,
+    HistoryRestore,
     Admin,
 }
 
@@ -76,6 +91,9 @@ impl SessionInfo {
             Access::Read => self.permissions.read,
             Access::Upload => self.permissions.upload,
             Access::Delete => self.permissions.delete,
+            Access::HistoryRead => self.admin || (self.permissions.read && self.permissions.history_read),
+            Access::HistoryRestore => self.admin || (self.permissions.read && self.permissions.upload
+                && self.permissions.history_read && self.permissions.history_restore),
         }
     }
 }
@@ -278,7 +296,7 @@ impl ArchiveAuthStore {
             return Err(MutationError::Unavailable);
         }
         let label = request.label.trim();
-        if !valid_label(label) || !request.permissions.any() {
+        if !valid_label(label) || !request.permissions.valid() {
             return Err(MutationError::InvalidRequest);
         }
         if self.data.devices.len() >= MAX_DEVICES {
@@ -350,7 +368,7 @@ fn validate_data(data: &StoreData) -> Result<()> {
     for entry in &data.devices {
         if !valid_label(&entry.device.label)
             || !is_valid_access_token(&entry.device.id)
-            || !entry.device.permissions.any()
+            || !entry.device.permissions.valid()
             || entry.digest == [0; 32]
             || !ids.insert(&entry.device.id)
             || !hashes.insert(entry.digest)
@@ -402,6 +420,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_permissions_do_not_grant_history_and_restore_requires_explicit_read_write() {
+        let legacy:ArchivePermissions=serde_json::from_str(r#"{"read":true,"upload":true,"delete":true}"#).unwrap();
+        assert!(legacy.valid());
+        assert!(!legacy.history_read && !legacy.history_restore);
+        let read=ArchivePermissions{history_read:true,..legacy};
+        assert!(read.valid());
+        let restore=ArchivePermissions{history_restore:true,..read};
+        assert!(restore.valid());
+        assert!(!ArchivePermissions{upload:false,..restore}.valid());
+        assert!(!ArchivePermissions{history_read:false,..restore}.valid());
+        let session=SessionInfo{admin:false,device_id:Some("device".into()),permissions:legacy};
+        assert!(!session.allows(Access::HistoryRead));
+        assert!(!session.allows(Access::HistoryRestore));
+    }
+
+    #[test]
     fn separate_roles_revocation_and_digest_only_persistence() {
         let folder = tempfile::tempdir().unwrap();
         let archive = folder.path().join("archive");
@@ -425,6 +459,8 @@ mod tests {
                     read: true,
                     upload: true,
                     delete: false,
+                    history_read: false,
+                    history_restore: false,
                 },
             })
             .unwrap();

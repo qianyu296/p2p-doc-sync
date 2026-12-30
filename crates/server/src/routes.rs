@@ -111,6 +111,11 @@ pub fn build_router(state: AppState) -> Router {
             "/api/admin/conflict-preview",
             post(crate::upload_resume::conflict_preview),
         )
+        // Independent opt-in device history access. Legacy administrator
+        // endpoints remain administrator-only.
+        .route("/api/history", get(crate::history_routes::list))
+        .route("/api/history/{id}/preview", get(crate::history_routes::preview))
+        .route("/api/history/{id}/restore", post(crate::history_routes::restore))
         .route("/api/quota", get(get_quota))
         .route("/api/files", get(list_files))
         .route("/api/files/upload", post(upload_file))
@@ -243,6 +248,8 @@ async fn require_auth(
             | "/api/files/upload-resume/finish/{id}",
         ) => Access::Upload,
         (&Method::DELETE, "/api/files/{*path}") => Access::Delete,
+        (&Method::GET, "/api/history" | "/api/history/{id}/preview") => Access::HistoryRead,
+        (&Method::POST, "/api/history/{id}/restore") => Access::HistoryRestore,
         (
             &Method::POST,
             "/api/peers/heartbeat"
