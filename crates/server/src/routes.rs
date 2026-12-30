@@ -257,11 +257,10 @@ async fn issue_archive_device(
     State(state): State<AppState>,
     Json(request): Json<IssueRequest>,
 ) -> Result<(StatusCode, Json<IssuedCredential>), StatusCode> {
-    let credential = state
-        .archive_auth
-        .write()
+    let mut auth = state.archive_auth.clone().write_owned().await;
+    let credential = tokio::task::spawn_blocking(move || auth.issue(request))
         .await
-        .issue(request)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map_err(mutation_status)?;
     Ok((StatusCode::CREATED, Json(credential)))
 }
@@ -270,11 +269,10 @@ async fn revoke_archive_device(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, StatusCode> {
-    if state
-        .archive_auth
-        .write()
+    let mut auth = state.archive_auth.clone().write_owned().await;
+    if tokio::task::spawn_blocking(move || auth.revoke(&id))
         .await
-        .revoke(&id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map_err(mutation_status)?
     {
         Ok(StatusCode::NO_CONTENT)
@@ -538,22 +536,18 @@ async fn download_file(
         .clone()
         .try_acquire_owned()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let resolved = state
-        .sandbox
-        .resolve_read(&path)
+    let content_type = guess_content_type(Path::new(&path));
+    let sb = state.sandbox.clone();
+    let opened = tokio::task::spawn_blocking(move || sb.open_read(&path))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map_err(|_| StatusCode::NOT_FOUND)?;
-    let file = tokio::fs::File::from_std(
-        state
-            .sandbox
-            .open_read(&path)
-            .map_err(|_| StatusCode::NOT_FOUND)?,
-    );
+    let file = tokio::fs::File::from_std(opened);
     let size = file
         .metadata()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .len();
-    let content_type = guess_content_type(&resolved);
     // Keep the slot until the body is consumed or the client disconnects.
     let store = state.archive_auth.clone();
     let stream = ReaderStream::new(file.take(size)).then(move |chunk| {
@@ -605,12 +599,15 @@ async fn download_verified_file(
         .clone()
         .try_acquire_owned()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let opened = state
-        .sandbox
-        .open_read(&path)
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-    let version =
-        file_snapshot_version(&path, &opened).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let sb = state.sandbox.clone();
+    let (opened, version) = tokio::task::spawn_blocking(move || {
+        let opened = sb.open_read(&path).map_err(|_| StatusCode::NOT_FOUND)?;
+        let version =
+            file_snapshot_version(&path, &opened).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok::<_, StatusCode>((opened, version))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
     let file = tokio::fs::File::from_std(opened);
     let meta = file
         .metadata()
@@ -896,16 +893,18 @@ async fn update_cleanup_settings(
     if !(1..=3650).contains(&req.retention_days) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let mut cfg = state.config.write().await;
+    let mut cfg = state.config.clone().write_owned().await;
     let path = state.cleanup_config_path.clone();
-    let save = req.clone();
-    tokio::task::spawn_blocking(move || persist_cleanup_settings(&path, &save))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    cfg.auto_cleanup_enabled = req.auto_cleanup_enabled;
-    cfg.retention_days = req.retention_days;
-    Ok(Json(req))
+    // Keep the owned guard and update the live policy in the same blocking
+    // transaction. Client disconnect cannot save a new policy without applying it.
+    tokio::task::spawn_blocking(move || {
+        persist_cleanup_settings(&path, &req).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        cfg.auto_cleanup_enabled = req.auto_cleanup_enabled;
+        cfg.retention_days = req.retention_days;
+        Ok::<_, StatusCode>(Json(req))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 }
 
 #[cfg(test)]
