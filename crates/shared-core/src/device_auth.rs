@@ -241,6 +241,16 @@ impl PairingManager {
         Ok(PairInvite { code, expires_at })
     }
 
+    /// Cheap, bounded constant-time comparison of the stored invitation digest.
+    /// This does not consume the invitation; callers hold owner state locked.
+    pub fn matches_invite(&self, code: &str, now: Instant) -> bool {
+        self.invite.as_ref().is_some_and(|invite| {
+            now < invite.expires_at
+                && is_valid_access_token(code)
+                && bool::from(invite.digest.ct_eq(&digest(code)))
+        })
+    }
+
     pub fn request(
         &mut self,
         code: &str,
@@ -248,11 +258,7 @@ impl PairingManager {
         label: &str,
         now: Instant,
     ) -> Result<PairRequest, PairError> {
-        let invite = self.invite.as_ref().ok_or(PairError::InvalidInvite)?;
-        if now >= invite.expires_at
-            || !is_valid_access_token(code)
-            || !bool::from(invite.digest.ct_eq(&digest(code)))
-        {
+        if !self.matches_invite(code, now) {
             return Err(PairError::InvalidInvite);
         }
 

@@ -20,32 +20,6 @@ pub fn is_valid_access_token(token: &str) -> bool {
     seen.iter().filter(|&&v| v).count() >= 12
 }
 
-#[cfg(test)]
-mod credential_tests {
-    use super::is_valid_access_token;
-    #[test]
-    fn credential_policy_rejects_invalid_and_obvious_weak_inputs() {
-        for weak in [
-            "",
-            "change-me-token",
-            "a",
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            "abcABC123_-",
-            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP ",
-        ] {
-            assert!(!is_valid_access_token(weak));
-        }
-        assert!(!is_valid_access_token(&"ab12_-".repeat(12)));
-        assert!(!is_valid_access_token(&"abcdef0123456789".repeat(9)));
-        assert!(is_valid_access_token(
-            "a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3"
-        ));
-        assert!(is_valid_access_token(
-            "G3hxSGd0qK0xJz8nr5Wv1Pky2YgCZqA0pM1P6dG37AA"
-        ));
-    }
-}
-
 /// 10 GiB default server archive quota.
 pub const DEFAULT_SERVER_QUOTA_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// Trigger a low-space warning at 90% usage.
@@ -141,4 +115,30 @@ pub enum UploadTarget {
     ServerArchive,
     /// Direct LAN upload into the PC's `MobileUploads/` directory.
     PcMobileUploads,
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::is_valid_access_token;
+    #[test]
+    fn credential_policy_rejects_invalid_and_obvious_weak_inputs() {
+        for weak in [
+            "",
+            "change-me-token",
+            "a",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "abcABC123_-",
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP ",
+        ] {
+            assert!(!is_valid_access_token(weak));
+        }
+        assert!(!is_valid_access_token(&"ab12_-".repeat(12)));
+        assert!(!is_valid_access_token(&"abcdef0123456789".repeat(9)));
+        assert!(is_valid_access_token(
+            "a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3"
+        ));
+        assert!(is_valid_access_token(
+            "G3hxSGd0qK0xJz8nr5Wv1Pky2YgCZqA0pM1P6dG37AA"
+        ));
+    }
 }

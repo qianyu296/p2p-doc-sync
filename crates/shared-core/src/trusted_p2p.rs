@@ -701,7 +701,14 @@ async fn handle<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
     let response = match request {
         Request::Pair { invite, label } => {
             let mut state = owner.lock().await;
-            if state.pairing_failures.limited(&peer, Instant::now()) {
+            let now = Instant::now();
+            let valid_invite = state.pairing.matches_invite(&invite, now);
+            let limited = if valid_invite {
+                state.pairing_failures.limited_known_key(&peer, now)
+            } else {
+                state.pairing_failures.limited(&peer, now)
+            };
+            if limited {
                 error("too many pairing attempts; retry later")
             } else if !state.registry.is_healthy() {
                 error("authorization unavailable")
@@ -1206,6 +1213,60 @@ mod tests {
                 .await
                 .0,
             Response::Error { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn global_pairing_failure_budget_does_not_block_valid_invitation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("share");
+        std::fs::create_dir(&root).unwrap();
+        let owner = Mutex::new(OwnerDeviceState::open(temp.path().join("registry.json")).unwrap());
+        let sandbox = RwLock::new(Some(SharedSandbox::new(root).unwrap()));
+        let invite = owner.lock().await.issue_invite().unwrap();
+        for i in 0..160u32 {
+            let mut key = [0u8; 32];
+            key[..4].copy_from_slice(&i.to_le_bytes());
+            let peer = SecretKey::from_bytes(&key).public();
+            assert!(matches!(
+                exchange_in_memory(
+                    Request::Pair {
+                        invite: "wrong".into(),
+                        label: "untrusted".into(),
+                    },
+                    peer,
+                    &sandbox,
+                    &owner
+                )
+                .await
+                .0,
+                Response::Error { .. }
+            ));
+        }
+        let good = SecretKey::from_bytes(&[172; 32]).public();
+        let (Response::Waiting { request_id }, _) = exchange_in_memory(
+            Request::Pair {
+                invite: invite.code,
+                label: "authorized".into(),
+            },
+            good,
+            &sandbox,
+            &owner,
+        )
+        .await
+        else {
+            panic!("valid fresh invite blocked by global budget")
+        };
+        owner
+            .lock()
+            .await
+            .approve(&request_id, DevicePermissions::READ_ONLY)
+            .unwrap();
+        assert!(matches!(
+            exchange_in_memory(Request::Claim { request_id }, good, &sandbox, &owner)
+                .await
+                .0,
+            Response::Granted { .. }
         ));
     }
 
@@ -1855,7 +1916,7 @@ mod tests {
         let destination = temp.path().join("document.txt");
         std::fs::write(&destination, b"previous verified file").unwrap();
         assert!(session
-            .download("fixture", &"document.txt", &destination)
+            .download("fixture", "document.txt", &destination)
             .await
             .is_err());
         assert_eq!(

@@ -61,6 +61,14 @@ impl<K: Hash + Eq + Clone> FailureBudget<K> {
                 .retain(|_, window| !window.expired(now, self.span));
         }
     }
+    /// A proven valid one-time invite is not blocked by unrelated global or
+    /// overflow failures. Still rate-limit a known authenticated peer.
+    pub fn limited_known_key(&mut self, key: &K, now: Instant) -> bool {
+        self.expire(now);
+        self.windows.get(key).is_some_and(|window| {
+            !window.expired(now, self.span) && window.failures >= self.per_key
+        })
+    }
     pub fn limited(&mut self, key: &K, now: Instant) -> bool {
         self.expire(now);
         if self.global.failures >= self.global_limit {
