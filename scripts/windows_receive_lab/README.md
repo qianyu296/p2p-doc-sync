@@ -56,8 +56,10 @@ still required.
   declared size + EOF, stage fsync before final validation.
 - Publish with actual `NtSetInformationFile(FileRenameInformation)` using
   the windows-sys ABI, aligned variable-length `FILE_RENAME_INFORMATION`,
-  target relative directory handle, exact literal UTF-16 filename and
-  no replace. No fallback to path-based move. On successful rename disarm
+  **NULL RootDirectory for same-directory rename**, exact literal UTF-16
+  filename and no replace. Destination parent is the source handle's
+  original directory link. Keep the original chain generation and directory
+  identity pinned; no fallback to path-based move or weaker sharing. On successful rename disarm
   deletion; explicit stage deletion on error uses only retained file handle
   and verifies original identity/one link. No path-based delete.
 - A **synthetic** test gate holds authorization/generation mutex through
@@ -65,7 +67,7 @@ still required.
   does not erase a successful commit. This is not a replacement for the
   actual `OwnerDeviceState` and configured sandbox generation integration.
 
-## Eight actual-native test cases
+## Ten actual-native test cases
 
 1. Exact Unicode/empty file, existing normal and hardlink target preserved.
 2. Hash/length/EOF mismatch, reader interruption after one byte, literal
@@ -81,6 +83,30 @@ still required.
    publish: no clobber/escape.
 7. Cancel prior to commit, reject late cancel without deleting committed data.
 8. Optional real file symlink destination test (runner privilege required).
+9. Differential test on the same stage and same pinned directory handles:
+   old non-null RootDirectory must give STATUS_SHARING_VIOLATION on the
+   tested Windows build; documented NULL RootDirectory same-parent
+   operation must succeed with the exact same share restrictions.
+10. Reject a stage offered a different held parent/chain generation even
+    when both directories are on the same local NTFS volume.
+
+### First Windows run and corrected candidate
+
+Run 52803196454 (job 163445715671) on the isolated Windows CI had four
+successful rejection/cleanup tests but four publication tests returned
+`STATUS_SHARING_VIOLATION (0xC0000043)` at the native rename, after stage
+creation, exact verification and fsync succeeded. Microsoft documents that
+a non-null RootDirectory triggers an internal target directory reopen with
+write/add-file access. This conflicts with the retained deny-share-write
+handle. The documented same-directory variant uses a NULL RootDirectory
+and a single relative filename and is specified to use the source link's
+original parent. Accordingly the candidate now selects that form while
+keeping all original handles/share guards and the exact originally held
+parent generation. No production runtime changes; second native run needed.
+The differential test explicitly reproduces the first failure before
+testing the corrected path, without a weaker-share retry. NTSTATUS and
+syscall-step diagnostics identify the exact failed operation without
+exposing any source/target path, identity, or credential.
 
 ## Security boundary and remaining blockers
 
@@ -115,6 +141,7 @@ Official Windows documentation used (not API behavior claims beyond these contra
 - [CreateFileW sharing and reparse flags](https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-createfilew)
 - [NtSetInformationFile](https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetinformationfile)
 - [FILE_RENAME_INFORMATION](https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information)
+- [MS-FSA FileRenameInformation: source-parent case and destination-directory reopen](https://learn.microsoft.com/openspecs/windows_protocols/ms-fsa/87f86c9b-6c2a-4803-84b7-131a74a434fa)
 - [FILE_DISPOSITION_INFORMATION](https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information)
 - [FSCTL_SET_REPARSE_POINT](https://learn.microsoft.com/windows/win32/api/winioctl/ni-winioctl-fsctl_set_reparse_point)
 - [Windows reparse point operations](https://learn.microsoft.com/windows/win32/fileio/reparse-point-operations)
