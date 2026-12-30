@@ -1,5 +1,4 @@
 """Shell orchestration fixture; real signature/badging checks remain on CI."""
-import json
 import os
 from pathlib import Path
 import shutil
@@ -11,11 +10,12 @@ SCRIPT = Path(__file__).resolve().parent / "scripts/sign-android-apks.sh"
 
 
 class AndroidSignScriptTests(unittest.TestCase):
-    def run_fixture(self, bad_code=False, signer_count=1, mismatch=False):
+    def run_fixture(self, bad_code=False, signer_count=1, mismatch=False, modern=False):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "scripts").mkdir()
             shutil.copyfile(SCRIPT, root / "scripts/sign-android-apks.sh")
+            shutil.copyfile(SCRIPT.parent / "android_certificate_digest.py", root / "scripts/android_certificate_digest.py")
             (root / "product_release.py").write_text(
                 'import sys\nfrom pathlib import Path\n'
                 'if sys.argv[1] == "version": print("0.1.1+10002")\n'
@@ -44,13 +44,15 @@ class AndroidSignScriptTests(unittest.TestCase):
                  "if sys.argv[1] == 'sign':\n"
                  "  shutil.copyfile(sys.argv[-1],sys.argv[sys.argv.index('--out')+1])\n"
                  "else:\n"
+                 "  print('Number of signers: '+os.environ['SIGNERS'])\n"
                  "  for i in range(int(os.environ['SIGNERS'])):\n"
                  "    c = 'b' if os.getenv('MISMATCH') == '1' and 'x86_64.apk' in sys.argv[-1] else 'a'\n"
-                 "    print(f'Signer #{i+1} certificate SHA-256 digest: '+c*64)\n")
+                 "    prefix = 'V3.0 Signer:' if os.getenv('MODERN') == '1' else f'Signer #{i+1}'\n"
+                 "    print(prefix+' certificate SHA-256 digest: '+c*64)\n")
             env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}",
                        P2P_SIGNING_MODE="test", RUNNER_TEMP=tmp, ANDROID_HOME=str(sdk),
                        BAD_CODE=str(int(bad_code)), SIGNERS=str(signer_count),
-                       MISMATCH=str(int(mismatch)))
+                       MISMATCH=str(int(mismatch)), MODERN=str(int(modern)))
             result = subprocess.run(["bash", str(root / "scripts/sign-android-apks.sh")],
                                     env=env, text=True, capture_output=True)
             receipt = (root / "dist/android-signing/result").is_file()
@@ -63,6 +65,11 @@ class AndroidSignScriptTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(receipt)
         self.assertIn("using build-tools 36.0.0", output)
+
+    def test_sdk_37_signer_format(self):
+        rc, receipt, _, _ = self.run_fixture(modern=True)
+        self.assertEqual(rc, 0)
+        self.assertTrue(receipt)
 
     def test_reject_wrong_abi_version(self):
         rc, receipt, _, error = self.run_fixture(bad_code=True)
