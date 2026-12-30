@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:crypto/crypto.dart';
 
@@ -6,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:p2p_doc_sync_mobile/api_client.dart';
 import 'package:p2p_doc_sync_mobile/download_service.dart';
 import 'package:p2p_doc_sync_mobile/models.dart';
+import 'package:p2p_doc_sync_mobile/resume_cache_hygiene.dart';
 import 'package:p2p_doc_sync_mobile/transfer_failure.dart';
 
 const serverUrl = 'http://127.0.0.1:8080';
@@ -68,6 +70,148 @@ class FakeArchive extends ArchiveApiClient {
 }
 
 void main() {
+  test('archive cache TTL, active key and successful empty lock reclamation', () async {
+    final temp = await Directory.systemTemp.createTemp('archive-prune-');
+    addTearDown(() => temp.delete(recursive: true));
+    final root = Directory('${temp.path}/archive-resume');
+    final activeKey = List.filled(64, 'a').join();
+    final staleKey = List.filled(64, 'b').join();
+    final abandonedLockKey = List.filled(64, 'c').join();
+    final clock = DateTime.now();
+    final old = clock.subtract(const Duration(days: 8));
+
+    final stale = await ArchiveResumeLease.acquire(root, staleKey, maintain: false);
+    await stale.partial.writeAsString('stale data');
+    await stale.manifest.writeAsString('{}');
+    await stale.newManifest.writeAsString('{}');
+    for (final f in [stale.partial, stale.manifest, stale.newManifest]) {
+      await f.setLastModified(old);
+    }
+    await stale.release();
+    final active = await ArchiveResumeLease.acquire(root, activeKey, maintain: false);
+    try {
+      await active.partial.writeAsString('active data');
+      await active.manifest.writeAsString('{}');
+      for (final f in [active.partial, active.manifest]) {
+        await f.setLastModified(old);
+      }
+      final idleLock = File('${root.path}/$abandonedLockKey.lock');
+      await idleLock.create();
+      final activeLock = File('${root.path}/$activeKey.lock');
+      final unknown = File('${root.path}/unknown.part');
+      final outside = File('${temp.path}/verified.txt');
+      await unknown.writeAsString('not cache');
+      await outside.writeAsString('verified external destination');
+
+      // Try from a separate isolate as well as the single isolate used by the
+      // download UI. POSIX fcntl's process-level semantics would allow this,
+      // so this regression specifically verifies the native flock approach.
+      final rootPath = root.path;
+      final blocked = await Isolate.run(() async {
+        try {
+          final second = await ArchiveResumeLease.acquire(
+            Directory(rootPath), activeKey, maintain: false,
+          );
+          await second.release();
+          return false;
+        } on StateError {
+          return true;
+        }
+      });
+      expect(blocked, isTrue, reason: 'active key must exclude other isolates');
+      await Isolate.run(() => ArchiveResumeLease.prune(
+        Directory(rootPath), now: clock,
+      ));
+      expect(await stale.partial.exists(), isFalse);
+      expect(await stale.manifest.exists(), isFalse);
+      expect(await stale.newManifest.exists(), isFalse);
+      expect(await File('${root.path}/$staleKey.lock').exists(), isFalse);
+      expect(await idleLock.exists(), isFalse);
+      expect(await activeLock.exists(), isTrue);
+      expect(await active.partial.readAsString(), 'active data');
+      expect(await active.manifest.exists(), isTrue);
+      expect(await unknown.readAsString(), 'not cache');
+      expect(await outside.readAsString(), 'verified external destination');
+
+      await active.discard();
+    } finally {
+      await active.release();
+    }
+    expect(await File('${root.path}/$activeKey.lock').exists(), isFalse);
+    expect(await File('${root.path}/resume-maintenance.lock').exists(), isTrue);
+    final newLease = await ArchiveResumeLease.acquire(root, staleKey, maintain: false);
+    try {
+      expect(await newLease.partial.exists(), isFalse);
+      expect(await newLease.manifest.exists(), isFalse);
+    } finally {
+      await newLease.release();
+    }
+  });
+
+  test('archive cache evicts oldest inactive entry for capacity/count pressure', () async {
+    final root = await Directory.systemTemp.createTemp('archive-cap-');
+    addTearDown(() => root.delete(recursive: true));
+    final now = DateTime.now();
+    Future<ArchiveResumeLease> write(String letter, Duration age) async {
+      final lease = await ArchiveResumeLease.acquire(
+        root, List.filled(64, letter).join(), maintain: false,
+      );
+      await lease.partial.writeAsString('body');
+      await lease.manifest.writeAsString('{}');
+      await lease.partial.setLastModified(now.subtract(age));
+      await lease.manifest.setLastModified(now.subtract(age));
+      await lease.release();
+      return lease;
+    }
+    final older = await write('a', const Duration(minutes: 60));
+    final newer = await write('b', const Duration(minutes: 5));
+    final newerSize = (await newer.partial.length()) + (await newer.manifest.length());
+    await ArchiveResumeLease.prune(root, now: now, maxBytes: newerSize, maxEntries: 1);
+    expect(await older.partial.exists(), isFalse);
+    expect(await older.manifest.exists(), isFalse);
+    expect(await newer.partial.readAsString(), 'body');
+    final newest = await write('c', Duration.zero);
+    await ArchiveResumeLease.prune(root, now: now, maxEntries: 1);
+    expect(await newer.partial.exists(), isFalse);
+    expect(await newest.partial.readAsString(), 'body');
+  });
+
+  test('archive cache refuses malformed symlink state, preserves outside data', () async {
+    if (Platform.isWindows) return; // Windows runners may disallow symlinks.
+    final temp = await Directory.systemTemp.createTemp('archive-symlink-');
+    addTearDown(() => temp.delete(recursive: true));
+    final root = Directory('${temp.path}/archive-resume');
+    await root.create();
+    final outside = File('${temp.path}/destination.txt');
+    await outside.writeAsString('verified data');
+    final key = List.filled(64, 'a').join();
+    final alias = Link('${root.path}/$key.part');
+    await alias.create(outside.path);
+    await File('${root.path}/$key.json').writeAsString('{}');
+    final idleKey = List.filled(64, 'b').join();
+    final idle = await ArchiveResumeLease.acquire(root, idleKey, maintain: false);
+    await idle.partial.writeAsString('abandoned');
+    await idle.release();
+    await ArchiveResumeLease.prune(
+      root, ttl: Duration.zero, maxBytes: 0, maxEntries: 0,
+    );
+    expect(await idle.partial.exists(), isFalse);
+    expect(await alias.exists(), isTrue);
+    expect(await outside.readAsString(), 'verified data');
+    await expectLater(
+      ArchiveResumeLease.acquire(root, key, maintain: false),
+      throwsA(isA<FileSystemException>()),
+    );
+    final rootLink = Link('${temp.path}/root-alias');
+    await rootLink.create(root.path);
+    await expectLater(
+      ArchiveResumeLease.prune(Directory(rootLink.path)),
+      throwsA(isA<FileSystemException>()),
+    );
+    expect(await outside.readAsString(), 'verified data');
+  });
+
+
   test('new native P2P receipt must include a valid SHA-256 proof', () {
     expect(
       () => P2pTransferReceipt.fromJson({'size_bytes': 0}),
