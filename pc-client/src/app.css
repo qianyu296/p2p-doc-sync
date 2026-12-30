@@ -19,3 +19,5 @@
 
 /* Optional archive mode disclosure: neutral fieldset, explicit prerequisite. */
 .archive-controls{margin:0;padding:0;border:0;min-width:0}.archive-guide{display:grid;gap:8px;justify-items:start}.archive-guide .status{margin:0}#archiveQrBox{margin-top:12px}#archiveQrBox svg{display:block;width:min(280px,100%);height:auto;fill:initial;stroke:none;background:#fff;border-radius:5px}
+
+.folder-breadcrumb{display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin:9px 0}.folder-breadcrumb>button{min-height:28px;padding:3px 8px}.folder-label{justify-content:flex-start;text-align:left;overflow-wrap:anywhere}.file-actions{display:flex;flex-wrap:wrap;gap:5px}.device-activity{display:block;margin-top:4px}

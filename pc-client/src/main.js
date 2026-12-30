@@ -32,6 +32,8 @@ const serverFileCount = document.getElementById("serverFileCount");
 const workspaceView = { configured: false, sharedPath: null, localFiles: null, pairedCount: null, pendingCount: null, archive: "unknown", archiveSaved: null, readOnly: false, relay: "unknown", quota: "unknown", queue: "unknown", retrying: null, conflicts: null };
 const el = (id) => document.getElementById(id);
 let recentRendered, localListRequest=0, archiveListRequest=0, archiveConfigVersion=0, serverChanging=false;
+const localBrowse={files:null,dir:""},archiveBrowse={files:null,dir:""};
+let archiveDownloadBusy=false;
 let cleanupKnown=false,cleanupLastEnabled=false,cleanupChanging=false;
 const archiveReady=()=>workspaceView.archiveSaved===true&&!serverChanging;
 const archiveSetupMessage="当前为纯局域网 P2P 模式，可独立浏览、下载共享文件。如需电脑关机后的离线存档，请先在设置 → 高级连接设置 → 存档服务保存管理员配置。";
@@ -105,7 +107,7 @@ async function saveSharedFolder(path,wizard=false) {
   sharedChanging=true;refreshOnboarding();
   try {
     const res=await invoke("set_shared_directory",{path:path.trim()});
-    localListRequest++;workspaceView.localFiles=null;fileListBody.replaceChildren();fileCount.textContent="";
+    localListRequest++;workspaceView.localFiles=null;localBrowse.files=null;localBrowse.dir="";fileListBody.replaceChildren();fileCount.textContent="";
     workspaceView.sharedPath=res;workspaceView.configured=true;wizardDraft=null;
     sharedDirInput.value=res;
     dirStatus.textContent=`已启用沙箱隔离目录: ${res}`;
@@ -175,6 +177,7 @@ function updateOverview() {
   renderArchiveMode();
   updateDiagnostic();
   refreshOnboarding();
+  el("openSharedRootBtn").disabled=!workspaceView.sharedPath;
   el("metricFiles").textContent = safeCount(workspaceView.localFiles?.length);
   el("metricDevices").textContent = safeCount(workspaceView.pairedCount);
   el("metricTasks").textContent = safeCount(workspaceView.pendingCount);
@@ -250,8 +253,9 @@ function setupWorkspaceShell() {
   for(const trigger of document.querySelectorAll("[data-open-archive-settings]"))trigger.addEventListener("click",()=>{
     navigate("settings",trigger);el("archiveSettingsCard").closest("details").open=true;serverUrlInput.focus();
   });
-  el("localFileSearch").addEventListener("input",()=>applyFileFilter(fileListBody,el("localFileSearch")));
-  el("archiveFileSearch").addEventListener("input",()=>applyFileFilter(serverFileListBody,el("archiveFileSearch")));
+  el("localFileSearch").addEventListener("input",renderLocalFiles);
+  el("archiveFileSearch").addEventListener("input",renderArchiveFiles);
+  el("openSharedRootBtn").addEventListener("click",()=>locateLocal(null));
   el("wizardBrowse").addEventListener("click",()=>browseSharedFolder(true));
   el("browseDirBtn").addEventListener("click",()=>browseSharedFolder(false));
   el("wizardSave").addEventListener("click",()=>saveSharedFolder(wizardDraft,true));
@@ -299,31 +303,67 @@ function renderQuota(quota) {
   quotaBar.className = quota.is_full ? "bar-fill full" : quota.warning_reached ? "bar-fill warn" : "bar-fill";
 }
 
-async function refreshFileList() {
-  if (!invoke) return;
-  const request=++localListRequest;
-  try {
-    const files = await invoke("list_shared_files");
-    if(request!==localListRequest)return;
-    workspaceView.localFiles=files;updateOverview();
-    fileCount.textContent = `共 ${files.length} 个文件`;
-    if (files.length === 0) {
-      fileListBody.innerHTML = '<tr><td colspan="3" class="status">当前共享目录为空</td></tr>';
-      return;
-    }
-    fileListBody.innerHTML = files
-      .map((f) => {
-        const time = new Date(f.modified_at).toLocaleString();
-        return `<tr data-file-row><td>${escapeHtml(f.relative_path)}</td><td>${formatSize(f.size_bytes)}</td><td>${escapeHtml(time)}</td></tr>`;
-      })
-      .join("");
-    applyFileFilter(fileListBody,el("localFileSearch"));
-  } catch (err) {
-    if(request!==localListRequest)return;
-    workspaceView.localFiles=null;updateOverview();
-    fileCount.textContent = "";
-    fileListBody.innerHTML = `<tr><td colspan="3" class="status">${escapeHtml(err)}</td></tr>`;
+// Virtual folders use existing flat relative paths only; no wire change.
+function folderRows(view,query){
+  const files=Array.isArray(view.files)?view.files:[];
+  if(query.trim())return files.filter(f=>f.is_dir!==true&&f.relative_path.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())).map(f=>({file:f,text:f.relative_path}));
+  while(view.dir&&!files.some(f=>f.relative_path.startsWith(view.dir+"/")))view.dir=view.dir.split("/").slice(0,-1).join("/");
+  const prefix=view.dir?view.dir+"/":"",folders=new Map(),visible=[];
+  for(const file of files){
+    if(!file.relative_path.startsWith(prefix))continue;
+    const tail=file.relative_path.slice(prefix.length);if(!tail)continue;
+    const slash=tail.indexOf("/");
+    if(slash>=0){const name=tail.slice(0,slash);folders.set(name,{folder:prefix+name,text:name});}
+    else if(file.is_dir===true)folders.set(tail,{folder:prefix+tail,text:tail});
+    else visible.push({file,text:tail});
   }
+  return [...folders.values()].sort((a,b)=>a.text.localeCompare(b.text)).concat(visible);
+}
+function emptyFileRows(body,text,filter=false){const row=document.createElement("tr"),cell=document.createElement("td");cell.colSpan=4;cell.className="status";cell.textContent=text;if(filter)row.dataset.filterEmpty="true";row.append(cell);body.replaceChildren(row);}
+function breadcrumb(view,box,rootLabel,search,render){
+  box.replaceChildren();const parts=view.dir?view.dir.split("/"):[];
+  for(const [index,label] of [rootLabel,...parts].entries()){
+    const button=document.createElement("button");button.className="ghost";button.type="button";button.textContent=label;
+    if(index===parts.length&&!search.value.trim())button.setAttribute("aria-current","location");
+    else button.addEventListener("click",()=>{view.dir=parts.slice(0,index).join("/");search.value="";render();});
+    box.append(button);if(index!==parts.length){const slash=document.createElement("span");slash.textContent="/";slash.setAttribute("aria-hidden","true");box.append(slash);}
+  }
+  if(search.value.trim()){const note=document.createElement("span");note.className="status";note.textContent="搜索全部文件夹";box.append(note);}
+}
+function drawTree(view,body,crumb,search,rootLabel,render,actions){
+  if(!Array.isArray(view.files)){breadcrumb(view,crumb,rootLabel,search,render);return;}
+  const rows=folderRows(view,search.value);breadcrumb(view,crumb,rootLabel,search,render);body.replaceChildren();
+  if(!rows.length){emptyFileRows(body,search.value.trim()?"未找到匹配的文件":"当前目录为空",!!search.value.trim());return;}
+  for(const item of rows){
+    const row=document.createElement("tr"),name=document.createElement("td");
+    if(item.folder){
+      row.dataset.folderRow="true";const button=document.createElement("button");button.className="ghost folder-label";button.type="button";button.textContent="文件夹 · "+item.text;
+      button.addEventListener("click",()=>{view.dir=item.folder;search.value="";render();});name.append(button);row.append(name);
+      for(let i=0;i<3;i++){const td=document.createElement("td");td.textContent="—";row.append(td);}
+    }else{
+      row.dataset.fileRow="true";name.textContent=item.text;name.title=item.file.relative_path;row.append(name);
+      for(const value of [formatSize(item.file.size_bytes),new Date(item.file.modified_at).toLocaleString()]){const td=document.createElement("td");td.textContent=value;row.append(td);}
+      const td=document.createElement("td");td.className="file-actions";actions(td,item.file);row.append(td);
+    }body.append(row);
+  }
+}
+async function locateLocal(path){
+  if(!invoke||!workspaceView.sharedPath)return;
+  try{await invoke("locate_shared_file",{path});}catch(err){syncLog.textContent=`无法定位：${err}`;}
+}
+function renderLocalFiles(){
+  drawTree(localBrowse,fileListBody,el("localBreadcrumb"),el("localFileSearch"),"共享根目录",renderLocalFiles,(cell,file)=>{
+    const button=document.createElement("button");button.className="secondary";button.textContent="定位文件";button.addEventListener("click",()=>locateLocal(file.relative_path));cell.append(button);
+  });
+}
+async function refreshFileList(){
+  if(!invoke)return;
+  const request=++localListRequest;
+  try{
+    const files=await invoke("list_shared_files");if(request!==localListRequest)return;
+    workspaceView.localFiles=files;localBrowse.files=files;updateOverview();fileCount.textContent=`共 ${files.length} 个文件`;
+    renderLocalFiles();
+  }catch(err){if(request!==localListRequest)return;workspaceView.localFiles=null;localBrowse.files=null;localBrowse.dir="";updateOverview();fileCount.textContent="";emptyFileRows(fileListBody,String(err));}
 }
 
 async function refreshServerState() {
@@ -354,55 +394,41 @@ async function refreshServerState() {
   if(configVersion===archiveConfigVersion&&!serverChanging)await refreshServerFiles();
 }
 
-async function refreshServerFiles() {
-  if (!invoke||!archiveReady()) return;
-  const configVersion=archiveConfigVersion,request=++archiveListRequest;
-  serverFileCount.textContent="正在读取存档";
-  serverFileListBody.innerHTML='<tr><td colspan="4" class="status">正在读取存档…</td></tr>';
-  try {
-    const files = await invoke("list_server_files");
-    if(configVersion!==archiveConfigVersion||request!==archiveListRequest||serverChanging)return;
-    serverFileCount.textContent = `共 ${files.length} 个存档`;
-    if (files.length === 0) {
-      serverFileListBody.innerHTML = '<tr><td colspan="4" class="status">服务器暂无存档</td></tr>';
-      return;
-    }
-    serverFileListBody.innerHTML = files
-      .map((f) => {
-        const time = new Date(f.modified_at).toLocaleString();
-        const safePath = escapeHtml(f.relative_path);
-        return `<tr data-file-row>
-          <td>${safePath}</td>
-          <td>${formatSize(f.size_bytes)}</td>
-          <td>${escapeHtml(time)}</td>
-          <td><button class="danger" data-del="${safePath}">删除</button></td>
-        </tr>`;
-      })
-      .join("");
-
-    applyFileFilter(serverFileListBody,el("archiveFileSearch"));
-    serverFileListBody.querySelectorAll("button[data-del]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const rel = btn.getAttribute("data-del");
-        if(configVersion!==archiveConfigVersion||request!==archiveListRequest||serverChanging)return;
-        if (!window.confirm(`确认将服务器存档 ${rel} 移入回收站？本地共享文件不会删除。`))return;
-        btn.disabled=true;
-        try {
-          const updatedQuota = await invoke("delete_server_file", { path: rel });
-          if(configVersion!==archiveConfigVersion||serverChanging)return;
-          renderQuota(updatedQuota);
-          await refreshServerFiles();
-          syncLog.textContent = `已从服务器删除: ${rel}`;
-        } catch (err) {
-          if(configVersion===archiveConfigVersion)syncLog.textContent = `删除失败: ${err}`;
-        } finally { btn.disabled=false; }
-      });
+function renderArchiveFiles(){
+  const configVersion=archiveConfigVersion,request=archiveListRequest;
+  drawTree(archiveBrowse,serverFileListBody,el("archiveBreadcrumb"),el("archiveFileSearch"),"存档根目录",renderArchiveFiles,(cell,file)=>{
+    const download=document.createElement("button"),del=document.createElement("button"),rel=file.relative_path;
+    download.className="secondary";download.textContent="下载到本地";download.disabled=archiveDownloadBusy;
+    download.addEventListener("click",async()=>{
+      if(!archiveReady()||archiveDownloadBusy||configVersion!==archiveConfigVersion||request!==archiveListRequest)return;
+      archiveDownloadBusy=true;renderArchiveFiles();el("archiveDownloadStatus").textContent="请选择保存文件夹；正在下载时请勿退出软件…";
+      try{
+        const result=await invoke("download_archive_to_local",{path:rel});
+        if(configVersion!==archiveConfigVersion)return;
+        el("archiveDownloadStatus").textContent=result?`已通过 SHA-256 校验并保存 ${formatSize(result.bytes)}：${result.path}`:"已取消选择，本地文件未改变";
+      }catch(err){if(configVersion===archiveConfigVersion)el("archiveDownloadStatus").textContent=`下载未完成：${err}`;}
+      finally{archiveDownloadBusy=false;renderArchiveFiles();}
     });
-  } catch (err) {
-    if(configVersion!==archiveConfigVersion||request!==archiveListRequest||serverChanging)return;
-    serverFileCount.textContent = "";
-    serverFileListBody.innerHTML = `<tr><td colspan="4" class="status">${escapeHtml(err)}</td></tr>`;
-  }
+    del.className="danger";del.textContent="删除";del.dataset.del=rel;
+    del.addEventListener("click",async()=>{
+      if(configVersion!==archiveConfigVersion||request!==archiveListRequest||!archiveReady())return;
+      if(!window.confirm(`确认将服务器存档 ${rel} 移入回收站？本地共享文件不会删除。`))return;
+      del.disabled=true;
+      try{const quota=await invoke("delete_server_file",{path:rel});if(configVersion!==archiveConfigVersion||!archiveReady())return;renderQuota(quota);await refreshServerFiles();syncLog.textContent=`已从服务器删除: ${rel}`;}
+      catch(err){if(configVersion===archiveConfigVersion)syncLog.textContent=`删除失败: ${err}`;}finally{del.disabled=false;}
+    });cell.append(download,del);
+  });
+}
+async function refreshServerFiles(){
+  if(!invoke||!archiveReady())return;
+  const configVersion=archiveConfigVersion,request=++archiveListRequest;
+  serverFileCount.textContent="正在读取存档";archiveBrowse.files=null;emptyFileRows(serverFileListBody,"正在读取存档…");
+  try{
+    const files=await invoke("list_server_files");if(configVersion!==archiveConfigVersion||request!==archiveListRequest||!archiveReady())return;
+    archiveBrowse.files=files;serverFileCount.textContent=`共 ${files.length} 个存档`;
+    if(!files.length){archiveBrowse.dir="";emptyFileRows(serverFileListBody,"服务器暂无存档");breadcrumb(archiveBrowse,el("archiveBreadcrumb"),"存档根目录",el("archiveFileSearch"),renderArchiveFiles);return;}
+    renderArchiveFiles();
+  }catch(err){if(configVersion!==archiveConfigVersion||request!==archiveListRequest||!archiveReady())return;archiveBrowse.files=null;archiveBrowse.dir="";serverFileCount.textContent="";emptyFileRows(serverFileListBody,String(err));}
 }
 
 const historyBody=document.getElementById("historyBody");
@@ -620,7 +646,7 @@ document.getElementById("saveServerBtn").addEventListener("click", async () => {
       authToken: authTokenInput.value.trim(),
     });
     archiveConfigVersion++;archiveListRequest++;
-    serverFileListBody.replaceChildren();serverFileCount.textContent="";
+    serverFileListBody.replaceChildren();serverFileCount.textContent="";archiveBrowse.files=null;archiveBrowse.dir="";el("archiveDownloadStatus").textContent="下载到用户选择的本地文件夹，完整性校验通过后保存，不覆盖已有文件。";
     quotaStatus.textContent="正在验证新服务";quotaBar.style.width="0%";cleanupToggle.checked=false;cleanupKnown=false;cleanupLastEnabled=false;
     authTokenInput.value = "";
     authTokenInput.placeholder = "管理员 Token 已安全保存（同地址可留空）";
@@ -756,7 +782,15 @@ async function refreshTrustedDevices() {
       text.textContent = `${device.label} · ${device.list===false?"不可浏览":"可浏览"} · ${device.download===false?"不可下载":"可下载"} · ${device.upload===true?"可回传":"不可回传/修改电脑文件"}`;
       const details=document.createElement("details"),summary=document.createElement("summary"),fingerprint=document.createElement("p");
       summary.textContent="设备公钥";fingerprint.className="status identity";fingerprint.textContent=device.node_id;details.append(summary,fingerprint);text.append(details);
-      row.append(text, makeButton("撤销访问", async () => {
+      const recent=document.createElement("small");recent.className="status device-activity";
+      recent.textContent=Number.isSafeInteger(device.active_download_requests)&&device.active_download_requests>0?`正在处理 ${device.active_download_requests} 个下载请求`:Number.isSafeInteger(device.last_access_seconds_ago)?`最近认证访问：${device.last_access_seconds_ago<60?device.last_access_seconds_ago+" 秒前":Math.floor(device.last_access_seconds_ago/60)+" 分钟前"}（非实时在线状态）`:"本次运行尚无经认证访问（不代表离线）";
+      text.append(recent);
+      row.append(text,makeButton("修改备注",async()=>{
+        const label=window.prompt("修改电脑上的设备备注（1–64 个字符，访问权限不变）",device.label);
+        if(label===null)return;
+        const trimmed=label.trim();if(!trimmed||[...trimmed].length>64||/\p{Cc}/u.test(trimmed))throw Error("请输入 1–64 个非控制字符的备注");
+        await invoke("rename_trusted_device",{nodeId:device.node_id,label:trimmed});pairStatus.textContent="设备备注已保存，原授权不变";
+      }), makeButton("撤销访问", async () => {
         if (!window.confirm(`确认撤销 ${device.label} 的文件访问权限？`)) return;
         await invoke("revoke_trusted_device", { nodeId: device.node_id });
         pairStatus.textContent = "设备已撤销";

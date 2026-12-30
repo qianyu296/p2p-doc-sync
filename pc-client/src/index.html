@@ -34,19 +34,21 @@
     <h3>本地共享文件</h3>
     <div class="row">
       <label class="search"><span class="sr-only">搜索本地文件</span><input id="localFileSearch" type="search" placeholder="搜索本地文件" /></label>
-      <button id="refreshFilesBtn" class="secondary">刷新本地列表</button>
+      <button id="refreshFilesBtn" class="secondary">刷新本地列表</button><button id="openSharedRootBtn" class="secondary">打开共享目录</button>
       <span id="fileCount" class="status"></span>
     </div>
+    <nav id="localBreadcrumb" class="folder-breadcrumb" aria-label="本地文件夹位置"></nav>
     <table>
       <thead>
         <tr>
           <th>文件名称 / 路径</th>
           <th>大小</th>
           <th>最后修改时间</th>
+          <th>操作</th>
         </tr>
       </thead>
       <tbody id="fileListBody">
-        <tr><td colspan="3" class="status">暂无文件或未配置共享目录</td></tr>
+        <tr><td colspan="4" class="status">暂无文件或未配置共享目录</td></tr>
       </tbody>
     </table>
   </div>
@@ -58,6 +60,8 @@
       <button id="refreshServerFilesBtn" class="secondary">刷新服务器存档</button>
       <span id="serverFileCount" class="status"></span>
     </div>
+    <nav id="archiveBreadcrumb" class="folder-breadcrumb" aria-label="服务器存档文件夹位置"></nav>
+    <p id="archiveDownloadStatus" class="status" role="status" aria-live="polite">下载到用户选择的本地文件夹，完整性校验通过后保存，不覆盖已有文件。</p>
     <table>
       <thead>
         <tr>
