@@ -22,7 +22,7 @@ jobs:
         run: cargo test --locked -p shared-core -p archive-server -p mobile-core
       - name: Real isolated P2P loopback transport test
         run: cargo test --locked -p shared-core trusted_p2p::tests::real_local_quic_pair_read_and_revoke -- --ignored --nocapture
-      - name: Actual archive role and revocation integration checks
+      - name: Actual archive role, revocation and anti-abuse integration checks
         run: |
           cargo build --locked -p archive-server
           python3 crates/server/archive_auth_smoke.py target/debug/archive-server

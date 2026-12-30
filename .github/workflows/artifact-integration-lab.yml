@@ -95,7 +95,8 @@ jobs:
                   updated=b'new version\n'
                   def health():
                       code,body,_=req('GET','/api/health',auth=False); data=json.loads(body)
-                      expect(code==200 and data['status']=='ok' and data['quota']['limit_bytes']==LIMIT and data['quota']['used_bytes']==0,data)
+                      quota=jget('/api/quota')
+                      expect(code==200 and data['status']=='ok' and quota['limit_bytes']==LIMIT and quota['used_bytes']==0,(data,quota))
                   test('health and 10 GiB quota',health)
                   test('missing/wrong auth rejected',lambda: expect(req('GET','/api/files',auth=False)[0]==401 and req('GET','/api/files',auth='wrong')[0]==401,'unexpected auth status'))
                   def create():
