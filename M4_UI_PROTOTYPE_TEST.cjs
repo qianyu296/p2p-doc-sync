@@ -4,6 +4,7 @@ const path=require('node:path');
 (async()=>{
  const browser=await chromium.launch({...(process.env.CHROMIUM_PATH ? {executablePath:process.env.CHROMIUM_PATH} : {}),headless:true,args:['--no-sandbox']});
  const page=await browser.newPage({viewport:{width:1440,height:1000},deviceScaleFactor:1});
+ await page.route("**/*",route=>{const url=route.request().url();return url.startsWith("file://")||url.startsWith("data:")?route.continue():route.abort()});
  const errors=[];page.on('pageerror',e=>errors.push(e.message));
  await page.goto('file://'+path.resolve('M4_UI_PROTOTYPE.html'));
  const desk=page.locator('#desktop'),phone=page.locator('#phone');
