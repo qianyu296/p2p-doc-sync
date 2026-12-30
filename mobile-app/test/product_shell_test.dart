@@ -20,7 +20,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('电脑文件'), findsOneWidget);
     expect(find.text('尚未配对电脑'), findsOneWidget);
-    expect(find.text('前往配对'), findsOneWidget);
+    expect(find.text('扫码配对电脑'), findsOneWidget);
+    // No native core in this isolated Linux widget test: pressing the real
+    // first-run action must fail clearly rather than invent a device grant.
+    await tester.tap(find.text('扫码配对电脑'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('受保护设备身份不可用，不能进行配对'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
     expect(find.text('服务器地址'), findsNothing);
     await tester.tap(find.text('服务器存档'));
     await tester.pumpAndSettle();
@@ -43,6 +50,22 @@ void main() {
     expect(find.text('服务器地址'), findsOneWidget);
     expect(find.text('独立设备访问凭据'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('failed transfer notice offers explicit recovery and dismiss', (tester) async {
+    var retried = 0, dismissed = 0;
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: TransferRecoveryNotice(
+      title: '文档.pdf', message: '网络连接中断或超时',
+      onDismiss: () { dismissed++; },
+      onRetry: () { retried++; },
+    ))));
+    expect(find.text('未完成：文档.pdf'), findsOneWidget);
+    expect(find.text('网络连接中断或超时'), findsOneWidget);
+    expect(retried, 0);
+    await tester.tap(find.text('重新查找文件并重试'));
+    expect(retried, 1);
+    await tester.tap(find.byTooltip('关闭提示'));
+    expect(dismissed, 1);
   });
 
   test('shared appearance uses cobalt and graphite in light and dark', () {
