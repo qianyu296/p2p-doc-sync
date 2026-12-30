@@ -19,7 +19,10 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use shared_core::failure_budget::FailureBudget;
-use shared_core::{FileEntry, PeerStatus, QuotaStatus, SharedSandbox};
+use shared_core::{
+    trusted_p2p::normalize_reachability, FileEntry, NodeId, PeerReachability, PeerStatus,
+    QuotaStatus, SharedSandbox,
+};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -56,6 +59,8 @@ pub struct UploadQuery {
 pub struct HeartbeatRequest {
     pub device_id: String,
     pub iroh_node_id: String,
+    #[serde(default)]
+    pub reachability: PeerReachability,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -537,14 +542,39 @@ async fn peer_heartbeat(
     State(state): State<AppState>,
     Json(req): Json<HeartbeatRequest>,
 ) -> StatusCode {
+    if req.device_id.is_empty()
+        || req.device_id.len() > 128
+        || req.device_id.chars().any(char::is_control)
+        || req.iroh_node_id.is_empty()
+        || req.iroh_node_id.len() > 128
+    {
+        return StatusCode::BAD_REQUEST;
+    }
+    let Ok(hints) = normalize_reachability(&req.reachability) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let identity = if hints.wire == 1 {
+        let Ok(node) = req.iroh_node_id.parse::<NodeId>() else {
+            return StatusCode::BAD_REQUEST;
+        };
+        node.to_string()
+    } else {
+        req.iroh_node_id.clone()
+    };
+    let now = Utc::now();
     let mut peers = state.peers.write().await;
+    peers.retain(|_, p| (now - p.last_seen).num_hours() < 24);
+    if !peers.contains_key(&identity) && peers.len() >= 128 {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
     peers.insert(
-        req.device_id.clone(),
+        identity.clone(),
         PeerStatus {
             device_id: req.device_id,
-            iroh_node_id: req.iroh_node_id,
+            iroh_node_id: identity,
             online: true,
-            last_seen: Utc::now(),
+            last_seen: now,
+            reachability: hints,
         },
     );
     StatusCode::OK
