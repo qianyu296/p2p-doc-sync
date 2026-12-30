@@ -25,6 +25,12 @@ mod config {
             Err("isolated fixture only".into())
         }
     }
+    // The production history transport calls the saved-config guard. This
+    // isolated harness has no persisted config, so enforce its existing
+    // loopback-only and credential-length policy through the same adapter.
+    pub fn require_saved_archive_settings(cfg: &PcConfig) -> Result<(), String> {
+        validate_archive_settings(&cfg.server_url, &cfg.auth_token)
+    }
     pub fn archive_client() -> Result<reqwest::Client, reqwest::Error> {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
