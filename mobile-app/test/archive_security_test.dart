@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:p2p_doc_sync_mobile/api_client.dart';
@@ -102,6 +103,50 @@ void main() {
       await origin.close(force: true);
       await target.close(force: true);
       await temp.delete(recursive: true);
+    }
+  });
+
+  test('archive session distinguishes independent reader from admin and write-only', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    var mode = 0;
+    server.listen((request) async {
+      expect(request.uri.path, '/api/session');
+      expect(request.headers.value('Authorization'), 'Bearer $goodToken');
+      if (mode == 3) {
+        request.response.statusCode = 401;
+      } else {
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(
+          jsonEncode({
+            'admin': mode == 1,
+            'device_id': mode == 1 ? null : 'independent-device',
+            'permissions': {
+              'read': mode != 2,
+              'upload': mode != 0,
+              'delete': mode == 1,
+            },
+          }),
+        );
+      }
+      await request.response.close();
+    });
+    try {
+      final api = ArchiveApiClient(
+        baseUrl: 'http://127.0.0.1:${server.port}',
+        authToken: goodToken,
+      );
+      final reader = await api.getSession();
+      expect(reader.mobileAllowed, isTrue);
+      expect(reader.canDelete, isFalse);
+      expect(reader.canUpload, isFalse);
+      mode = 1;
+      expect((await api.getSession()).mobileAllowed, isFalse);
+      mode = 2;
+      expect((await api.getSession()).mobileAllowed, isFalse);
+      mode = 3;
+      await expectLater(api.getSession(), throwsException);
+    } finally {
+      await server.close(force: true);
     }
   });
 }
