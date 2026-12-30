@@ -152,16 +152,19 @@ jobs:
           # identity and version on the publication runner. Do not trust a
           # receipt alone or sign anything with the publication job token.
           sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK unavailable}}"
-          mapfile -t tools < <(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V)
-          bt="${tools[-1]}"
+          mapfile -t tools < <(find -L "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -Vr)
+          bt=""
+          for candidate in "${tools[@]}"; do
+            if [[ -x "$candidate/apksigner" && -x "$candidate/aapt" ]]; then bt="$candidate"; break; fi
+          done
+          [[ -n "$bt" ]] || { echo "No complete Android SDK build-tools installation" >&2; exit 1; }
           version="$(python3 product_release.py version)"
           code="${version#*+}"; version="${version%+*}"
           for abi in arm64-v8a x86_64; do
             apk="release-assets/p2p-doc-sync-android-$abi.apk"
             result="$("$bt/apksigner" verify --verbose --print-certs "$apk")"
-            cert="$(printf '%s\n' "$result" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | tr '[:upper:]' '[:lower:]')"
+            cert="$(printf '%s\n' "$result" | python3 scripts/android_certificate_digest.py)"
             [[ "$cert" = "${ANDROID_CERT_SHA256,,}" ]]
-            [[ "$(printf '%s\n' "$result" | grep -c 'certificate SHA-256 digest:')" = 1 ]]
             "$bt/aapt" dump badging "$apk" | grep -F "package: name='com.local.p2p_doc_sync_mobile' versionCode='$code' versionName='$version'" >/dev/null
           done
       - name: Create intact product release after exact verification
