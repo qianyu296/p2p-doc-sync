@@ -1,35 +1,74 @@
 name: Artifact Integration Lab
 
 on:
-  push:
-    branches: [ test/three-platform-lab ]
-    paths: [ '.github/workflows/artifact-integration-lab.yml' ]
   workflow_dispatch:
     inputs:
       build_run_id:
-        description: "Existing Build & Verify Actions run ID (no build)"
+        description: "Approved Build & Verify run ID (already built; no rebuild)"
         required: true
-        default: '52674215062'
+        type: string
+      expected_sha:
+        description: "Exact 40-character commit SHA of approved candidate"
+        required: true
+        type: string
 
 permissions:
   contents: read
   actions: read
 
 env:
-  BUILD_RUN_ID: ${{ inputs.build_run_id || '52674215062' }}
+  BUILD_RUN_ID: ${{ inputs.build_run_id }}
+  EXPECTED_SHA: ${{ inputs.expected_sha }}
 
 jobs:
+  verify-candidate:
+    name: Verify exact successful build and source commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      attempt: ${{ steps.source.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Bind artifacts to candidate workflow
+        id: source
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          # Allow a later test-harness-only correction without rebuilding the
+          # already verified candidate. Any other tree change is rejected.
+          git merge-base --is-ancestor "$EXPECTED_SHA" "$GITHUB_SHA"
+          git diff --exit-code --no-ext-diff --no-renames "$EXPECTED_SHA" "$GITHUB_SHA" -- . \
+            ':(exclude).github/workflows/artifact-integration-lab.yml' \
+            ':(exclude)test_release_workflows.py'
+          printf 'Exact candidate %s; lab harness %s\n' "$EXPECTED_SHA" "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID" > "$RUNNER_TEMP/build-run.json"
+          attempt="$(python3 artifact_manifest.py verify-run --repository "$GITHUB_REPOSITORY" --sha "$EXPECTED_SHA" --run-id "$BUILD_RUN_ID" --run-json "$RUNNER_TEMP/build-run.json")"
+          echo "attempt=$attempt" >> "$GITHUB_OUTPUT"
+
   linux-server-smoke:
+    needs: verify-candidate
+    env:
+      BUILD_ATTEMPT: ${{ needs.verify-candidate.outputs.attempt }}
     name: Linux server API smoke
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.expected_sha }}
       - uses: actions/download-artifact@v4
         with:
           name: archive-server-linux
           run-id: ${{ env.BUILD_RUN_ID }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: artifacts/server
+      - name: Verify Linux bytes before starting
+        run: python3 artifact_manifest.py verify --root artifacts/server --kind archive-server-linux --repository "$GITHUB_REPOSITORY" --sha "$EXPECTED_SHA" --run-id "$BUILD_RUN_ID" --attempt "$BUILD_ATTEMPT"
       - name: Run archive-server functional tests
         shell: bash
         run: |
@@ -49,7 +88,7 @@ jobs:
                   tmp=pathlib.Path(d); root=tmp/'archive'; root.mkdir()
                   with socket.socket() as sock:
                       sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
-                  token=secrets.token_hex(24)
+                  token=secrets.token_hex(32)
                   env=dict(os.environ,ARCHIVE_LISTEN_ADDR=f'127.0.0.1:{port}',ARCHIVE_STORAGE_DIR=str(root),ARCHIVE_AUTH_TOKEN=token,ARCHIVE_AUTO_CLEANUP='false')
                   with (tmp/'server.log').open('w+') as log:
                       p=subprocess.Popen([str(EXE)],env=env,cwd=tmp,stdout=log,stderr=subprocess.STDOUT)
@@ -58,6 +97,7 @@ jobs:
                           h={}
                           if auth: h['Authorization']='Bearer '+(token if auth is True else auth)
                           if json_body: h['Content-Type']='application/json'; body=json.dumps(body).encode()
+                          if method=='POST' and path.startswith('/api/files/upload') and isinstance(body,bytes): h['X-P2P-SHA256']=hashlib.sha256(body).hexdigest()
                           r=urllib.request.Request(base+path,data=body,headers=h,method=method)
                           try:
                               with urllib.request.urlopen(r,timeout=8) as response:
@@ -95,7 +135,8 @@ jobs:
                   updated=b'new version\n'
                   def health():
                       code,body,_=req('GET','/api/health',auth=False); data=json.loads(body)
-                      expect(code==200 and data['status']=='ok' and data['quota']['limit_bytes']==LIMIT and data['quota']['used_bytes']==0,data)
+                      quota=jget('/api/quota')
+                      expect(code==200 and data['status']=='ok' and quota['limit_bytes']==LIMIT and quota['used_bytes']==0,(data,quota))
                   test('health and 10 GiB quota',health)
                   test('missing/wrong auth rejected',lambda: expect(req('GET','/api/files',auth=False)[0]==401 and req('GET','/api/files',auth='wrong')[0]==401,'unexpected auth status'))
                   def create():
@@ -107,7 +148,17 @@ jobs:
                   test('list and exact byte count',listing)
                   def download():
                       code,body,headers=req('GET','/api/files/download/'+encoded); expect(code==200 and hashlib.sha256(body).digest()==hashlib.sha256(original).digest(),(code,body[:80])); expect(int(headers['Content-Length'])==len(original),headers)
-                  test('download byte-for-byte, content length',download)
+                  test('raw and verified download byte-for-byte, content length and digest',download)
+                  def independent_device():
+                      code,body,_=req('POST','/api/admin/devices',{'label':'artifact-fixture','permissions':{'read':True,'upload':False,'delete':False}},json_body=True)
+                      expect(code==201,'device issuance failed')
+                      grant=json.loads(body)
+                      cred=grant['token']; ident=grant['device']['id']
+                      expect(req('GET','/api/files',auth=cred)[0]==200,'independent read denied')
+                      expect(req('DELETE','/api/files/'+encoded,auth=cred)[0]==403,'read-only device deleted file')
+                      expect(req('DELETE','/api/admin/devices/'+ident)[0]==204,'device revoke failed')
+                      expect(req('GET','/api/files',auth=cred)[0] in (401,403),'revoked credential accepted')
+                  test('independent read-only credential and immediate revoke',independent_device)
                   def overwrite():
                       code,body,_=upload(name,updated); expect(code==200 and json.loads(body)['used_bytes']==len(updated),(code,body))
                       expect(req('GET','/api/files/download/'+encoded)[1]==updated,'overwrite not visible')
@@ -147,7 +198,7 @@ jobs:
                       code,body,_=req('DELETE','/api/files/'+encoded); expect(code==200 and json.loads(body)['used_bytes']==0,(code,body))
                       expect(req('GET','/api/files/download/'+encoded)[0]==404,'deleted file still downloadable')
                   test('delete and free quota',delete)
-              out={'tested_build_run':os.environ.get('BUILD_RUN_ID','52674215062'),'results':[{'test':n,'pass':ok,'details':d} for n,ok,d in results]}
+              out={'tested_build_run':os.environ['BUILD_RUN_ID'],'commit':os.environ['EXPECTED_SHA'],'results':[{'test':n,'pass':ok,'details':d} for n,ok,d in results]}
               (BASE/'server-test-report.json').write_text(json.dumps(out,indent=2,ensure_ascii=False))
               print(f'{sum(ok for _,ok,_ in results)}/{len(results)} passed',flush=True)
               if not all(ok for _,ok,_ in results): raise SystemExit(1)
@@ -159,20 +210,29 @@ jobs:
         if: always()
         with:
           name: linux-functional-report
-          path: reports/
+          path: reports/server-test-report.json
           if-no-files-found: warn
 
   windows-client-smoke:
+    needs: verify-candidate
+    env:
+      BUILD_ATTEMPT: ${{ needs.verify-candidate.outputs.attempt }}
     name: Windows desktop + archive server
     runs-on: windows-latest
     timeout-minutes: 12
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.expected_sha }}
       - uses: actions/download-artifact@v4
         with:
           name: windows-binaries
           run-id: ${{ env.BUILD_RUN_ID }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: artifacts/windows
+      - name: Verify Windows executables before starting
+        shell: pwsh
+        run: python artifact_manifest.py verify --root artifacts/windows --kind windows-binaries --repository "$env:GITHUB_REPOSITORY" --sha "$env:EXPECTED_SHA" --run-id "$env:BUILD_RUN_ID" --attempt "$env:BUILD_ATTEMPT"
       - name: Run actual PC client and verify archive round trip
         shell: pwsh
         run: |
@@ -184,7 +244,7 @@ jobs:
           with tempfile.TemporaryDirectory(prefix='p2p-windows-lab-') as d:
               root=pathlib.Path(d); archive=root/'archive'; share=root/'share'; config=root/'appdata'/'p2p-doc-sync'
               archive.mkdir(); share.mkdir(); config.mkdir(parents=True)
-              token=secrets.token_hex(24)
+              token=secrets.token_hex(32)
               with socket.socket() as sock:
                   sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
               url=f'http://127.0.0.1:{port}'
@@ -230,7 +290,7 @@ jobs:
                       names={f['relative_path'] for f in json.loads(request('/api/files'))}
                       assert '~$ignored.tmp' not in names,names
                       print('PASS: ignores temporary Office file')
-                      (base/'windows-result.json').write_text(json.dumps({'tests':6,'passed':6,'actual_pc_executable':True}))
+                      (base/'windows-result.json').write_text(json.dumps({'tested_build_run':os.environ['BUILD_RUN_ID'],'commit':os.environ['EXPECTED_SHA'],'tests':6,'passed':6,'actual_pc_executable':True}))
                   finally:
                       for proc in (client,server):
                           if proc is not None and proc.poll() is None:
@@ -243,14 +303,20 @@ jobs:
         if: always()
         with:
           name: windows-functional-report
-          path: reports/
+          path: reports/windows-result.json
           if-no-files-found: warn
 
   android-ui-smoke:
+    needs: verify-candidate
+    env:
+      BUILD_ATTEMPT: ${{ needs.verify-candidate.outputs.attempt }}
     name: Android emulator + archive server
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.expected_sha }}
       - uses: actions/download-artifact@v4
         with:
           name: archive-server-linux
@@ -263,6 +329,19 @@ jobs:
           run-id: ${{ env.BUILD_RUN_ID }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: artifacts/android
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-apk-arm64-v8a
+          run-id: ${{ env.BUILD_RUN_ID }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifacts/android-arm64
+      - name: Verify server, both APK ABIs and bytes before emulator
+        run: |
+          set -euo pipefail
+          python3 artifact_manifest.py verify --root artifacts/server --kind archive-server-linux --repository "$GITHUB_REPOSITORY" --sha "$EXPECTED_SHA" --run-id "$BUILD_RUN_ID" --attempt "$BUILD_ATTEMPT"
+          python3 artifact_manifest.py verify --root artifacts/android --kind android-apk-x86_64 --repository "$GITHUB_REPOSITORY" --sha "$EXPECTED_SHA" --run-id "$BUILD_RUN_ID" --attempt "$BUILD_ATTEMPT"
+          python3 artifact_manifest.py verify --root artifacts/android-arm64 --kind android-apk-arm64-v8a --repository "$GITHUB_REPOSITORY" --sha "$EXPECTED_SHA" --run-id "$BUILD_RUN_ID" --attempt "$BUILD_ATTEMPT"
+          cmp artifacts/android/pubspec.lock artifacts/android-arm64/pubspec.lock
       - name: Set up disposable Android 35 emulator
         shell: bash
         run: |
@@ -296,19 +375,18 @@ jobs:
           chmod +x artifacts/server/archive-server
           cat > android_smoke.py <<'PYTHON'
           """Run real Flutter app UI against the shipped Linux archive server on an AVD."""
-          import json, os, pathlib, re, secrets, subprocess, tempfile, time, urllib.request, xml.etree.ElementTree as ET
+          import hashlib, json, os, pathlib, re, secrets, subprocess, tempfile, time, urllib.request, xml.etree.ElementTree as ET
           base=pathlib.Path('reports').resolve(); base.mkdir(exist_ok=True)
           apk=pathlib.Path('artifacts/android/app-x86_64-release.apk').resolve()
           exe=pathlib.Path('artifacts/server/archive-server').resolve()
           package='com.local.p2p_doc_sync_mobile'
-          token='lab'+secrets.token_hex(8)
+          token=secrets.token_hex(32)
           port=18080
           def adb(*args,timeout=30,check=True):
               return subprocess.run(['adb',*map(str,args)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=timeout,check=check).stdout
           def ui():
               adb('shell','uiautomator','dump','/sdcard/p2p-lab.xml',timeout=20)
               raw=adb('exec-out','cat','/sdcard/p2p-lab.xml')
-              (base/'android-last-ui.xml').write_bytes(raw)
               return list(ET.fromstring(raw).iter('node'))
           def wait_node(label,match,seconds=30):
               deadline=time.monotonic()+seconds
@@ -321,18 +399,71 @@ jobs:
           def text_is(s):
               return lambda n: s in (n.get('text',''), n.get('content-desc','')) or s in n.get('content-desc','').splitlines()
           def text_contains(s):
-              return lambda n: s in (n.get('text','')+' '+n.get('content-desc',''))
+              return lambda n: s in (n.get('text','')+' '+n.get('content-desc','')+' '+n.get('hint',''))
           def tap(node):
               x1,y1,x2,y2=map(int,re.findall(r'\d+',node.get('bounds','')))
               adb('shell','input','tap',(x1+x2)//2,(y1+y2)//2)
               time.sleep(.6)
-          def edit(index,value):
-              nodes=[n for n in ui() if n.get('class')=='android.widget.EditText']
-              if len(nodes)<=index: raise AssertionError(f'Missing input {index}; found {len(nodes)}')
-              tap(nodes[index])
+          def screen_size():
+              return tuple(map(int,re.findall(r'(\d+)x(\d+)',adb('shell','wm','size').decode())[-1]))
+          def scroll_find(label, match, max_scrolls=8):
+              w,h=screen_size()
+              # Search both directions, with overlapping viewports; fields can
+              # be partially clipped after scrolling to a section title.
+              for start,end in ((.74,.48),(.36,.71)):
+                  for _ in range(max_scrolls + 1):
+                      found=next((n for n in ui() if match(n)),None)
+                      if found is not None: return found
+                      adb('shell','input','swipe',w//2,int(h*start),w//2,int(h*end),450)
+              raise AssertionError('Missing scrollable UI element: '+label)
+          def editable(n):
+              return n.get('class','').endswith('EditText') and n.get('enabled')=='true'
+          def bounds(n):
+              return tuple(map(int,re.findall(r'\d+',n.get('bounds',''))))
+          def field_state(nodes):
+              # Only call before typing any secret, on a fresh isolated AVD.
+              # This captures real semantics rather than guessing labels.
+              print('Archive field semantics:',json.dumps([
+                  {k:n.get(k,'') for k in ('class','text','content-desc','password','enabled','bounds')}
+                  for n in nodes if editable(n) or text_contains('服务器')(n) or text_contains('凭据')(n)
+              ],ensure_ascii=False),flush=True)
+          def locate_field(label):
+              password=label=='独立设备访问凭据'
+              def direct(n):
+                  if not editable(n) or (n.get('password')=='true')!=password:
+                      return False
+                  # Flutter may expose the hint as text and omit labelText
+                  # from Android's XML. The password field is the only secure
+                  # editor in Settings; relay uses a different non-secret hint.
+                  return password or text_contains(label)(n) or text_contains('https://archive.example.com')(n)
+              w,h=screen_size()
+              for start,end in ((.72,.49),(.36,.66)):
+                  for _ in range(9):
+                      nodes=ui()
+                      matches=[n for n in nodes if direct(n)]
+                      if len(matches)==1: return matches[0]
+                      if not password:
+                          # If Android omits the URL label and hint entirely,
+                          # use the uniquely nearest editable above the single
+                          # masked credential field in the same visible form.
+                          masked=[n for n in nodes if editable(n) and n.get('password')=='true']
+                          if len(masked)==1:
+                              top=bounds(masked[0])[1]
+                              above=[n for n in nodes if editable(n) and n.get('password')!='true' and bounds(n)[3]<=top]
+                              if len(above)==1: return above[0]
+                          field_state(nodes)
+                      adb('shell','input','swipe',w//2,int(h*start),w//2,int(h*end),450)
+              raise AssertionError('Missing unambiguous archive field: '+label)
+          def edit_field(label,value):
+              password=label=='独立设备访问凭据'
+              field=locate_field(label)
+              tap(field)
+              wait_node('verified field focus: '+label,lambda n: editable(n) and n.get('focused')=='true' and (n.get('password')=='true')==password)
               adb('shell','input','keyevent','123')
               adb('shell','input','keyevent',*(['67']*64))
               adb('shell','input','text',value)
+              if not password:
+                  wait_node('entered endpoint',lambda n: editable(n) and text_contains(value)(n))
               adb('shell','input','keyevent','4')
               time.sleep(.5)
           with tempfile.TemporaryDirectory(prefix='p2p-android-lab-') as d:
@@ -350,31 +481,60 @@ jobs:
                           except OSError: time.sleep(.2)
                       else: raise RuntimeError('Archive server unavailable')
                       data=b'P2P_LAB_PREVIEW_123'
-                      req=urllib.request.Request(url+'/api/files/upload?path=lab-preview.txt',data=data,headers={'Authorization':'Bearer '+token},method='POST')
+                      req=urllib.request.Request(url+'/api/files/upload?path=lab-preview.txt',data=data,headers={'Authorization':'Bearer '+token,'X-P2P-SHA256':hashlib.sha256(data).hexdigest()},method='POST')
                       with urllib.request.urlopen(req,timeout=10) as r: assert r.status==200
+                      issue=urllib.request.Request(url+'/api/admin/devices',data=json.dumps({'label':'android-lab','permissions':{'read':True,'upload':False,'delete':False}}).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},method='POST')
+                      with urllib.request.urlopen(issue,timeout=10) as r:
+                          assert r.status==201
+                          grant=json.load(r)
+                          device_token,device_id=grant['token'],grant['device']['id']
                       adb('reverse',f'tcp:{port}',f'tcp:{port}')
                       print(adb('install','-r',str(apk),timeout=120).decode(errors='replace'),flush=True)
                       activity=adb('shell','cmd','package','resolve-activity','--brief',package).decode().strip().splitlines()[-1]
                       assert package in activity,activity
                       adb('shell','am','start','-W','-n',activity)
-                      tap(wait_node('settings',text_is('设置'),45))
-                      wait_node('server config',text_contains('服务器连接设置'))
-                      edit(0,url); edit(1,token)
-                      tap(wait_node('save and connect',text_contains('保存并连接')))
-                      tap(wait_node('cloud library',text_is('文档库')))
-                      entry=wait_node('test document',text_contains('lab-preview.txt'),45)
+                      wait_node('files first',text_contains('尚未配对电脑'),45)
+                      tap(wait_node('archive source',text_is('服务器存档')))
+                      # Do not tap the substring in the '尚未连接存档服务'
+                      # status heading. Wait for the exact action and destination.
+                      tap(wait_node('configure archive',text_is('连接存档服务')))
+                      wait_node('my settings opened',text_is('已配对设备'))
+                      scroll_find('server config',text_is('服务器连接设置'))
+                      edit_field('服务器地址',url)
+                      edit_field('独立设备访问凭据',device_token)
+                      tap(scroll_find('save and connect',text_is('保存并连接')))
+                      tap(wait_node('files navigation',text_is('文件')))
+                      wait_node('device read authorization',text_contains('设备读取授权已验证'),45)
+                      entry=scroll_find('test document',text_contains('lab-preview.txt'))
                       print('PASS: Android launches, settings connect, and server file appears',flush=True)
                       tap(entry)
                       wait_node('preview text',text_contains(data.decode()),45)
                       wait_node('archive route',text_contains('服务器 10GB 存档'),20)
                       print('PASS: Android downloads and previews exact fixture via archive fallback',flush=True)
-                      (base/'android-result.json').write_text(json.dumps({'installed':True,'listed':True,'previewed':True}))
+                      # Screenshot only after successful preview of disposable data.
+                      (base/'android-screenshot.png').write_bytes(adb('exec-out','screencap','-p'))
+                      adb('shell','input','keyevent','4')
+                      tap(wait_node('my navigation',text_is('我的')))
+                      # The settings list retained a previous scroll position; reset it.
+                      size=adb('shell','wm','size').decode()
+                      w,h=map(int,re.findall(r'(\d+)x(\d+)',size)[-1])
+                      for _ in range(4):
+                          adb('shell','input','swipe',w//2,int(h*.30),w//2,int(h*.77),350)
+                      tap(scroll_find('diagnostic',text_is('连接诊断')))
+                      wait_node('verified diagnostic',text_contains('最近验证通过（独立授权）'))
+                      diagnostic=' '.join((n.get('text','')+' '+n.get('content-desc','')) for n in ui() if 'Doc Sync 连接诊断' in (n.get('text','')+' '+n.get('content-desc','')))
+                      assert diagnostic, 'missing diagnostic content'
+                      assert not any(x in diagnostic for x in (device_token,token,url,'lab-preview.txt',device_id)), 'diagnostic leaked private fields'
+                      tap(wait_node('close diagnostics',text_is('关闭')))
+                      revoke=urllib.request.Request(url+'/api/admin/devices/'+device_id,headers={'Authorization':'Bearer '+token},method='DELETE')
+                      with urllib.request.urlopen(revoke,timeout=10) as r: assert r.status==204
+                      tap(wait_node('files navigation',text_is('文件')))
+                      tap(wait_node('refresh files',text_contains('刷新文件')))
+                      wait_node('revoked authorization',text_contains('设备授权无效或已撤销'),45)
+                      assert not any(text_contains('lab-preview.txt')(n) for n in ui()), 'revoked file still listed'
+                      print('PASS: diagnostic excludes credentials, revocation removes file access',flush=True)
+                      (base/'android-result.json').write_text(json.dumps({'tested_build_run':os.environ['BUILD_RUN_ID'],'commit':os.environ['EXPECTED_SHA'],'installed':True,'listed':True,'previewed':True,'diagnostic_safe':True,'revocation':True}))
                   finally:
-                      try:
-                          (base/'android-screenshot.png').write_bytes(adb('exec-out','screencap','-p',check=False))
-                          # Only this fresh disposable emulator and test app are inspected.
-                          (base/'android-logcat.txt').write_bytes(adb('logcat','-d','-t','500',check=False))
-                      except Exception: pass
                       adb('reverse','--remove',f'tcp:{port}',check=False)
                       server.terminate()
                       try: server.wait(timeout=5)
@@ -404,5 +564,8 @@ jobs:
         if: always()
         with:
           name: android-functional-report
-          path: reports/
+          path: |
+            reports/android-result.json
+            reports/android-screenshot.png
           if-no-files-found: warn
+

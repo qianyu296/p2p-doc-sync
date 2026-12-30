@@ -1,0 +1,252 @@
+/* Browser-only integration test of the actual Tauri frontend entry point.
+ * Isolated fixture backend: no real device, server, file or credentials.
+ * The file is not imported by the production HTML.
+ */
+const { chromium } = require('playwright');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const http = require('node:http');
+(async () => {
+  const appRoot = path.resolve(__dirname,'src');
+  const files = {'/':'index.html','/index.html':'index.html','/main.js':'main.js','/app.css':'app.css'};
+  const server = http.createServer(async (req,res) => {
+    const file = files[new URL(req.url,"http://127.0.0.1").pathname];
+    if (!file) { res.writeHead(404);res.end();return; }
+    const type = file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':'text/html';
+    res.writeHead(200,{'Content-Type':type+'; charset=utf-8'});
+    res.end(await fs.readFile(path.join(appRoot,file)));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const url = 'http://127.0.0.1:'+server.address().port;
+  const browser = await chromium.launch({headless:true,...(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{})});
+  try {
+    const page = await browser.newPage({viewport:{width:1280,height:850},deviceScaleFactor:1});
+    const errors=[];
+    page.on('pageerror',error=>errors.push(error.message));
+    await page.route('**/*',route=>route.request().url().startsWith(url+'/')||route.request().url().startsWith('data:')?route.continue():route.abort());
+    await page.addInitScript(()=>{
+      const calls=[],listeners={},files=[{relative_path:'产品路线图.pdf',size_bytes:24680,modified_at:'2026-12-30T11:00:00Z'},{relative_path:'nested/会议纪要.docx',size_bytes:1024,modified_at:'2026-12-29T10:00:00Z'}];
+      let paused=false,deleted=false,serverFailed=false,listFailed=false,relayOnline=false,workerBusy=false,showConflict=false;
+      const conflict={relative_path:'fixture-conflict.txt',action_id:'synthetic-review-action',copy_path:'fixture-conflict-copy.txt'};
+      const fresh = new URLSearchParams(location.search).has("fresh");
+      const readOnly = new URLSearchParams(location.search).has("readonly");
+      let sharedPath=fresh?null:'D:/fixture/Documents', paired=!fresh, pickerCalls=0;
+      const quota={limit_bytes:10737418240,used_bytes:12345,warning_reached:false,is_full:false};
+      const archivedVersion={id:'history-fixture-id',relative_path:'archive.pdf',size_bytes:42,saved_at:1767081600,reason:'replace'};
+      let historyPurged=false,purgeNonce=null,previewSerial=0;
+      const historyQuota=()=>({total_records:historyPurged?0:1,history_used_bytes:historyPurged?0:42,history_limit_bytes:10737418240});
+      const data={
+        desktop_window_visible:()=>true,
+        get_config:()=>({shared_dir:sharedPath,server_url:fresh?'':'https://mock.invalid',has_archive_token:!fresh,config_read_only:readOnly,autostart_enabled:false,relay_url:''}),
+        choose_shared_directory:()=>++pickerCalls===1?null:'D:/fixture/NewDocs',
+        set_shared_directory:(args)=>{if(readOnly)throw Error('locked');sharedPath=args.path;return sharedPath;},
+        list_shared_files:()=>{if(listFailed)throw Error('fixture list failed');return sharedPath?files:[];},
+        list_server_files:()=>deleted?[]:[{relative_path:'archive.pdf',size_bytes:42,modified_at:'2026-12-30T10:00:00Z'}],
+        fetch_server_quota:()=>{if(serverFailed)throw Error('fixture offline');return quota;},
+        get_server_cleanup_settings:()=>({auto_cleanup_enabled:false}),
+        sync_queue_status:()=>({available:true,pending:2,retrying:1,conflicts:showConflict?1:0,deferred:0,completed:5,message:'测试队列',paused,worker_busy:workerBusy,conflict_actions:showConflict?[conflict]:[]}),
+        preview_conflict_overwrite:()=>{if(workerBusy)throw Error('worker busy');return {nonce:'fixture-preview',local_size_bytes:128,remote_size_bytes:64};},
+        confirm_conflict_overwrite:()=>{if(workerBusy)throw Error('worker busy');showConflict=false;},
+        cancel_conflict_overwrite:()=>{},
+        toggle_sync_pause:()=>{paused=!paused;},
+        retry_sync_pending:()=>{},
+        pending_device_pairing:()=>null,
+        trusted_devices:()=>paired?[{label:'我的手机',node_id:'fixture-public-id'}]:[],
+        get_relay_state:()=>({active_url:fresh?'':'https://private-relay.invalid',saved_url:fresh?'':'https://private-relay.invalid',node_id:'fixture-public-id',online:relayOnline}),
+        generate_lan_qr:()=>({svg:'<svg viewBox="0 0 40 40"><rect width="40" height="40" fill="black"/></svg>',payload:{fixture:'not-a-credential'}}),
+        list_archive_devices:()=>[],
+        delete_server_file:()=>{deleted=true;return quota;},
+        cancel_history_restore:()=>{purgeNonce=null;},
+        list_archive_history:()=>({versions:historyPurged?[]:[archivedVersion],...historyQuota(),next_after:null}),
+        preview_history_purge:({id})=>{
+          if(historyPurged||id!==archivedVersion.id)throw Error('wrong history preview');
+          purgeNonce='fixture-purge-'+(++previewSerial);
+          return {version:archivedVersion,nonce:purgeNonce};
+        },
+        purge_history_version:({nonce})=>{
+          if(!purgeNonce||nonce!==purgeNonce||historyPurged)throw Error('missing confirmation');
+          purgeNonce=null;historyPurged=true;return historyQuota();
+        },
+      };
+      window.__fixture={calls, emit:(event,payload)=>listeners[event]?.({payload}),
+        fail:()=>{serverFailed=true;listFailed=true;relayOnline=false;}, relayConnected:()=>{relayOnline=true;}, approve:()=>{paired=true;}, reviewConflict:(busy)=>{showConflict=true;workerBusy=busy;}};
+      window.__TAURI__={core:{invoke:async(cmd,args)=>{calls.push({cmd,args});if(!(cmd in data))throw Error('unexpected fixture command: '+cmd);return data[cmd](args);}},
+        event:{listen:async(event,fn)=>{listeners[event]=fn;return ()=>delete listeners[event];}}};
+    });
+    await page.goto(url+'/');
+    await page.locator('#metricFiles').filter({hasText:'2'}).waitFor();
+    await page.locator('#metricDevices').filter({hasText:'1'}).waitFor();
+    await page.locator('#metricTasks').filter({hasText:'2'}).waitFor();
+    await page.locator('#overviewConnection').filter({hasText:'存档服务已验证'}).waitFor();
+    assert.equal(await page.locator('#overviewPath').textContent(),'D:/fixture/Documents');
+    assert.equal(await page.locator('#page-files').isVisible(),false);
+    // Test-only CJK fallback for screenshots on minimal Linux runners; native
+    // Windows uses its normal full system fonts and no font is bundled here.
+    const mock = await fs.readFile(path.resolve(appRoot,'../../M4_UI_PROTOTYPE.html'),'utf8');
+    const face = mock.match(/@font-face\{font-family:"DocSync Prototype CJK";[^}]+\}/)?.[0];
+    if(face){await page.addStyleTag({content:face+' body{font-family:"Segoe UI","DocSync Prototype CJK",sans-serif}'});await page.evaluate(()=>document.fonts.ready);}
+    await page.screenshot({path:'/tmp/desktop-ui-light.png',fullPage:true});
+    await page.getByRole('button',{name:'打开文件',exact:true}).click();
+    await page.locator('#page-files').waitFor();
+    await page.locator('#localFileSearch').fill('路线图');
+    assert.equal(await page.locator('#fileListBody tr[data-file-row]:visible').count(),1);
+    await page.locator('#localFileSearch').fill('no-result');
+    await page.locator('#fileListBody tr[data-filter-empty]').waitFor();
+    await page.locator('#localFileSearch').clear();
+    assert.equal(await page.locator('#fileListBody tr[data-file-row]:visible').count(),2);
+    await page.locator('#serverFileListBody button[data-del]').waitFor();
+    page.once('dialog',d=>d.dismiss());await page.locator('#serverFileListBody button[data-del]').click();
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='delete_server_file').length),0);
+    page.once('dialog',d=>d.accept());await page.locator('#serverFileListBody button[data-del]').click();
+    await page.locator('#serverFileListBody').filter({hasText:'服务器暂无存档'}).waitFor();
+    await page.locator('#historyRefresh').click();
+    await page.locator('#historyStatus').filter({hasText:'全部 1 个版本'}).waitFor();
+    const previewPurge=page.getByRole('button',{name:'预览永久删除',exact:true});
+    await previewPurge.click();
+    await page.locator('#historyPreviewText').filter({hasText:'此历史版本将不可恢复'}).waitFor();
+    assert.equal(await page.locator('#historyRestore').isVisible(),false);
+    assert.equal(await page.locator('#historyPurge').isVisible(),true);
+    await page.locator('#historyCancel').click();
+    await page.locator('#historyPreview').waitFor({state:'hidden'});
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='purge_history_version').length),0);
+    await previewPurge.click();
+    await page.locator('#historyPurge').click();
+    await page.locator('#historyStatus').filter({hasText:'历史版本已永久删除。'}).waitFor();
+    assert.match(await page.locator('#historyStatus').textContent(),/0 B \/ .*全部 0 个版本/);
+    const purgeCalls=await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='purge_history_version'));
+    assert.deepEqual(purgeCalls,[{cmd:'purge_history_version',args:{nonce:'fixture-purge-2'}}]);
+    // A current-file deletion occurred earlier; purge must not call it again.
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='delete_server_file').length),1);
+    await page.getByRole('navigation',{name:'应用导航'}).getByRole('button',{name:'传输',exact:true}).click();
+    await page.locator('#pauseSyncBtn').click();
+    await page.locator('#pauseSyncBtn').filter({hasText:'恢复同步'}).waitFor();
+    // #27: UI must not offer conflict operations while the real backend says
+    // its worker is busy. The backend also defends the actual admission race.
+    await page.evaluate(()=>window.__fixture.reviewConflict(true));
+    const conflicts=page.locator('#conflictActions');
+    const overwrite=conflicts.getByRole('button',{name:'预览并覆盖远端',exact:true});
+    await overwrite.waitFor();
+    await page.waitForFunction(()=>document.querySelector('#conflictActions button')?.disabled===true);
+    assert.equal(await overwrite.isEnabled(),false);
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(x=>x.cmd==='confirm_conflict_overwrite').length),0);
+    await page.locator('#syncQueueStatus').filter({hasText:'冲突操作暂不可用'}).waitFor();
+    await page.evaluate(()=>window.__fixture.reviewConflict(false));
+    await page.waitForFunction(()=>[...document.querySelectorAll('#conflictActions button')].some(b=>b.textContent==='预览并覆盖远端'&&!b.disabled));
+    await overwrite.click();
+    const confirm=conflicts.getByRole('button',{name:'确认覆盖远端',exact:true});
+    await confirm.waitFor();
+    await page.evaluate(()=>window.__fixture.reviewConflict(true));
+    await page.waitForFunction(()=>[...document.querySelectorAll('#conflictActions button')].some(b=>b.textContent==='确认覆盖远端'&&b.disabled));
+    assert.equal(await confirm.isEnabled(),false);
+    await conflicts.getByRole('button',{name:'取消',exact:true}).click();
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(x=>x.cmd==='confirm_conflict_overwrite').length),0);
+    await page.evaluate(()=>window.__fixture.reviewConflict(false));
+    await page.waitForFunction(()=>[...document.querySelectorAll('#conflictActions button')].some(b=>b.textContent==='预览并覆盖远端'&&!b.disabled));
+    await overwrite.click();
+    await confirm.click();
+    await confirm.waitFor({state:'detached'});
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(x=>x.cmd==='confirm_conflict_overwrite').length),1);
+    console.log('PASS conflict operation UI disables busy admission, permits cancellation, never confirms by itself');
+
+    await page.evaluate(()=>window.__fixture.emit('upload-progress',{relative_path:'fixture.zip',total_bytes:134217728,acknowledged_bytes:33554432,resumed_bytes:16777216,phase:'receiving'}));
+    await page.locator('#transferProgressBar').waitFor();
+    assert.equal(await page.locator('#transferProgressBar').evaluate(e=>e.value),33554432);
+    assert.equal(await page.locator('#transferProgressBar').evaluate(e=>e.max),134217728);
+    assert.equal(await page.locator('#transferProgressArea').getAttribute('data-phase'),'receiving');
+    assert.match(await page.locator('#transferProgressText').textContent(),/32.00 MB \/ 128.00 MB/);
+    await page.locator('#themeMode').selectOption('dark');assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');
+    await page.screenshot({path:'/tmp/desktop-ui-dark.png',fullPage:true});
+    await page.getByRole('navigation',{name:'应用导航'}).getByRole('button',{name:'设备',exact:true}).click();
+    assert.equal(await page.locator('#qrDetails').isVisible(),false);
+    await page.locator('#genQrBtn').click();await page.locator('#qrDetails').waitFor();
+    assert.equal(await page.locator('#qrPayload').isVisible(),false);
+    await page.getByRole('navigation',{name:'应用导航'}).getByRole('button',{name:'设置',exact:true}).click();
+    assert.equal(await page.locator('#serverUrl').isVisible(),false);
+    const diagnostic=page.locator('#diagnosticText');
+    await page.locator('#diagnosticRefresh').click();
+    await page.waitForFunction(()=>document.getElementById('diagnosticText').value.includes('已配置，最近检查未连通'));
+    const firstDiagnostic=await diagnostic.inputValue();
+    assert.match(firstDiagnostic,/可信设备：1/);
+    assert.match(firstDiagnostic,/存档授权：最近验证通过/);
+    assert.match(firstDiagnostic,/同步任务：已暂停/);
+    for (const forbidden of ['D:/fixture','mock.invalid','private-relay.invalid','fixture-public-id','产品路线图','会议纪要','archive.pdf','fixture.zip','我的手机','测试队列','not-a-credential']) {
+      assert.equal(firstDiagnostic.includes(forbidden),false,forbidden);
+    }
+    // Simulate explicit clipboard permission failure; never claim copied.
+    await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{throw Error('denied')}}}));
+    await page.locator('#diagnosticCopy').click();
+    await page.locator('#diagnosticStatus').filter({hasText:'手动复制'}).waitFor();
+    assert.equal(await diagnostic.evaluate(e=>e.selectionEnd-e.selectionStart),firstDiagnostic.length);
+    // User-triggered successful copy contains only the safe snapshot.
+    await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{window.__copiedDiagnostic=text;}}}));
+    await page.locator('#diagnosticCopy').click();
+    await page.locator('#diagnosticStatus').filter({hasText:'已复制脱敏诊断'}).waitFor();
+    assert.equal(await page.evaluate(()=>window.__copiedDiagnostic),firstDiagnostic);
+    await page.evaluate(()=>window.__fixture.relayConnected());
+    await page.locator('#diagnosticRefresh').click();
+    await page.waitForFunction(()=>document.getElementById('diagnosticText').value.includes('最近检查已连通'));
+    await page.locator('details.advanced > summary').click();
+    await page.locator('#serverUrl').waitFor();
+    assert.equal(await page.locator('#authToken').inputValue(),'');
+    await page.evaluate(()=>window.__fixture.fail());
+    await page.getByRole('navigation',{name:'应用导航'}).getByRole('button',{name:'概览',exact:true}).click();
+    await page.locator('#overviewRefresh').click();
+    await page.locator('#overviewConnection').filter({hasText:'存档暂不可用'}).waitFor();
+    await page.locator('#metricFiles').filter({hasText:'—'}).waitFor();
+    await page.getByRole('navigation',{name:'应用导航'}).getByRole('button',{name:'设置',exact:true}).click();
+    await page.locator('#diagnosticRefresh').click();
+    await page.waitForFunction(()=>document.getElementById('diagnosticText').value.includes('存档授权：最近验证失败')&&document.getElementById('diagnosticText').value.includes('已配置，最近检查未连通'));
+    const failedDiagnostic=await diagnostic.inputValue();
+    assert.match(failedDiagnostic,/存档空间：未验证/);
+    assert.doesNotMatch(failedDiagnostic,/fixture offline|fixture list failed|invalid|fixture-public-id/);
+    console.log('PASS diagnostic allowlist, configured versus connected, failure invalidation, explicit clipboard and manual fallback');
+
+    await page.setViewportSize({width:540,height:800});
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=540),true);
+    const narrowNav=page.getByRole('navigation',{name:'应用导航'});
+    await narrowNav.getByRole('button',{name:'文件',exact:true}).focus();
+    await page.keyboard.press('Enter');
+    assert.equal(await narrowNav.getByRole('button',{name:'文件',exact:true}).getAttribute('aria-current'),'page');
+    assert.deepEqual(errors,[]);
+    // Fresh first run: native chooser cancellation and selected path must
+    // never change the shared root until the user explicitly confirms.
+    await page.setViewportSize({width:900,height:700});
+    await page.goto(url+'/?fresh=1');
+    await page.locator('#onboarding').waitFor();
+    await page.locator('#stepFolder[aria-current=step]').waitFor();
+    await page.locator('#wizardBrowse').click();
+    await page.locator('#wizardMessage').filter({hasText:'已取消，未修改共享配置'}).waitFor();
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='set_shared_directory').length),0);
+    await page.locator('#wizardBrowse').click();
+    await page.locator('#wizardPath').filter({hasText:'D:/fixture/NewDocs'}).waitFor();
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='set_shared_directory').length),0);
+    await page.locator('#wizardCancel').click();
+    assert.equal(await page.locator('#wizardDraft').isVisible(),false);
+    await page.locator('#wizardBrowse').click();
+    await page.locator('#wizardDraft').waitFor();
+    await page.locator('#wizardSave').click();
+    await page.locator('#stepPair[aria-current=step]').waitFor();
+    assert.equal(await page.locator('#overviewPath').textContent(),'D:/fixture/NewDocs');
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='set_shared_directory').length),1);
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='fetch_server_quota').length),0);
+    await page.locator('#wizardPairBtn').click();
+    await page.locator('#qrDetails').waitFor();
+    assert.equal(await page.locator('#page-devices').isVisible(),true);
+    await page.evaluate(()=>window.__fixture.approve());
+    await page.getByRole('navigation',{name:'应用导航'}).getByRole('button',{name:'概览',exact:true}).click();
+    await page.locator('#stepDone[aria-current=step]').waitFor({timeout:10000});
+    await page.locator('#onboardingFinish').click();
+    assert.equal(await page.locator('#onboarding').isVisible(),false);
+    // A damaged/locked config may not even enter the pick-and-save UI.
+    await page.goto(url+'/?fresh=1&readonly=1');
+    await page.locator('#onboarding').waitFor();
+    await page.locator('#configReadOnlyNotice').waitFor();
+    assert.equal(await page.locator('#wizardBrowse').isEnabled(),false);
+    assert.equal(await page.locator('#wizardSave').isEnabled(),false);
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='set_shared_directory').length),0);
+    assert.deepEqual(errors,[]);
+    console.log('PASS actual desktop first use: cancelled picker, preview without mutation, explicit saved path, no archive requirement, genuine paired receipt, finish and config lock');
+    console.log('PASS real desktop entry: confirmed overview, navigation, file filtering, cancel/confirm deletion, history, queue, acknowledged bytes, hidden invite/config, themes, failure and 540px layout');
+  }finally{await browser.close();server.close();}
+})().catch(error=>{console.error(error);process.exit(1)});

@@ -1,6 +1,25 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// Bootstrap credential policy. Provision from at least 32 OS-random bytes
+/// (e.g. hex or unpadded base64url); format checks alone do not prove entropy.
+/// A disabled/unconfigured credential is never allowed to authenticate.
+pub fn is_valid_access_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if !(43..=128).contains(&bytes.len())
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+    {
+        return false;
+    }
+    let mut seen = [false; 128];
+    for &b in bytes {
+        seen[b as usize] = true;
+    }
+    seen.iter().filter(|&&v| v).count() >= 12
+}
+
 /// 10 GiB default server archive quota.
 pub const DEFAULT_SERVER_QUOTA_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// Trigger a low-space warning at 90% usage.
@@ -49,11 +68,24 @@ pub struct LanQrPayload {
     pub iroh_node_id: String,
     /// Direct LAN socket addresses (e.g. "192.168.1.6:4433") for offline discovery.
     pub lan_addrs: Vec<String>,
-    /// Short-lived pairing token verified on handshake.
+    /// Bootstrap access credential. Per-device expiring pairing is planned separately.
     pub token: String,
     /// Optional server archive URL so scanning once also configures WAN fallback.
     #[serde(default)]
     pub server_url: Option<String>,
+}
+
+/// Private archive heartbeat reachability. Version 0 represents old clients
+/// with no usable authenticated v1 transport hints.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerReachability {
+    #[serde(default)]
+    pub wire: u8,
+    #[serde(default)]
+    pub direct_addrs: Vec<String>,
+    #[serde(default)]
+    pub relay_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +94,8 @@ pub struct PeerStatus {
     pub iroh_node_id: String,
     pub online: bool,
     pub last_seen: DateTime<Utc>,
+    #[serde(default)]
+    pub reachability: PeerReachability,
 }
 
 /// Preferred download path chosen by the mobile core.
@@ -81,4 +115,30 @@ pub enum UploadTarget {
     ServerArchive,
     /// Direct LAN upload into the PC's `MobileUploads/` directory.
     PcMobileUploads,
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::is_valid_access_token;
+    #[test]
+    fn credential_policy_rejects_invalid_and_obvious_weak_inputs() {
+        for weak in [
+            "",
+            "change-me-token",
+            "a",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "abcABC123_-",
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP ",
+        ] {
+            assert!(!is_valid_access_token(weak));
+        }
+        assert!(!is_valid_access_token(&"ab12_-".repeat(12)));
+        assert!(!is_valid_access_token(&"abcdef0123456789".repeat(9)));
+        assert!(is_valid_access_token(
+            "a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3"
+        ));
+        assert!(is_valid_access_token(
+            "G3hxSGd0qK0xJz8nr5Wv1Pky2YgCZqA0pM1P6dG37AA"
+        ));
+    }
 }

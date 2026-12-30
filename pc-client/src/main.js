@@ -1,3 +1,13 @@
+let desktopVisible = true;
+const shouldPoll = () => desktopVisible && !document.hidden;
+function guardedPoll(fn) {
+  let pending = false;
+  return async () => {
+    if (!shouldPoll() || pending) return;
+    pending = true;
+    try { await fn(); } finally { pending = false; }
+  };
+}
 const invoke = window.__TAURI__?.core?.invoke;
 const listen = window.__TAURI__?.event?.listen;
 
@@ -17,6 +27,230 @@ const fileCount = document.getElementById("fileCount");
 const serverFileListBody = document.getElementById("serverFileListBody");
 const serverFileCount = document.getElementById("serverFileCount");
 
+// The shell renders only confirmed backend state. Navigation never changes grants,
+// sync settings or connection policy.
+const workspaceView = { configured: false, sharedPath: null, localFiles: null, pairedCount: null, pendingCount: null, archive: "unknown", readOnly: false, relay: "unknown", quota: "unknown", queue: "unknown", retrying: null, conflicts: null };
+const el = (id) => document.getElementById(id);
+let recentRendered, localListRequest=0, archiveListRequest=0, archiveConfigVersion=0, serverChanging=false;
+let wizardStarted=false,wizardDismissed=false,wizardDraft=null,pickerBusy=false,sharedChanging=false;
+let navigateWorkspace=()=>{};
+function safeCount(value) { return Number.isSafeInteger(value) && value >= 0 ? String(value) : "—"; }
+function refreshOnboarding() {
+  const shared = !!workspaceView.sharedPath;
+  // An unknown paired-device count is never reported as successful.
+  const paired = Number.isSafeInteger(workspaceView.pairedCount) && workspaceView.pairedCount > 0;
+  if (workspaceView.configured && (!shared || workspaceView.pairedCount === 0)) wizardStarted=true;
+  const show=workspaceView.configured && !wizardDismissed &&
+    (!shared || workspaceView.pairedCount===0 || wizardStarted);
+  el("onboarding").hidden=!show;
+  const step= !shared ? 0 : paired ? 2 : 1;
+  ["stepFolder","stepPair","stepDone"].forEach((id,i)=>{
+    const item=el(id);item.classList.toggle("completed",i<step||(i===2&&paired));
+    if(i===step)item.setAttribute("aria-current","step");
+    else item.removeAttribute("aria-current");
+  });
+  el("wizardFolder").hidden=step!==0;
+  el("wizardPair").hidden=step!==1;
+  el("wizardDone").hidden=step!==2;
+  el("onboardingFinish").hidden=!shared;
+  el("onboardingFinish").textContent=paired?"完成":"稍后配对";
+  el("wizardDraft").hidden=!wizardDraft||step!==0;
+  el("wizardPath").textContent=wizardDraft||"";
+  const locked=workspaceView.readOnly||pickerBusy||sharedChanging;
+  for (const id of ["wizardBrowse","browseDirBtn","saveDirBtn","wizardSave","wizardCancel"]) el(id).disabled=locked;
+  if(workspaceView.readOnly)el("wizardMessage").textContent="配置已锁定，请备份修复后重试。";
+}
+async function browseSharedFolder(wizard=false) {
+  if(!invoke||pickerBusy||sharedChanging||workspaceView.readOnly)return;
+  pickerBusy=true;refreshOnboarding();
+  try {
+    const selected=await invoke("choose_shared_directory");
+    if(selected===null || selected===undefined) {
+      if(wizard)el("wizardMessage").textContent="已取消，未修改共享配置。";
+      return;
+    }
+    if(typeof selected!=="string"||!selected.trim())throw Error("invalid folder");
+    sharedDirInput.value=selected;
+    if(wizard){
+      wizardDraft=selected;el("wizardMessage").textContent="请确认后再共享此文件夹。";
+    } else dirStatus.textContent="已选择文件夹，点击保存共享位置后才生效。";
+  } catch (_) {
+    const message="无法完成系统选择，请重试或手动输入文件夹路径。";
+    if(wizard)el("wizardMessage").textContent=message;
+    else dirStatus.textContent=message;
+  } finally {pickerBusy=false;refreshOnboarding();}
+}
+async function saveSharedFolder(path,wizard=false) {
+  if(!invoke||workspaceView.readOnly||pickerBusy||sharedChanging)return;
+  if(typeof path!=="string"||!path.trim()){
+    if(wizard)el("wizardMessage").textContent="请先选择一个文件夹。";
+    else dirStatus.textContent="请输入或选择要共享的文件夹。";
+    return;
+  }
+  sharedChanging=true;refreshOnboarding();
+  try {
+    const res=await invoke("set_shared_directory",{path:path.trim()});
+    localListRequest++;workspaceView.localFiles=null;fileListBody.replaceChildren();fileCount.textContent="";
+    workspaceView.sharedPath=res;workspaceView.configured=true;wizardDraft=null;
+    sharedDirInput.value=res;
+    dirStatus.textContent=`已启用沙箱隔离目录: ${res}`;
+    el("wizardMessage").textContent="共享位置已保存。";
+    updateOverview();await refreshFileList();
+  }catch(err){
+    dirStatus.textContent=`设置未确认: ${err}`;
+    if(wizard)el("wizardMessage").textContent="保存操作未确认，请检查目录权限。正在重新读取配置。";
+    // The backend may have persisted the new root before watcher startup
+    // failed. Never infer either success or rollback from a generic error.
+    try {
+      const cfg=await invoke("get_config");
+      const current=cfg.shared_dir||null;
+      if(current!==workspaceView.sharedPath){
+        localListRequest++;workspaceView.localFiles=null;
+        fileListBody.replaceChildren();fileCount.textContent="";
+        workspaceView.sharedPath=current;workspaceView.configured=true;workspaceView.readOnly=!!cfg.config_read_only;
+        sharedDirInput.value=current||"";wizardDraft=null;
+        syncLog.textContent="共享位置已更新；请检查实时监听与同步状态。";
+        updateOverview();await refreshFileList();
+      }
+    }catch(_){}
+  }finally{sharedChanging=false;refreshOnboarding();}
+}
+// Intentionally format a fixed allowlist. Never serialize a config, backend
+// response, file row, error, identity or URL into the support clipboard.
+function diagnosticText() {
+  const v=workspaceView;
+  const labels={
+    archive:{unknown:"未验证",not_configured:"未配置",verified:"最近验证通过",unavailable:"最近验证失败"},
+    relay:{unknown:"未检查",restart:"已保存，等待重启",off:"关闭",connected:"最近检查已连通",disconnected:"已配置，最近检查未连通",unavailable:"状态不可用"},
+    quota:{unknown:"未验证",normal:"充足",warning:"接近上限",full:"已满"},
+    queue:{unknown:"未检查",unavailable:"不可用",active:"运行中",paused:"已暂停"},
+  };
+  const label=(kind,value)=>Object.hasOwn(labels[kind],value)?labels[kind][value]:"未知";
+  return [
+    "Doc Sync 连接诊断 v1 · Windows",
+    "配置："+(!v.configured?"未读取":v.readOnly?"已锁定":"可用"),
+    "共享："+(!v.configured?"未知":v.sharedPath?"已配置":"未配置"),
+    "文件读取："+(Array.isArray(v.localFiles)?"最近成功":"未确认"),
+    "可信设备："+safeCount(v.pairedCount),
+    "存档授权："+label("archive",v.archive),
+    "存档空间："+label("quota",v.archive==="verified"?v.quota:"unknown"),
+    "私有中继："+label("relay",v.relay),
+    "同步任务："+label("queue",v.queue),
+    "待同步："+safeCount(v.pendingCount)+"；待重试："+safeCount(v.retrying)+"；冲突："+safeCount(v.conflicts),
+  ].join("\n");
+}
+function updateDiagnostic() {
+  const box=el("diagnosticText"), value=diagnosticText();
+  if(box.value!==value) box.value=value;
+}
+let diagnosticRefreshing=false;
+async function refreshDiagnostic() {
+  if(!invoke||diagnosticRefreshing)return;
+  diagnosticRefreshing=true;el("diagnosticRefresh").disabled=true;
+  el("diagnosticStatus").textContent="正在重新检查已配置的服务…";
+  try {
+    const jobs=[refreshTrustedDevices(),refreshRelayState(),refreshSyncQueue()];
+    if(workspaceView.sharedPath)jobs.push(refreshFileList());
+    if(workspaceView.archive!=="not_configured"&&workspaceView.configured)jobs.push(refreshServerState());
+    await Promise.allSettled(jobs);
+    updateDiagnostic();el("diagnosticStatus").textContent="已更新检查结果；未验证不代表已连通。";
+  } finally {diagnosticRefreshing=false;el("diagnosticRefresh").disabled=false;}
+}
+function updateOverview() {
+  updateDiagnostic();
+  refreshOnboarding();
+  el("metricFiles").textContent = safeCount(workspaceView.localFiles?.length);
+  el("metricDevices").textContent = safeCount(workspaceView.pairedCount);
+  el("metricTasks").textContent = safeCount(workspaceView.pendingCount);
+  el("overviewPath").textContent = workspaceView.sharedPath || (workspaceView.configured ? "尚未设置共享位置" : "尚未读取配置");
+  el("overviewTitle").textContent = workspaceView.sharedPath ? "共享位置已设置" : workspaceView.configured ? "开始使用：设置共享位置" : "等待工作区配置";
+  const connection = workspaceView.archive === "verified" ? "存档服务已验证" :
+    workspaceView.archive === "unavailable" ? "存档暂不可用；局域网仍可独立访问" :
+    workspaceView.archive === "not_configured" ? "未连接存档服务；局域网不受影响" : "正在检查存档状态";
+  el("overviewConnection").textContent = connection;
+  el("railState").textContent = workspaceView.sharedPath ? "本地共享已配置" : workspaceView.configured ? "尚未设置共享" : "配置未读取";
+  const files = workspaceView.localFiles;
+  if (recentRendered === files) return;
+  recentRendered=files;
+  const rows = el("overviewRecent");
+  rows.replaceChildren();
+  if (!files?.length) {
+    const tr = document.createElement("tr"), td = document.createElement("td");
+    td.colSpan = 3; td.className = "status";
+    td.textContent = files ? "当前共享目录为空" : "尚未取得共享文件列表";
+    tr.append(td); rows.append(tr); return;
+  }
+  for (const file of [...files].sort((a,b)=>new Date(b.modified_at)-new Date(a.modified_at)).slice(0,5)) {
+    const row = document.createElement("tr");
+    for (const value of [file.relative_path,new Date(file.modified_at).toLocaleString(),formatSize(file.size_bytes)]) {
+      const td=document.createElement("td");td.textContent=value;row.append(td);
+    }
+    rows.append(row);
+  }
+}
+function applyFileFilter(body, search) {
+  const query = search.value.trim().toLocaleLowerCase();
+  const rows = [...body.querySelectorAll("tr[data-file-row]")];
+  for (const row of rows) row.hidden = query !== "" && !row.cells[0].textContent.toLocaleLowerCase().includes(query);
+  body.querySelector("tr[data-filter-empty]")?.remove();
+  if (query && rows.length && rows.every(row=>row.hidden)) {
+    const row=document.createElement("tr"),cell=document.createElement("td");
+    row.dataset.filterEmpty="true";cell.colSpan=body===fileListBody?3:4;cell.className="status";cell.textContent="未找到匹配的文件";
+    row.append(cell);body.append(row);
+  }
+}
+function setupWorkspaceShell() {
+  const theme = el("themeMode");
+  let stored = "system";
+  try { stored = localStorage.getItem("docsync.theme") || "system"; } catch (_) {}
+  const applyTheme = (mode) => {
+    if (!["system","light","dark"].includes(mode)) mode = "system";
+    theme.value=mode;
+    if (mode==="system") document.documentElement.removeAttribute("data-theme");
+    else document.documentElement.dataset.theme=mode;
+    try { localStorage.setItem("docsync.theme",mode); } catch (_) {}
+  };
+  applyTheme(stored);
+  theme.addEventListener("change",()=>applyTheme(theme.value));
+  const pages = [...document.querySelectorAll(".page")];
+  function navigate(id, trigger) {
+    const selected=el("page-"+id);
+    if(!selected || !pages.includes(selected))return;
+    for(const page of pages)page.hidden=page!==selected;
+    for(const item of document.querySelectorAll(".nav")) {
+      if(item.dataset.pageTarget===id)item.setAttribute("aria-current","page");
+      else item.removeAttribute("aria-current");
+    }
+    if(trigger && !trigger.classList.contains("nav")){
+      const heading=selected.querySelector("h1");heading.tabIndex=-1;heading.focus();
+    }
+    if(id==="files"&&shouldPoll()) {refreshFileList();refreshServerFiles();}
+    if(id==="devices"&&shouldPoll()) pollDevices();
+    if(id==="transfer"&&shouldPoll()) pollQueue();
+  }
+  navigateWorkspace=navigate;
+  for(const trigger of document.querySelectorAll("[data-page-target]"))trigger.addEventListener("click",()=>navigate(trigger.dataset.pageTarget,trigger));
+  el("localFileSearch").addEventListener("input",()=>applyFileFilter(fileListBody,el("localFileSearch")));
+  el("archiveFileSearch").addEventListener("input",()=>applyFileFilter(serverFileListBody,el("archiveFileSearch")));
+  el("wizardBrowse").addEventListener("click",()=>browseSharedFolder(true));
+  el("browseDirBtn").addEventListener("click",()=>browseSharedFolder(false));
+  el("wizardSave").addEventListener("click",()=>saveSharedFolder(wizardDraft,true));
+  el("wizardCancel").addEventListener("click",()=>{
+    wizardDraft=null;sharedDirInput.value=workspaceView.sharedPath||"";
+    el("wizardMessage").textContent="已取消，未修改共享配置。";refreshOnboarding();
+  });
+  el("wizardPairBtn").addEventListener("click",()=>{
+    navigateWorkspace("devices",el("wizardPairBtn"));el("genQrBtn").click();
+  });
+  el("onboardingFinish").addEventListener("click",()=>{
+    if(!workspaceView.sharedPath)return;wizardDismissed=true;refreshOnboarding();
+  });
+  el("overviewRefresh").addEventListener("click",async()=>{
+    if(!invoke)return;
+    await Promise.allSettled([refreshFileList(),refreshServerState(),pollQueue(),pollDevices()]);
+  });
+}
+
 function escapeHtml(str) {
   return String(str)
     .replaceAll("&", "&amp;")
@@ -34,6 +268,8 @@ function formatSize(bytes) {
 
 function renderQuota(quota) {
   if (!quota) return;
+  workspaceView.quota=quota.is_full===true?"full":quota.warning_reached===true?"warning":"normal";
+  updateDiagnostic();
   const pct = quota.limit_bytes > 0 ? Math.min(100, (quota.used_bytes / quota.limit_bytes) * 100) : 0;
   const label = `${formatSize(quota.used_bytes)} / ${formatSize(quota.limit_bytes)} (${pct.toFixed(1)}%)`;
   const suffix = quota.is_full ? " — 空间已满，已阻止上传" : quota.warning_reached ? " — 警告：超过 90%" : "";
@@ -45,8 +281,11 @@ function renderQuota(quota) {
 
 async function refreshFileList() {
   if (!invoke) return;
+  const request=++localListRequest;
   try {
     const files = await invoke("list_shared_files");
+    if(request!==localListRequest)return;
+    workspaceView.localFiles=files;updateOverview();
     fileCount.textContent = `共 ${files.length} 个文件`;
     if (files.length === 0) {
       fileListBody.innerHTML = '<tr><td colspan="3" class="status">当前共享目录为空</td></tr>';
@@ -55,39 +294,52 @@ async function refreshFileList() {
     fileListBody.innerHTML = files
       .map((f) => {
         const time = new Date(f.modified_at).toLocaleString();
-        return `<tr><td>${escapeHtml(f.relative_path)}</td><td>${formatSize(f.size_bytes)}</td><td>${escapeHtml(time)}</td></tr>`;
+        return `<tr data-file-row><td>${escapeHtml(f.relative_path)}</td><td>${formatSize(f.size_bytes)}</td><td>${escapeHtml(time)}</td></tr>`;
       })
       .join("");
+    applyFileFilter(fileListBody,el("localFileSearch"));
   } catch (err) {
+    if(request!==localListRequest)return;
+    workspaceView.localFiles=null;updateOverview();
     fileCount.textContent = "";
     fileListBody.innerHTML = `<tr><td colspan="3" class="status">${escapeHtml(err)}</td></tr>`;
   }
 }
 
 async function refreshServerState() {
-  if (!invoke) return;
+  if (!invoke || serverChanging) return;
+  const configVersion=archiveConfigVersion;
   try {
     const quota = await invoke("fetch_server_quota");
+    if(configVersion!==archiveConfigVersion||serverChanging)return;
     renderQuota(quota);
+    workspaceView.archive="verified";updateOverview();
   } catch (err) {
+    if(configVersion!==archiveConfigVersion||serverChanging)return;
+    workspaceView.archive=workspaceView.archive==="not_configured"?"not_configured":"unavailable";workspaceView.quota="unknown";updateOverview();
     quotaStatus.textContent = `获取空间状态失败: ${err}`;
-    quotaStatus.className = "status";
+    quotaStatus.className = "status";quotaBar.style.width="0%";
   }
 
   try {
     const cleanup = await invoke("get_server_cleanup_settings");
+    if(configVersion!==archiveConfigVersion||serverChanging)return;
     cleanupToggle.checked = !!cleanup.auto_cleanup_enabled;
   } catch {
     // Server might be offline
   }
 
-  await refreshServerFiles();
+  if(configVersion===archiveConfigVersion&&!serverChanging)await refreshServerFiles();
 }
 
 async function refreshServerFiles() {
-  if (!invoke) return;
+  if (!invoke||serverChanging) return;
+  const configVersion=archiveConfigVersion,request=++archiveListRequest;
+  serverFileCount.textContent="正在读取存档";
+  serverFileListBody.innerHTML='<tr><td colspan="4" class="status">正在读取存档…</td></tr>';
   try {
     const files = await invoke("list_server_files");
+    if(configVersion!==archiveConfigVersion||request!==archiveListRequest||serverChanging)return;
     serverFileCount.textContent = `共 ${files.length} 个存档`;
     if (files.length === 0) {
       serverFileListBody.innerHTML = '<tr><td colspan="4" class="status">服务器暂无存档</td></tr>';
@@ -97,7 +349,7 @@ async function refreshServerFiles() {
       .map((f) => {
         const time = new Date(f.modified_at).toLocaleString();
         const safePath = escapeHtml(f.relative_path);
-        return `<tr>
+        return `<tr data-file-row>
           <td>${safePath}</td>
           <td>${formatSize(f.size_bytes)}</td>
           <td>${escapeHtml(time)}</td>
@@ -106,51 +358,221 @@ async function refreshServerFiles() {
       })
       .join("");
 
+    applyFileFilter(serverFileListBody,el("archiveFileSearch"));
     serverFileListBody.querySelectorAll("button[data-del]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const rel = btn.getAttribute("data-del");
+        if(configVersion!==archiveConfigVersion||request!==archiveListRequest||serverChanging)return;
+        if (!window.confirm(`确认将服务器存档 ${rel} 移入回收站？本地共享文件不会删除。`))return;
+        btn.disabled=true;
         try {
           const updatedQuota = await invoke("delete_server_file", { path: rel });
+          if(configVersion!==archiveConfigVersion||serverChanging)return;
           renderQuota(updatedQuota);
           await refreshServerFiles();
           syncLog.textContent = `已从服务器删除: ${rel}`;
         } catch (err) {
-          syncLog.textContent = `删除失败: ${err}`;
-        }
+          if(configVersion===archiveConfigVersion)syncLog.textContent = `删除失败: ${err}`;
+        } finally { btn.disabled=false; }
       });
     });
   } catch (err) {
+    if(configVersion!==archiveConfigVersion||request!==archiveListRequest||serverChanging)return;
     serverFileCount.textContent = "";
     serverFileListBody.innerHTML = `<tr><td colspan="4" class="status">${escapeHtml(err)}</td></tr>`;
   }
 }
 
+const historyBody=document.getElementById("historyBody");
+const historyStatus=document.getElementById("historyStatus");
+const historyPanel=document.getElementById("historyPreview");
+const historyRefresh=document.getElementById("historyRefresh");
+const historyMore=document.getElementById("historyMore");
+const historyPath=document.getElementById("historyPath");
+const historyRestore=document.getElementById("historyRestore");
+const historyCancel=document.getElementById("historyCancel");
+const historyPurge=document.getElementById("historyPurge");
+let historyAfter=null, historyFilter=null, historyGeneration=0, historyNonce=null, historyBusy=false, historyAction=null;
+function resetHistory() {
+  historyGeneration++;
+  historyAfter=null; historyFilter=null; historyNonce=null; historyAction=null; historyPanel.hidden=true; historyMore.hidden=true;
+  historyBody.replaceChildren();
+  historyStatus.textContent="按需查看已保存的旧版本和回收站记录";
+}
+function historyEmpty(text) {
+  const row=document.createElement("tr"),cell=document.createElement("td");
+  cell.colSpan=5; cell.className="status"; cell.textContent=text;
+  row.append(cell); historyBody.replaceChildren(row);
+}
+function setHistoryBusy(busy) {
+  historyBusy=busy; historyRefresh.disabled=busy; historyMore.disabled=busy; historyPath.disabled=busy;
+  document.getElementById("saveServerBtn").disabled=busy;
+  historyRestore.disabled=busy; historyPurge.disabled=busy; historyCancel.disabled=busy;
+  for(const button of historyBody.querySelectorAll("button"))button.disabled=busy;
+}
+async function readHistory(more=false){
+  if(!invoke || historyBusy)return;
+  const generation=++historyGeneration;
+  if(!more){historyFilter=historyPath.value.trim()||null;historyAfter=null;}
+  historyNonce=null; historyAction=null; historyPanel.hidden=true;
+  setHistoryBusy(true);
+  try{
+    await invoke("cancel_history_restore");
+    const page=await invoke("list_archive_history",{after:historyAfter,path:historyFilter});
+    if(generation!==historyGeneration)return;
+    historyAfter=page.next_after;
+    historyMore.hidden=!historyAfter;
+    historyStatus.textContent=`历史容量 ${formatSize(page.history_used_bytes)} / ${formatSize(page.history_limit_bytes)} · 全部 ${page.total_records} 个版本`;
+    historyBody.replaceChildren();
+    if(!page.versions.length)historyEmpty("未找到历史版本");
+    for(const v of page.versions){
+      const row=document.createElement("tr");
+      for(const value of [v.relative_path,formatSize(v.size_bytes),new Date(v.saved_at*1000).toLocaleString(),
+        ({delete:"回收站·手动删除",cleanup:"回收站·自动清理",replace:"旧版本",restore:"恢复前版本"})[v.reason]||"历史版本"]){
+        const cell=document.createElement("td");cell.textContent=value;row.append(cell);
+      }
+      const cell=document.createElement("td"),button=document.createElement("button");
+      button.className="secondary";button.textContent="预览恢复";
+      button.addEventListener("click",()=>previewHistory(v.id));
+      const purge=document.createElement("button");
+      purge.className="secondary";purge.textContent="预览永久删除";
+      purge.addEventListener("click",()=>previewHistoryPurge(v.id));
+      cell.append(button,purge);row.append(cell);historyBody.append(row);
+    }
+  }catch(err){if(generation===historyGeneration){historyAfter=null;historyMore.hidden=true;historyEmpty("历史暂不可用");historyStatus.textContent=String(err);}}
+  finally{setHistoryBusy(false);}
+}
+async function previewHistory(id){
+  if(!invoke || historyBusy)return;
+  const generation=++historyGeneration;
+  historyNonce=null;historyAction=null;historyPanel.hidden=true;setHistoryBusy(true);
+  try{
+    const view=await invoke("preview_history_restore",{id});
+    if(generation!==historyGeneration)return;
+    historyNonce=view.nonce;historyAction="restore";historyRestore.hidden=false;historyPurge.hidden=true;
+    document.getElementById("historyPreviewText").textContent=`恢复 ${view.version.relative_path} 的 ${new Date(view.version.saved_at*1000).toLocaleString()} 版本（${formatSize(view.version.size_bytes)}）。`+
+      (view.current_exists?"当前服务器文件会先保存为历史版本，再替换。":"目标已不存在，将恢复原路径。")+
+      " 本地文件不变，预览2分钟内有效。";
+    historyPanel.hidden=false;
+  }catch(err){if(generation===historyGeneration)historyStatus.textContent=String(err);}
+  finally{setHistoryBusy(false);}
+}
+async function previewHistoryPurge(id){
+  if(!invoke || historyBusy)return;
+  const generation=++historyGeneration;
+  historyNonce=null;historyAction=null;historyPanel.hidden=true;setHistoryBusy(true);
+  try{
+    const view=await invoke("preview_history_purge",{id});
+    if(generation!==historyGeneration)return;
+    historyNonce=view.nonce;historyAction="purge";historyRestore.hidden=true;historyPurge.hidden=false;
+    document.getElementById("historyPreviewText").textContent=`永久删除 ${view.version.relative_path} 的 ${new Date(view.version.saved_at*1000).toLocaleString()} 历史版本（释放 ${formatSize(view.version.size_bytes)}）。`+
+      " 此历史版本将不可恢复，服务器当前文件与本地文件均不会被修改。预览2分钟内有效。";
+    historyPanel.hidden=false;
+  }catch(err){if(generation===historyGeneration)historyStatus.textContent=String(err);}
+  finally{setHistoryBusy(false);}
+}
+historyRefresh.addEventListener("click",()=>readHistory());
+historyMore.addEventListener("click",()=>readHistory(true));
+historyCancel.addEventListener("click",async()=>{
+  historyGeneration++;historyNonce=null;historyAction=null;historyPanel.hidden=true;
+  if(invoke)try{await invoke("cancel_history_restore");}catch(_){}
+});
+historyRestore.addEventListener("click",async()=>{
+  if(!invoke||!historyNonce||historyBusy||historyAction!=="restore")return;
+  const generation=++historyGeneration,nonce=historyNonce;
+  historyNonce=null;historyAction=null;historyPanel.hidden=true;setHistoryBusy(true);historyStatus.textContent="恢复中，正在验证文件...";
+  try{
+    const updated=await invoke("restore_history_version",{nonce});
+    if(generation!==historyGeneration)return;
+    renderQuota(updated);
+    await refreshServerFiles();
+    setHistoryBusy(false);
+    await readHistory();
+    historyStatus.textContent="恢复成功。"+historyStatus.textContent;
+  }catch(err){if(generation===historyGeneration)historyStatus.textContent=`恢复未确认：${err}。请刷新文件状态并重新预览。`;}
+  finally{setHistoryBusy(false);}
+});
+
+historyPurge.addEventListener("click",async()=>{
+  if(!invoke||!historyNonce||historyBusy||historyAction!=="purge")return;
+  const generation=++historyGeneration,nonce=historyNonce;
+  historyNonce=null;historyAction=null;historyPanel.hidden=true;setHistoryBusy(true);
+  historyStatus.textContent="正在永久删除所选历史版本...";
+  try{
+    await invoke("purge_history_version",{nonce});
+    if(generation!==historyGeneration)return;
+    // History has separate capacity from current archive files, so do not
+    // update the current-file quota or change any local/remote current file.
+    setHistoryBusy(false);
+    await readHistory();
+    historyStatus.textContent="历史版本已永久删除。"+historyStatus.textContent;
+  }catch(err){if(generation===historyGeneration)historyStatus.textContent=`删除未确认：${err}。请刷新历史并重新预览。`;}
+  finally{setHistoryBusy(false);}
+});
+
 async function init() {
   if (!invoke) return;
   try {
+    desktopVisible = await invoke("desktop_window_visible");
     const cfg = await invoke("get_config");
+    workspaceView.configured=true;workspaceView.sharedPath=cfg.shared_dir||null;workspaceView.readOnly=!!cfg.config_read_only;
+    workspaceView.archive=cfg.server_url&&cfg.has_archive_token?"unknown":"not_configured";updateOverview();
     serverUrlInput.value = cfg.server_url || "";
-    authTokenInput.value = cfg.auth_token || "";
+    authTokenInput.value = "";
+    document.getElementById("relayUrl").value = cfg.relay_url || "";
+    authTokenInput.placeholder = cfg.has_archive_token ? "管理员 Token 已安全保存（同地址可留空）" : "管理员 Token（不要发给手机）";
     sharedDirInput.value = cfg.shared_dir || "";
     autostartToggle.checked = !!cfg.autostart_enabled;
+    const readOnlyNotice=document.getElementById("configReadOnlyNotice");
+    readOnlyNotice.hidden=!cfg.config_read_only;
+    if (cfg.config_read_only) {
+      readOnlyNotice.textContent="配置文件损坏或不可读，已锁定保存操作以保留原文件。请备份并修复 config.json 后重启。";
+    }
     if (cfg.shared_dir) {
       dirStatus.textContent = `已启用沙箱隔离目录: ${cfg.shared_dir}`;
       await refreshFileList();
     }
-    await refreshServerState();
+    if(workspaceView.archive!=="not_configured")await refreshServerState();
   } catch (err) {
+    workspaceView.configured=false;workspaceView.sharedPath=null;updateOverview();
     syncLog.textContent = `加载配置失败: ${err}`;
   }
 
   if (listen) {
+    await listen("desktop-visibility", (event) => {
+      desktopVisible = !!event.payload;
+      if (desktopVisible) {
+        pollQueue(); pollDevices(); refreshFileList(); refreshServerFiles();
+      }
+    });
+    await listen("upload-progress", (event) => {
+      const p=event.payload;
+      const total=Math.max(0,Number(p.total_bytes)||0);
+      const ack=Math.min(total,Math.max(0,Number(p.acknowledged_bytes)||0));
+      const resumed=Math.max(0,Number(p.resumed_bytes)||0);
+      const area=document.getElementById("transferProgressArea");
+      const bar=document.getElementById("transferProgressBar");
+      area.hidden=false;
+      area.dataset.phase=p.phase;
+      bar.max=Math.max(1,total);
+      bar.value=total===0 && p.phase==="complete" ? 1 : ack;
+      const mib=formatSize;
+      const phase=p.phase==="complete" ? "已提交" : p.phase==="verifying" ? "服务器校验并提交中" : p.phase==="starting" ? "服务器校验远端版本，准备续传" : "已确认分块";
+      document.getElementById("transferProgressText").textContent=`${p.relative_path} · ${phase} ${mib(ack)} / ${mib(total)}${resumed>0 ? " · 断点恢复 "+mib(resumed):""}`;
+    });
     await listen("sync-status", (event) => {
       const { state, message, quota } = event.payload;
       syncLog.textContent = `同步状态: ${message}`;
-      syncLog.className = state === "full" ? "status danger-text" : state === "warning" ? "status warn" : "status";
+      syncLog.className = state === "full" ? "status danger-text" : state === "warning" || state === "conflict" ? "status warn" : "status";
       if (quota) {
         renderQuota(quota);
       }
-      if (state === "synced") {
+      if (["error","offline","conflict","full"].includes(state)) {
+        const progress=document.getElementById("transferProgressText");
+        const area=document.getElementById("transferProgressArea");
+        if (!area.hidden && area.dataset.phase !== "complete" && !progress.textContent.endsWith(" · 当前任务暂停/待重试")) progress.textContent += " · 当前任务暂停/待重试";
+      }
+      if (state === "synced" && shouldPoll()) {
         refreshFileList();
         refreshServerFiles();
       }
@@ -158,18 +580,32 @@ async function init() {
   }
 }
 
+// Never keep typed credentials when the endpoint is edited.
+serverUrlInput.addEventListener("input", () => { authTokenInput.value = ""; });
+
 document.getElementById("saveServerBtn").addEventListener("click", async () => {
-  if (!invoke) return;
+  if (!invoke||serverChanging) return;
+  serverChanging=true;
+  el("saveServerBtn").disabled=true;
   try {
     await invoke("save_server_settings", {
       serverUrl: serverUrlInput.value.trim(),
       authToken: authTokenInput.value.trim(),
     });
-    syncLog.textContent = "服务器配置已保存";
+    archiveConfigVersion++;archiveListRequest++;
+    serverFileListBody.replaceChildren();serverFileCount.textContent="";
+    quotaStatus.textContent="正在验证新服务";quotaBar.style.width="0%";cleanupToggle.checked=false;
+    authTokenInput.value = "";
+    authTokenInput.placeholder = "管理员 Token 已安全保存（同地址可留空）";
+    resetArchiveDevices();
+    resetHistory();
+    workspaceView.archive="unknown";workspaceView.quota="unknown";updateOverview();
+    syncLog.textContent = "服务器配置已安全保存";
+    serverChanging=false;
     await refreshServerState();
   } catch (err) {
     syncLog.textContent = `保存失败: ${err}`;
-  }
+  } finally {serverChanging=false;el("saveServerBtn").disabled=historyBusy;}
 });
 
 document.getElementById("refreshServerBtn").addEventListener("click", refreshServerState);
@@ -190,16 +626,7 @@ cleanupToggle.addEventListener("change", async () => {
   }
 });
 
-document.getElementById("saveDirBtn").addEventListener("click", async () => {
-  if (!invoke) return;
-  try {
-    const res = await invoke("set_shared_directory", { path: sharedDirInput.value.trim() });
-    dirStatus.textContent = `已启用沙箱隔离目录: ${res}`;
-    await refreshFileList();
-  } catch (err) {
-    dirStatus.textContent = `设置失败: ${err}`;
-  }
-});
+el("saveDirBtn").addEventListener("click",()=>saveSharedFolder(sharedDirInput.value));
 
 document.getElementById("refreshFilesBtn").addEventListener("click", refreshFileList);
 
@@ -222,15 +649,399 @@ autostartToggle.addEventListener("change", async () => {
   }
 });
 
+const pairStatus = document.getElementById("pairStatus");
+const pendingPair = document.getElementById("pendingPair");
+const trustedDeviceList = document.getElementById("trustedDeviceList");
+let qrTimer;
+let refreshingDevices = false;
+
+function clearInvitation() {
+  clearTimeout(qrTimer);
+  qrBox.replaceChildren();
+  qrPayload.textContent = "";
+  el("qrDetails").hidden=true;el("qrDetails").open=false;
+}
+
+function makeButton(label, action) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      await action();
+    } catch (error) {
+      pairStatus.textContent = String(error);
+    } finally {
+      button.disabled = false;
+      refreshTrustedDevices();
+    }
+  });
+  return button;
+}
+
+async function refreshTrustedDevices() {
+  if (!invoke || refreshingDevices) return;
+  refreshingDevices = true;
+  try {
+    const [pending, devices] = await Promise.all([
+      invoke("pending_device_pairing"),
+      invoke("trusted_devices"),
+    ]);
+    pendingPair.replaceChildren();
+    if (pairStatus.textContent.startsWith("可信设备状态暂不可用")) {
+      pairStatus.textContent = "等待设备配对";
+    }
+    if (pending) {
+      clearInvitation();
+      pairStatus.textContent = pending.approved ? "等待手机领取授权" : "有设备申请配对，请核对指纹";
+      const description = document.createElement("p");
+      description.textContent = `申请设备：${pending.label}，公钥：${pending.node_id}`;
+      pendingPair.append(description);
+      if (pending.approved) {
+        const waiting = document.createElement("p");
+        waiting.textContent = "已批准只读访问，等待手机领取凭据";
+        pendingPair.append(waiting);
+      } else {
+        pendingPair.append(
+          makeButton("批准只读访问", () => invoke("approve_device_pairing", { requestId: pending.request_id })),
+          makeButton("拒绝", () => invoke("deny_device_pairing", { requestId: pending.request_id })),
+        );
+      }
+    }
+    workspaceView.pairedCount=devices.length;updateOverview();
+    trustedDeviceList.replaceChildren();
+    if (devices.length === 0) {
+      trustedDeviceList.textContent = "尚无已配对设备";
+    }
+    for (const device of devices) {
+      const row = document.createElement("div");
+      row.className = "row";
+      const text = document.createElement("span");
+      text.textContent = `${device.label} · 只读`;
+      const details=document.createElement("details"),summary=document.createElement("summary"),fingerprint=document.createElement("p");
+      summary.textContent="设备公钥";fingerprint.className="status identity";fingerprint.textContent=device.node_id;details.append(summary,fingerprint);text.append(details);
+      row.append(text, makeButton("撤销访问", async () => {
+        if (!window.confirm(`确认撤销 ${device.label} 的文件访问权限？`)) return;
+        await invoke("revoke_trusted_device", { nodeId: device.node_id });
+        pairStatus.textContent = "设备已撤销";
+      }));
+      trustedDeviceList.append(row);
+    }
+  } catch (error) {
+    workspaceView.pairedCount=null;updateOverview();
+    pairStatus.textContent = `可信设备状态暂不可用：${error}`;
+    pendingPair.replaceChildren();
+    trustedDeviceList.replaceChildren();
+  } finally {
+    refreshingDevices = false;
+  }
+}
+
 document.getElementById("genQrBtn").addEventListener("click", async () => {
   if (!invoke) return;
+  clearInvitation();
   try {
     const result = await invoke("generate_lan_qr");
     qrBox.innerHTML = result.svg;
     qrPayload.textContent = JSON.stringify(result.payload, null, 2);
+    el("qrDetails").hidden=false;
+    pairStatus.textContent = "邀请已创建，120 秒内有效";
+    qrTimer = setTimeout(() => {
+      clearInvitation();
+      pairStatus.textContent = "邀请已过期，需重新生成";
+    }, 120_000);
   } catch (err) {
-    qrPayload.textContent = `生成失败: ${err}`;
+    pairStatus.textContent = `生成失败: ${err}`;
   }
 });
 
-init();
+const archiveDeviceStatus = document.getElementById("archiveDeviceStatus");
+const archiveDeviceList = document.getElementById("archiveDeviceList");
+const issuedToken = document.getElementById("archiveIssuedToken");
+const issuedPanel = document.getElementById("archiveIssued");
+let archiveTokenTimer;
+let archiveGeneration = 0;
+function clearIssuedArchiveToken() {
+  clearTimeout(archiveTokenTimer);
+  issuedToken.value = "";
+  issuedToken.type = "password";
+  document.getElementById("revealArchiveBtn").textContent = "显示";
+  issuedPanel.hidden = true;
+}
+function resetArchiveDevices() {
+  archiveGeneration++;
+  clearIssuedArchiveToken();
+  archiveDeviceList.replaceChildren();
+  archiveDeviceStatus.textContent = "配置已更新，请刷新授权列表";
+}
+async function refreshArchiveDevices() {
+  if (!invoke) return;
+  const generation = ++archiveGeneration;
+  archiveDeviceList.replaceChildren();
+  archiveDeviceStatus.textContent = "正在读取设备授权…";
+  try {
+    const devices = await invoke("list_archive_devices");
+    if (generation !== archiveGeneration) return;
+    archiveDeviceStatus.textContent = devices.length ? `已授权 ${devices.length} 台设备` : "暂无设备授权";
+    for (const device of devices) {
+      const row = document.createElement("div");
+      row.className = "row";
+      const label = document.createElement("span");
+      const perms = device.permissions;
+      label.textContent = `${device.label} · ${[perms.read && "读取", perms.upload && "上传", perms.delete && "删除", perms.history_read && "查看历史", perms.history_restore && "恢复历史"].filter(Boolean).join(" / ")}`;
+      const revoke = document.createElement("button");
+      revoke.className = "danger";
+      revoke.textContent = "撤销";
+      revoke.addEventListener("click", async () => {
+        if (generation !== archiveGeneration || !window.confirm(`撤销 ${device.label} 的归档权限？`)) return;
+        revoke.disabled = true;
+        try {
+          await invoke("revoke_archive_device", { deviceId: device.id });
+          clearIssuedArchiveToken();
+          await refreshArchiveDevices();
+        } catch (error) {
+          archiveDeviceStatus.textContent = `撤销失败：${error}`;
+        } finally {
+          revoke.disabled = false;
+        }
+      });
+      row.append(label, revoke);
+      archiveDeviceList.append(row);
+    }
+  } catch (error) {
+    if (generation === archiveGeneration) archiveDeviceStatus.textContent = `授权列表不可用：${error}`;
+  }
+}
+document.getElementById("refreshArchiveBtn").addEventListener("click", refreshArchiveDevices);
+document.getElementById("clearArchiveBtn").addEventListener("click", clearIssuedArchiveToken);
+document.getElementById("revealArchiveBtn").addEventListener("click", (event) => {
+  issuedToken.type = issuedToken.type === "password" ? "text" : "password";
+  event.target.textContent = issuedToken.type === "password" ? "显示" : "遮挡";
+  if (issuedToken.type === "text") issuedToken.select();
+});
+document.getElementById("issueArchiveBtn").addEventListener("click", async (event) => {
+  if (!invoke) return;
+  clearIssuedArchiveToken();
+  const label = document.getElementById("archiveDeviceLabel").value.trim();
+  const permissions = {
+    read: document.getElementById("archiveRead").checked,
+    upload: document.getElementById("archiveUpload").checked,
+    delete: document.getElementById("archiveDelete").checked,
+    history_read: document.getElementById("archiveHistoryRead").checked,
+    history_restore: document.getElementById("archiveHistoryRestore").checked,
+  };
+  if (!label || !Object.values(permissions).some(Boolean)) {
+    archiveDeviceStatus.textContent = "请输入设备名称并选择至少一个权限";
+    return;
+  }
+  if (permissions.history_read && !permissions.read || permissions.history_restore && !(permissions.read && permissions.upload && permissions.history_read)) {
+    archiveDeviceStatus.textContent = "查看历史需要读取权限；恢复历史还需要上传和查看历史权限";
+    return;
+  }
+  if ((permissions.upload || permissions.delete || permissions.history_read || permissions.history_restore) && !window.confirm("此设备将获得写入、删除或历史访问权限。历史可能包含已删除的文件，确认签发？")) return;
+  event.target.disabled = true;
+  const generation = archiveGeneration;
+  try {
+    const result = await invoke("issue_archive_device", { label, permissions });
+    if (generation !== archiveGeneration) {
+      archiveDeviceStatus.textContent = "配置已变化；如已签发，请刷新对应服务器并撤销未交付凭据";
+      return;
+    }
+    issuedToken.value = result.token;
+    issuedPanel.hidden = false;
+    archiveTokenTimer = setTimeout(clearIssuedArchiveToken, 120_000);
+    await refreshArchiveDevices();
+  } catch (error) {
+    archiveDeviceStatus.textContent = `签发失败：${error}`;
+  } finally {
+    event.target.disabled = false;
+  }
+});
+
+const relayStatus = document.getElementById("relayStatus");
+const relayUrlInput = document.getElementById("relayUrl");
+async function refreshRelayState() {
+  if (!invoke) return;
+  try {
+    const state = await invoke("get_relay_state");
+    if ((state.active_url || "") !== (state.saved_url || "")) {
+      workspaceView.relay="restart";
+      relayStatus.textContent = "中继配置已保存；请从系统托盘退出并重新打开软件后生效";
+    } else if (!state.active_url) {
+      workspaceView.relay="off";
+      relayStatus.textContent = "中继已关闭，仅尝试直接连接与自有存档回退";
+    } else {
+      workspaceView.relay=state.online===true?"connected":"disconnected";
+      relayStatus.textContent = state.online ? "自建中继已连接" : "自建中继尚未连接，请检查服务器、证书与设备白名单";
+    }
+    document.getElementById("localNodeId").textContent = state.node_id ? `本机公钥 ID（中继白名单）: ${state.node_id}` : "正在初始化设备身份";
+  } catch (err) { workspaceView.relay="unavailable";relayStatus.textContent = `中继状态不可用：${err}`; }
+  finally { updateDiagnostic(); }
+}
+document.getElementById("refreshRelayBtn").addEventListener("click", refreshRelayState);
+document.getElementById("saveRelayBtn").addEventListener("click", async (event) => {
+  if (!invoke) return;
+  event.target.disabled = true;
+  try {
+    relayUrlInput.value = await invoke("save_relay_settings", { relayUrl: relayUrlInput.value.trim() });
+    await refreshRelayState();
+  } catch (err) { relayStatus.textContent = `保存失败：${err}`; }
+  finally { event.target.disabled = false; }
+});
+
+// Unknown/busy backend state fails closed. A command may still race a fresh
+// idle snapshot; the worker independently rejects admission without running it later.
+let conflictWorkerBusy=true;
+const conflictControlRefresh=new Set();
+function refreshConflictControls(){ for(const refresh of conflictControlRefresh) refresh(); }
+async function refreshSyncQueue() {
+  if (!invoke) return;
+  const place = document.getElementById("syncQueueStatus");
+  try {
+    const state = await invoke("sync_queue_status");
+    conflictWorkerBusy=state.available!==true || state.worker_busy!==false;
+    workspaceView.pendingCount=state.available===true?state.pending:null;
+    workspaceView.retrying=state.available===true?state.retrying:null;workspaceView.conflicts=state.available===true?state.conflicts:null;
+    workspaceView.queue=state.available===true?(state.paused===true?"paused":"active"):"unavailable";updateOverview();
+    place.textContent = state.available
+      ? `待同步 ${state.pending} · 待重试 ${state.retrying} · 冲突待处理 ${state.conflicts || 0} · 暂不上传 ${state.deferred || 0} · 已确认上传 ${state.completed} · ${state.message}`
+      : state.message || "同步任务暂不可用";
+    if (state.conflicts > 0 && Array.isArray(state.conflict_paths)) {
+      place.textContent += `；冲突文件：${state.conflict_paths.join("、")}${state.conflicts > state.conflict_paths.length ? " 等" : ""}`;
+    }
+    if(state.available && conflictWorkerBusy && state.conflicts>0) place.textContent += "；后台正在处理任务，冲突操作暂不可用。可先暂停后续同步，等待当前任务结束。";
+    const actions=document.getElementById("conflictActions");
+    const conflicts=state.available && Array.isArray(state.conflict_actions) ? state.conflict_actions : [];
+    const key=JSON.stringify(conflicts);
+    if (actions.dataset.key!==key) {
+      actions.dataset.key=key;
+      conflictControlRefresh.clear();
+      actions.replaceChildren();
+      for (const item of conflicts) {
+        const row=document.createElement("div");
+        row.className="row";
+        const caption=document.createElement("span");
+        caption.textContent=item.relative_path;
+        const keep=document.createElement("button"),copy=document.createElement("button"),overwrite=document.createElement("button"),cancel=document.createElement("button"),detail=document.createElement("span");
+        for(const control of [keep,copy,overwrite,cancel])control.className="secondary";
+        keep.textContent="保留远端，暂不上传";copy.textContent="另存服务器副本";overwrite.textContent="预览并覆盖远端";cancel.textContent="取消";cancel.hidden=true;
+        detail.className="status";detail.hidden=true;copy.hidden=!item.copy_path;
+        let choice=null,overwriteNonce=null,processing=false;
+        function renderControls(){
+          const disabled=processing||conflictWorkerBusy;
+          keep.disabled=disabled||choice==="copy"||choice==="overwrite";
+          copy.disabled=disabled||choice==="keep"||choice==="overwrite";
+          overwrite.disabled=disabled||choice==="keep"||choice==="copy";
+          cancel.disabled=processing;
+        }
+        conflictControlRefresh.add(renderControls);
+        function resetChoice(){
+          choice=null;overwriteNonce=null;keep.textContent="保留远端，暂不上传";copy.textContent="另存服务器副本";overwrite.textContent="预览并覆盖远端";
+          detail.hidden=true;cancel.hidden=true;renderControls();
+        }
+        function choose(which){
+          choice=which;cancel.hidden=false;detail.hidden=false;overwrite.disabled=true;
+          if(which==="copy"){
+            keep.disabled=true;copy.textContent="确认另存副本";detail.textContent="远端原文件与本地原文件不变，将上传到："+item.copy_path;
+          }else{
+            copy.disabled=true;keep.textContent="确认保留远端";detail.textContent="原本地文件不变，暂不上传此版本";
+          }
+          renderControls();
+        }
+        async function previewOverwrite(){
+          processing=true;renderControls();
+          overwrite.textContent="正在校验双方版本...";
+          try {
+            const view=await invoke("preview_conflict_overwrite",{path:item.relative_path,actionId:item.action_id});
+            choice="overwrite";overwriteNonce=view.nonce;
+            detail.hidden=false;cancel.hidden=false;
+            const exists=view.remote_size_bytes!==null && view.remote_size_bytes!==undefined;
+            overwrite.textContent=exists?"确认覆盖远端":"确认恢复远端";
+            detail.textContent=`本地版本 ${formatSize(view.local_size_bytes)}；`+
+              (exists?`远端版本 ${formatSize(view.remote_size_bytes)}。确认后先保存远端旧版本，再使用本地版本。`:
+                "远端文件已不存在。确认后重新存档此本地版本。")+
+              " 本地文件不变，预览两分钟内有效。";
+          }catch(err){syncLog.textContent="无法预览冲突："+err;resetChoice();}
+          finally{processing=false;renderControls();}
+        }
+        async function processChoice(which){
+          if(processing||conflictWorkerBusy)return;
+          if(choice!==which){
+            if(which==="overwrite"){await previewOverwrite();return;}
+            choose(which);return;
+          }
+          processing=true;renderControls();
+          if(which==="copy")copy.textContent="正在另存副本...";
+          if(which==="overwrite")overwrite.textContent="正在校验并提交...";
+          try{
+            if(which==="overwrite"){
+              const nonce=overwriteNonce;overwriteNonce=null;
+              await invoke("confirm_conflict_overwrite",{nonce});
+              syncLog.textContent="已明确覆盖并确认远端版本，本地文件原样保留";
+              await refreshServerFiles();
+            }else{
+              const result=await invoke(which==="copy"?"copy_conflict_revision":"keep_remote_revision",{path:item.relative_path,actionId:item.action_id});
+              if(which==="copy"){syncLog.textContent="副本已保存："+result;await refreshServerFiles();}
+            }
+            actions.dataset.key="";
+            await refreshSyncQueue();
+          }catch(err){syncLog.textContent="未能处理冲突："+err;resetChoice();}
+          finally{processing=false;renderControls();}
+        }
+        keep.addEventListener("click",()=>processChoice("keep"));
+        copy.addEventListener("click",()=>processChoice("copy"));
+        overwrite.addEventListener("click",()=>processChoice("overwrite"));
+        cancel.addEventListener("click",async()=>{
+          if(processing)return;
+          processing=true;renderControls();
+          try{if(choice==="overwrite"){try{await invoke("cancel_conflict_overwrite");}catch(_){}}resetChoice();}
+          finally{processing=false;renderControls();}
+        });
+        row.append(caption,keep,copy,overwrite,cancel,detail);
+        actions.append(row);
+      }
+    }
+    refreshConflictControls();
+    document.getElementById("pauseSyncBtn").textContent = state.paused ? "恢复同步" : "暂停同步";
+  } catch (_) {conflictWorkerBusy=true;refreshConflictControls();workspaceView.pendingCount=null;workspaceView.retrying=null;workspaceView.conflicts=null;workspaceView.queue="unavailable";updateOverview();place.textContent = "同步任务正在初始化"; }
+}
+document.getElementById("pauseSyncBtn").addEventListener("click", async (event) => {
+  if (!invoke) return;
+  event.target.disabled = true;
+  try { await invoke("toggle_sync_pause"); await refreshSyncQueue(); }
+  catch (err) { syncLog.textContent = `暂停设置失败: ${err}`; }
+  finally { event.target.disabled = false; }
+});
+document.getElementById("retryPendingBtn").addEventListener("click", async () => {
+  if (!invoke) return;
+  try { await invoke("retry_sync_pending"); await refreshSyncQueue(); }
+  catch (err) { syncLog.textContent = `重试失败: ${err}`; }
+});
+
+const pollQueue = guardedPoll(refreshSyncQueue);
+const pollDevices = guardedPoll(refreshTrustedDevices);
+document.addEventListener("visibilitychange", () => {
+  if (shouldPoll()) { pollQueue(); pollDevices(); }
+});
+setupWorkspaceShell();
+updateOverview();
+init().then(() => {
+  if (shouldPoll()) { refreshRelayState(); pollQueue(); pollDevices(); }
+});
+setInterval(pollQueue, 3000);
+setInterval(pollDevices, 2000);
+
+el("diagnosticRefresh").addEventListener("click",refreshDiagnostic);
+el("diagnosticCopy").addEventListener("click",async()=>{
+  updateDiagnostic();
+  const value=el("diagnosticText").value;
+  try {
+    await navigator.clipboard.writeText(value);
+    el("diagnosticStatus").textContent="已复制脱敏诊断。";
+  } catch (_) {
+    const box=el("diagnosticText");box.focus();box.select();
+    el("diagnosticStatus").textContent="自动复制不可用，已选中诊断文字，请按 Ctrl+C 手动复制。";
+  }
+});
+updateDiagnostic();

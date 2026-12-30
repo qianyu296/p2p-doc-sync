@@ -18,3 +18,12 @@ notify = "8"
 qrcode = "0.14"
 reqwest = { version = "0.12", features = ["json", "stream"] }
 winreg = "0.56"
+rand = "0.8"
+tempfile = "3"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+
+[target.'cfg(windows)'.dependencies]
+# Reuse the Windows crate version already resolved by Tauri. Folder selection
+# uses the native Common Item Dialog; no shell command or filesystem grant.
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }

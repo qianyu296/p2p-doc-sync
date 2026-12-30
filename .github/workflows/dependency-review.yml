@@ -1,0 +1,209 @@
+name: Dependency Security Review (no build)
+on:
+  push:
+    branches: [main, master, 'feat/**', 'fix/**']
+    paths: ['Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'pc-client/src-tauri/Cargo.toml', 'mobile-app/pubspec.yaml', 'mobile-app/pubspec.lock', '.github/workflows/dependency-review.yml']
+  pull_request:
+    branches: [main, master]
+    paths: ['Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'pc-client/src-tauri/Cargo.toml', 'mobile-app/pubspec.yaml', 'mobile-app/pubspec.lock', '.github/workflows/dependency-review.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dependency-review-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  rustsec:
+    name: Audit locked Rust workspace against RustSec
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install checksum-verified cargo-audit prebuilt tool
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23.0
+          fallback: none
+          checksum: true
+      - name: Check Cargo.lock against the official advisory database
+        run: |
+          mkdir -p review
+          printf '%s\n' "$GITHUB_SHA" > review/commit.txt
+          sha256sum Cargo.lock > review/Cargo.lock.sha256
+          cargo audit --version | tee review/cargo-audit-version.txt
+          set +e
+          cargo audit --json > review/rustsec.json
+          result=$?
+          set -e
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          result=json.loads(Path('review/rustsec.json').read_text())
+          for item in result.get('vulnerabilities', {}).get('list', []):
+              a=item.get('advisory', {})
+              p=item.get('package', {})
+              print('VULNERABILITY:',a.get('id'),p.get('name'),p.get('version'),a.get('title'))
+          for group, items in (result.get('warnings') or {}).items():
+              for item in items:
+                  a=item.get('advisory') or {}
+                  p=item.get('package') or {}
+                  print('REVIEW WARNING:',group,a.get('id'),p.get('name'),p.get('version'),a.get('title'))
+          print('Reported vulnerabilities:',result.get('vulnerabilities', {}).get('count','unknown'))
+          PY
+          # An unavailable database or nonzero audit result is never green.
+          exit "$result"
+      - name: Save audit evidence (dependency metadata only)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustsec-review
+          path: review/
+          if-no-files-found: warn
+  flutter-advisories:
+    name: Resolve and check Flutter package advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.4'
+          cache: true
+      - name: Resolve dependencies online without building
+        working-directory: mobile-app
+        run: |
+          set -euo pipefail
+          mkdir -p ../review
+          printf '%s\n' "$GITHUB_SHA" > ../review/commit.txt
+          flutter --version > ../review/flutter-version.txt
+          if git ls-files --error-unmatch pubspec.lock >/dev/null 2>&1; then
+            flutter pub get --enforce-lockfile 2>&1 | tee ../review/pub-get.txt
+          else
+            flutter pub get 2>&1 | tee ../review/pub-get.txt
+          fi
+          cp pubspec.lock ../review/pubspec.lock
+          flutter pub deps --json > ../review/pub-deps.json
+          sha256sum pubspec.lock > ../review/pubspec.lock.sha256
+          test -s ../review/pubspec.lock && test -s ../review/pub-deps.json
+          # Pub reports known advisories as warnings. Surface them as a
+          # blocking review rather than permitting a green vulnerability gate.
+          if grep -Ei 'GHSA-|security advisories|affected by (security|advisory)' ../review/pub-get.txt; then
+            echo "::error::Flutter dependency advisory requires review"
+            exit 1
+          fi
+      - name: Save resolved package evidence (no application output)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-dependency-review
+          path: review/
+          if-no-files-found: warn
+  field-offset-resolution:
+    name: Try only a compatible non-yanked field-offset resolution
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install checksum-verified cargo-audit prebuilt tool
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23.0
+          fallback: none
+          checksum: true
+      - name: Generate a review-only lock candidate (never push or compile)
+        run: |
+          set -euo pipefail
+          mkdir -p review
+          printf '%s\n' "$GITHUB_SHA" > review/commit.txt
+          cp Cargo.lock review/original.lock
+          if grep -A1 '^name = "field-offset"$' Cargo.lock | grep -q '^version = "0.3.7"$'; then
+            # --precise alone can select a yanked version. Require explicit
+            # registry evidence and audit the resulting candidate before export.
+            curl --fail --silent --show-error --retry 2 --max-time 30 -A 'DocSync-dependency-review' https://crates.io/api/v1/crates/field-offset > "$RUNNER_TEMP/field-offset-versions.json"
+            version="$(python3 - "$RUNNER_TEMP/field-offset-versions.json" <<'PY'
+          import json, re, sys
+          from pathlib import Path
+          data=json.loads(Path(sys.argv[1]).read_text())
+          assert data['crate']['id']=='field-offset'
+          meta=[{'version':v['num'],'yanked':v['yanked']} for v in data['versions'] if re.fullmatch(r'0\.3\.\d+',v['num'])]
+          Path('review/registry-versions.json').write_text(json.dumps(meta,indent=2)+'\n')
+          candidates=[v['version'] for v in meta if v['yanked'] is False and v['version']!='0.3.7']
+          assert candidates, 'no compatible non-yanked 0.3.x candidate'
+          print(max(candidates,key=lambda v:tuple(map(int,v.split('.')))))
+          PY
+            )"
+            echo "Verified registry candidate: $version"
+            cargo update -p field-offset --precise "$version" 2>&1 | tee review/resolution.txt
+            if grep -Ei 'field-offset.*yanked|yanked.*field-offset' review/resolution.txt; then
+              echo "::error::Selected field-offset version is yanked"
+              exit 1
+            fi
+            python3 - "$version" <<'PY'
+          import tomllib, sys
+          from pathlib import Path
+          old=tomllib.loads(Path('review/original.lock').read_text())
+          new=tomllib.loads(Path('Cargo.lock').read_text())
+          def non_target(lock):
+              return sorted((p for p in lock['package'] if p['name']!='field-offset'),key=lambda p:(p['name'],p['version'],p.get('source','')))
+          assert non_target(old)==non_target(new), 'resolution would change other packages; manual review required'
+          versions=[p['version'] for p in new['package'] if p['name']=='field-offset']
+          assert versions==[sys.argv[1]], 'unexpected version'
+          PY
+            cargo audit --json > review/candidate-rustsec.json
+            python3 - <<'PY'
+          import json
+          from pathlib import Path
+          audit=json.loads(Path('review/candidate-rustsec.json').read_text())
+          assert audit['vulnerabilities']['count']==0
+          assert not any(w.get('package',{}).get('name')=='field-offset' for w in (audit.get('warnings') or {}).get('yanked',[])), 'field-offset still reported yanked'
+          PY
+            git diff -- Cargo.lock > review/field-offset.patch
+            cp Cargo.lock review/candidate.lock
+            sha256sum review/candidate.lock > review/candidate.lock.sha256
+          else
+            echo "The audited yanked version is not locked" > review/status.txt
+          fi
+      - name: Upload candidate resolution for manual diff review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: field-offset-resolution
+          path: review/
+          if-no-files-found: warn
+  target-dependency-paths:
+    name: Classify advisory exposure per shipped target (no build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve normal/build dependency trees for actual targets
+        run: |
+          set -euo pipefail
+          mkdir -p review
+          printf '%s\n' "$GITHUB_SHA" > review/commit.txt
+          sha256sum Cargo.lock > review/Cargo.lock.sha256
+          for pair in 'archive-server:x86_64-unknown-linux-gnu' 'archive-server:x86_64-pc-windows-msvc' 'pc-client:x86_64-pc-windows-msvc' 'mobile-core:aarch64-linux-android' 'mobile-core:x86_64-linux-android'; do
+            package="${pair%%:*}"
+            target="${pair#*:}"
+            out="review/$package-$target.txt"
+            cargo tree --locked -p "$package" --target "$target" --edges normal,build --prefix none --format '{p}' > "$out"
+            test -s "$out"
+            echo "$package / $target"
+            for name in chrono paste field-offset; do
+              if grep -E "^$name v" "$out" | sort -u; then
+                echo "  PRESENT: $name"
+              else
+                echo "  ABSENT: $name"
+              fi
+            done
+          done
+      - name: Save target dependency graph (no application data)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: target-dependency-paths
+          path: review/
+          if-no-files-found: warn

@@ -1,0 +1,147 @@
+name: Security Platform Tests
+
+on:
+  push:
+    branches: [ main, master, 'feat/**', 'fix/**' ]
+    paths: ['crates/**', 'pc-client/**', 'mobile-app/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/security-platform-tests.yml', '.github/workflows/ci-build.yml']
+  pull_request:
+    branches: [ main, master ]
+    paths: ['crates/**', 'pc-client/**', 'mobile-app/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/security-platform-tests.yml', '.github/workflows/ci-build.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows-dpapi:
+    name: Windows protected config and durable sync verification (no package)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run the exact desktop identity, config and credential policy modules
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "identity-dpapi-tests"
+          New-Item -ItemType Directory -Path (Join-Path $dir "src") -Force | Out-Null
+          Copy-Item "pc-client/src-tauri/src/identity.rs" (Join-Path $dir "src/identity.rs")
+          Copy-Item "pc-client/src-tauri/src/config.rs" (Join-Path $dir "src/config.rs")
+          Copy-Item "crates/shared-core/src/protocol.rs" (Join-Path $dir "src/protocol.rs")
+          @'
+          extern crate self as shared_core;
+          pub mod protocol;
+          pub mod config;
+          pub mod identity;
+          '@ | Set-Content (Join-Path $dir "src/lib.rs")
+          @'
+          [package]
+          name = "desktop-identity-tests"
+          version = "0.0.0"
+          edition = "2021"
+          [dependencies]
+          anyhow = "=1.0.105"
+          rand = "=0.8.8"
+          tempfile = "=3.27.0"
+          serde = { version = "=1.0.230", features = ["derive"] }
+          serde_json = "=1.0.157"
+          chrono = { version = "=0.4.46", default-features = false, features = ["serde", "std"] }
+          tracing = "0.1"
+          reqwest = { version = "=0.12.28", default-features = false, features = ["json", "stream"] }
+          windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+          '@ | Set-Content (Join-Path $dir "Cargo.toml")
+          cargo test --manifest-path (Join-Path $dir "Cargo.toml")
+
+      - name: Run the exact Windows sandbox module including junction and hardlink tests
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "windows-sandbox-tests"
+          New-Item -ItemType Directory -Path (Join-Path $dir "src") -Force | Out-Null
+          Copy-Item "crates/shared-core/src/sandbox.rs" (Join-Path $dir "src/lib.rs")
+          @'
+          [package]
+          name = "windows-sandbox-tests"
+          version = "0.0.0"
+          edition = "2021"
+          [dependencies]
+          thiserror = "=2.0.24"
+          tempfile = "=3.27.0"
+          windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+          '@ | Set-Content (Join-Path $dir "Cargo.toml")
+          cargo test --manifest-path (Join-Path $dir "Cargo.toml")
+
+      - name: Run exact Windows durable journal module
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "durable-sync-journal-tests"
+          New-Item -ItemType Directory -Path (Join-Path $dir "src") -Force | Out-Null
+          Copy-Item "crates/shared-core/src/sync_journal.rs" (Join-Path $dir "src/sync_journal.rs")
+          Copy-Item "crates/shared-core/src/integrity.rs" (Join-Path $dir "src/integrity.rs")
+          Copy-Item "pc-client/src-tauri/src/sync_admission.rs" (Join-Path $dir "src/sync_admission.rs")
+          @'
+          pub mod sync_journal;
+          pub mod integrity;
+          pub mod sync_admission;
+          '@ | Set-Content (Join-Path $dir "src/lib.rs")
+          @'
+          [package]
+          name = "durable-sync-journal-tests"
+          version = "0.0.0"
+          edition = "2021"
+          [dependencies]
+          anyhow = "=1.0.105"
+          tempfile = "=3.27.0"
+          serde = { version = "=1.0.230", features = ["derive"] }
+          serde_json = "=1.0.157"
+          sha2 = "0.10"
+          tokio = { version = "1", features = ["full"] }
+          windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+          '@ | Set-Content (Join-Path $dir "Cargo.toml")
+          cargo test --manifest-path (Join-Path $dir "Cargo.toml")
+
+      - name: Check desktop adapter types after review (no build artifacts)
+        run: cargo check --locked -p pc-client
+
+  mobile-analysis:
+    name: Flutter analysis, archive and native P2P resume (no APK build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.4'
+          cache: true
+      - name: Flutter dependencies
+        working-directory: mobile-app
+        run: flutter pub get --enforce-lockfile
+      - name: Analyze application library
+        working-directory: mobile-app
+        run: flutter analyze --no-pub lib --no-fatal-infos
+      - name: Run targeted Flutter security and download tests
+        working-directory: mobile-app
+        run: flutter test --no-pub test/download_service_test.dart test/archive_security_test.dart test/identity_vault_test.dart test/secure_credentials_test.dart test/preview_text_test.dart test/product_shell_test.dart
+
+  android-native-typecheck:
+    name: Android ARM64 Rust core type-check (no APK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Check Android native core with the runner NDK
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_ROOT:-${ANDROID_NDK_LATEST_HOME}}"
+          tc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$tc/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$tc/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          cargo check --locked --target aarch64-linux-android -p mobile-core
+

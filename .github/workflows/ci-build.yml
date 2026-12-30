@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   windows-build:
     name: Windows (PC Client + Server + Tests)
@@ -19,18 +22,25 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run workspace unit tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Build Windows binaries (release)
-        run: cargo build -p archive-server -p pc-client --release
+        run: cargo build --locked -p archive-server -p pc-client --release
+
+      - name: Inventory exact Windows candidate binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist/windows -Force | Out-Null
+          Copy-Item target/release/pc-client.exe,target/release/archive-server.exe dist/windows/
+          python artifact_manifest.py create --root dist/windows --kind windows-binaries --repository "$env:GITHUB_REPOSITORY" --sha "$env:GITHUB_SHA" --run-id "$env:GITHUB_RUN_ID" --attempt "$env:GITHUB_RUN_ATTEMPT"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows binaries
         uses: actions/upload-artifact@v4
         with:
           name: windows-binaries
-          path: |
-            target/release/pc-client.exe
-            target/release/archive-server.exe
+          path: dist/windows/
+          if-no-files-found: error
 
   linux-server:
     name: Linux Archive Server
@@ -48,13 +58,20 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build archive-server (release)
-        run: cargo build -p archive-server --release
+        run: cargo build --locked -p archive-server --release
+
+      - name: Inventory exact Linux candidate binary
+        run: |
+          mkdir -p dist/linux
+          cp target/release/archive-server dist/linux/
+          python3 artifact_manifest.py create --root dist/linux --kind archive-server-linux --repository "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
 
       - name: Upload Linux server binary
         uses: actions/upload-artifact@v4
         with:
           name: archive-server-linux
-          path: target/release/archive-server
+          path: dist/linux/
+          if-no-files-found: error
 
   android-apk:
     name: Android APK (Flutter + Rust Core)
@@ -114,8 +131,16 @@ jobs:
       - name: Generate Flutter Android scaffold
         working-directory: mobile-app
         run: |
-          flutter create --platforms=android --org com.local --project-name p2p_doc_sync_mobile .
-          rm -f test/widget_test.dart
+          set -euo pipefail
+          # Flutter's scaffold generator can replace the application's lockfile,
+          # even with --no-pub. Generate only platform files outside the checkout.
+          scaffold=$(mktemp -d "$RUNNER_TEMP/p2p-android-scaffold.XXXXXX")
+          trap 'rm -rf -- "$scaffold"' EXIT
+          flutter create --no-pub --platforms=android --org com.local --project-name p2p_doc_sync_mobile "$scaffold"
+          test ! -e android
+          cp -a "$scaffold/android" ./android
+          if [ ! -e .metadata ]; then cp "$scaffold/.metadata" .metadata; fi
+          git diff --exit-code -- pubspec.yaml pubspec.lock lib test
           python3 - <<'PY'
           import re, pathlib
 
@@ -131,8 +156,31 @@ jobs:
                   perms.append(f'    {tag}')
           if perms:
               txt = txt.replace("<application", "\n".join(perms) + "\n    <application", 1)
-          if 'usesCleartextTraffic' not in txt:
-              txt = txt.replace("<application", '<application\n        android:usesCleartextTraffic="true"', 1)
+          # Fail closed for all remote HTTP; permit only loopback debugging.
+          for attribute, value in (
+              ("usesCleartextTraffic", "false"),
+              ("networkSecurityConfig", "@xml/p2p_network_security_config"),
+          ):
+              if f"android:{attribute}=" in txt:
+                  txt = re.sub(rf'android:{attribute}="[^"]*"', f'android:{attribute}="{value}"', txt)
+              else:
+                  txt = txt.replace("<application", f'<application\n        android:{attribute}="{value}"', 1)
+          xml_dir = pathlib.Path("android/app/src/main/res/xml")
+          xml_dir.mkdir(parents=True, exist_ok=True)
+          (xml_dir / "p2p_network_security_config.xml").write_text(
+              """<?xml version="1.0" encoding="utf-8"?>
+          <network-security-config>
+              <base-config cleartextTrafficPermitted="false"/>
+              <domain-config cleartextTrafficPermitted="true">
+                  <domain includeSubdomains="false">127.0.0.1</domain>
+              </domain-config>
+          </network-security-config>
+          """, encoding="utf-8")
+          # The KeyStore-wrapped identity must not be copied to another device.
+          if 'android:allowBackup=' not in txt:
+              txt = txt.replace("<application", '<application\n        android:allowBackup="false"', 1)
+          else:
+              txt = re.sub(r'android:allowBackup="[^"]*"', 'android:allowBackup="false"', txt)
           manifest.write_text(txt, encoding="utf-8")
 
           for gname in ("android/app/build.gradle", "android/app/build.gradle.kts"):
@@ -146,20 +194,28 @@ jobs:
                   gp.write_text(g, encoding="utf-8")
           PY
 
+      - name: Resolve locked Flutter dependencies before native build
+        working-directory: mobile-app
+        run: |
+          flutter pub get --enforce-lockfile
+          git diff --exit-code -- pubspec.yaml pubspec.lock
+
       - name: Build mobile-core (.so) for Android arm64-v8a & x86_64
         run: |
           export ANDROID_NDK_HOME="${ANDROID_NDK_ROOT:-${ANDROID_NDK_LATEST_HOME}}"
           echo "Using ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
           cargo ndk -t arm64-v8a -t x86_64 \
             -o mobile-app/android/app/src/main/jniLibs \
-            build --release -p mobile-core
+            build --locked --release -p mobile-core
 
-      - name: Flutter pub get & build APK
+      - name: Flutter tests & build APK
         working-directory: mobile-app
         run: |
-          flutter pub get
-          flutter analyze lib --no-fatal-infos --no-fatal-warnings
-          flutter build apk --release --split-per-abi --target-platform android-arm64,android-x64
+          git diff --exit-code -- pubspec.yaml pubspec.lock
+          flutter analyze --no-pub lib --no-fatal-infos
+          flutter test --no-pub test/download_service_test.dart test/archive_security_test.dart test/identity_vault_test.dart test/secure_credentials_test.dart test/preview_text_test.dart test/product_shell_test.dart
+          flutter build apk --no-pub --release --split-per-abi --target-platform android-arm64,android-x64
+          git diff --exit-code -- pubspec.yaml pubspec.lock
 
       - name: Verify split APKs
         working-directory: mobile-app
@@ -186,16 +242,26 @@ jobs:
               print(f"{apk.name}: {apk.stat().st_size / 1_000_000:.2f} MB")
           PY
 
+      - name: Inventory APKs and resolved Flutter dependencies
+        run: |
+          set -euo pipefail
+          for abi in arm64-v8a x86_64; do
+            mkdir -p "dist/android-$abi"
+            cp "mobile-app/build/app/outputs/flutter-apk/app-$abi-release.apk" "mobile-app/pubspec.lock" "dist/android-$abi/"
+            python3 artifact_manifest.py create --root "dist/android-$abi" --kind "android-apk-$abi" --repository "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+          done
+
       - name: Upload Android APK (ARM64)
         uses: actions/upload-artifact@v4
         with:
           name: android-apk-arm64-v8a
-          path: mobile-app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          path: dist/android-arm64-v8a/
           if-no-files-found: error
 
       - name: Upload Android APK (x86_64)
         uses: actions/upload-artifact@v4
         with:
           name: android-apk-x86_64
-          path: mobile-app/build/app/outputs/flutter-apk/app-x86_64-release.apk
+          path: dist/android-x86_64/
           if-no-files-found: error
+

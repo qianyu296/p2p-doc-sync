@@ -1,0 +1,29 @@
+# P2P Doc Sync, iroh-relay v1.7.0.
+# EXAMPLE ONLY. Replace the domain, ACME contact and allowlist before use.
+# A blank list denies all endpoints; do not replace it with "everyone".
+enable_relay = true
+http_bind_addr = "0.0.0.0:80"
+enable_quic_addr_discovery = true
+enable_metrics = false
+key_cache_capacity = 2048
+listen_backlog = 128
+relay_urls = ["https://relay.example.com/"]
+min_protocol_version = "iroh-relay-v3"
+access.allowlist = []
+
+[tls]
+https_bind_addr = "0.0.0.0:443"
+quic_bind_addr = "0.0.0.0:7842"
+hostname = ["relay.example.com"]
+cert_mode = "LetsEncrypt"
+cert_dir = "/var/lib/p2p-doc-sync-relay"
+prod_tls = true
+contact = "replace-me@example.com"
+
+[limits]
+accept_conn_limit = 5.0
+accept_conn_burst = 20
+
+[limits.client.rx]
+bytes_per_second = 524288
+max_burst_bytes = 1048576

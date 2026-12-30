@@ -13,3 +13,16 @@ tracing.workspace = true
 anyhow.workspace = true
 iroh.workspace = true
 netdev = "0.31"
+rand = "0.8"
+sha2 = "0.10"
+subtle = "2"
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+iroh-relay = { version = "=1.7.0", features = ["server", "test-utils"] }
