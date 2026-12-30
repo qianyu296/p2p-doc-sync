@@ -11,9 +11,9 @@ permissions:
 
 jobs:
   windows-dpapi:
-    name: Windows protected identity, sandbox, private relay configuration (no package)
+    name: Windows protected config and durable sync verification (no package)
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -64,6 +64,32 @@ jobs:
           thiserror = "=2.0.24"
           tempfile = "=3.27.0"
           windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+          '@ | Set-Content (Join-Path $dir "Cargo.toml")
+          cargo test --manifest-path (Join-Path $dir "Cargo.toml")
+
+      - name: Run exact Windows durable journal module
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "durable-sync-journal-tests"
+          New-Item -ItemType Directory -Path (Join-Path $dir "src") -Force | Out-Null
+          Copy-Item "crates/shared-core/src/sync_journal.rs" (Join-Path $dir "src/sync_journal.rs")
+          Copy-Item "crates/shared-core/src/integrity.rs" (Join-Path $dir "src/integrity.rs")
+          @'
+          pub mod sync_journal;
+          pub mod integrity;
+          '@ | Set-Content (Join-Path $dir "src/lib.rs")
+          @'
+          [package]
+          name = "durable-sync-journal-tests"
+          version = "0.0.0"
+          edition = "2021"
+          [dependencies]
+          anyhow = "=1.0.105"
+          tempfile = "=3.27.0"
+          serde = { version = "=1.0.230", features = ["derive"] }
+          serde_json = "=1.0.157"
+          sha2 = "0.10"
+          tokio = { version = "1", features = ["full"] }
           '@ | Set-Content (Join-Path $dir "Cargo.toml")
           cargo test --manifest-path (Join-Path $dir "Cargo.toml")
 
