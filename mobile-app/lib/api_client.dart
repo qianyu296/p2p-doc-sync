@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
+import 'package:crypto/crypto.dart';
 
 import 'models.dart';
 
@@ -41,6 +42,14 @@ void validateArchiveSettings(String url, String token) {
   if (!isValidAccessToken(token)) {
     throw const FormatException('请配置随机生成的安全访问 Token');
   }
+}
+
+class _DigestResult implements Sink<Digest> {
+  Digest? value;
+  @override
+  void add(Digest digest) => value = digest;
+  @override
+  void close() {}
 }
 
 class ArchiveApiClient {
@@ -146,7 +155,7 @@ class ArchiveApiClient {
       final request =
           http.Request(
               'GET',
-              Uri.parse('$baseUrl/api/files/download/$encodedPath'),
+              Uri.parse('$baseUrl/api/files/download-verified/$encodedPath'),
             )
             ..followRedirects = false
             ..headers.addAll({..._headers, 'Accept-Encoding': 'identity'});
@@ -156,6 +165,20 @@ class ArchiveApiClient {
       if (resp.statusCode != 200) {
         throw Exception('下载失败: HTTP ${resp.statusCode}');
       }
+
+      final protocol = resp.headers['x-p2p-integrity'];
+      final expectedSize = int.tryParse(resp.headers['x-p2p-file-size'] ?? '');
+      if (protocol != 'sha256-trailer-v1' ||
+          expectedSize == null ||
+          expectedSize < 0 ||
+          expectedSize > 0x7fffffffffffffff - 32 ||
+          (resp.contentLength != null &&
+              resp.contentLength != expectedSize + 32)) {
+        throw const FormatException('存档服务器未提供有效的完整性协议，请更新服务器');
+      }
+      final digestResult = _DigestResult();
+      final hasher = sha256.startChunkedConversion(digestResult);
+      final trailer = <int>[];
 
       await destination.parent.create(recursive: true);
       stagingDir = await destination.parent.createTemp('.p2p-download-');
@@ -169,12 +192,36 @@ class ArchiveApiClient {
       await for (final chunk in resp.stream.timeout(
         const Duration(seconds: 60),
       )) {
-        // Await each write to provide bounded buffering and backpressure.
-        await handle.writeFrom(chunk);
-        received += chunk.length;
+        // File body and the mandatory raw 32-byte digest trailer can be
+        // split arbitrarily by HTTP. Never write the trailer into the file.
+        final remaining = expectedSize - received;
+        final dataCount = remaining < chunk.length ? remaining : chunk.length;
+        if (dataCount > 0) {
+          final data = dataCount == chunk.length
+              ? chunk
+              : chunk.sublist(0, dataCount);
+          hasher.add(data);
+          await handle.writeFrom(chunk, 0, dataCount);
+          received += dataCount;
+        }
+        if (dataCount < chunk.length) {
+          if (trailer.length + chunk.length - dataCount > 32) {
+            throw const FormatException('存档返回了额外无效数据');
+          }
+          trailer.addAll(chunk.sublist(dataCount));
+        }
       }
-      if (resp.contentLength != null && received != resp.contentLength) {
-        throw Exception('下载不完整: $received / ${resp.contentLength} 字节');
+      hasher.close();
+      if (received != expectedSize ||
+          trailer.length != 32 ||
+          digestResult.value == null) {
+        throw const FormatException('下载不完整或缺少 SHA-256 摘要');
+      }
+      final actual = digestResult.value!.bytes;
+      for (var i = 0; i < 32; i++) {
+        if (trailer[i] != actual[i]) {
+          throw const FormatException('存档文件 SHA-256 内容校验失败');
+        }
       }
       await handle.flush();
       await handle.close();
