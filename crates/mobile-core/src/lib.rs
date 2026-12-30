@@ -24,7 +24,8 @@ fn ok_json<T: Serialize>(data: T) -> *mut c_char {
         data: Some(data),
         error: None,
     };
-    let s = serde_json::to_string(&payload).unwrap_or_else(|_| r#"{"ok":false,"error":"serialize error"}"#.into());
+    let s = serde_json::to_string(&payload)
+        .unwrap_or_else(|_| r#"{"ok":false,"error":"serialize error"}"#.into());
     CString::new(s).unwrap().into_raw()
 }
 
@@ -34,7 +35,8 @@ fn err_json(msg: impl Into<String>) -> *mut c_char {
         data: None,
         error: Some(msg.into()),
     };
-    let s = serde_json::to_string(&payload).unwrap_or_else(|_| r#"{"ok":false,"error":"serialize error"}"#.into());
+    let s = serde_json::to_string(&payload)
+        .unwrap_or_else(|_| r#"{"ok":false,"error":"serialize error"}"#.into());
     CString::new(s).unwrap().into_raw()
 }
 
@@ -58,15 +60,59 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-fn p2p_node() -> Result<Arc<P2pNode>, String> {
-    static NODE: OnceLock<Result<Arc<P2pNode>, String>> = OnceLock::new();
-    NODE.get_or_init(|| {
-        runtime()
-            .block_on(P2pNode::bind())
-            .map(Arc::new)
-            .map_err(|e| e.to_string())
+static NODE_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+
+fn configure_node_key(key: [u8; 32]) -> Result<(), String> {
+    if NODE_KEY.set(key).is_err() && NODE_KEY.get() != Some(&key) {
+        return Err("device identity already initialized; restart required".to_string());
+    }
+    Ok(())
+}
+
+/// Flutter must load a protected identity from platform secure storage first.
+/// No random ephemeral fallback when protected identity is unavailable.
+///
+/// # Safety
+/// Caller provides a readable buffer of exactly 32 bytes for the duration of
+/// this call, along with its length. The returned JSON string is owned by Rust.
+#[no_mangle]
+pub unsafe extern "C" fn mobile_core_set_node_key(bytes: *const u8, len: usize) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        if bytes.is_null() || len != 32 {
+            return err_json("invalid device identity buffer");
+        }
+        let mut key = [0u8; 32];
+        // SAFETY: caller guarantees the readable buffer above.
+        key.copy_from_slice(unsafe { std::slice::from_raw_parts(bytes, len) });
+        match configure_node_key(key) {
+            Ok(()) => ok_json(serde_json::json!({"initialized": true})),
+            Err(error) => err_json(&error),
+        }
     })
-    .clone()
+    .unwrap_or_else(|_| err_json("identity initialization failed"))
+}
+
+fn p2p_node() -> Result<Arc<P2pNode>, String> {
+    static NODE: OnceLock<Arc<P2pNode>> = OnceLock::new();
+    static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let key = NODE_KEY
+        .get()
+        .ok_or_else(|| "protected identity not initialized".to_string())?;
+    if let Some(node) = NODE.get() {
+        return Ok(node.clone());
+    }
+    let _guard = INIT_LOCK
+        .lock()
+        .map_err(|_| "identity lock unavailable".to_string())?;
+    if let Some(node) = NODE.get() {
+        return Ok(node.clone());
+    }
+    let node = runtime()
+        .block_on(P2pNode::bind_with_secret_bytes(key))
+        .map(Arc::new)
+        .map_err(|e| e.to_string())?;
+    let _ = NODE.set(node.clone());
+    Ok(node)
 }
 
 /// Frees a C string previously returned by any `mobile_core_*` function.
@@ -276,9 +322,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn node_key_ffi_refuses_invalid_length_and_identity_replacement() {
+        assert!(configure_node_key([11u8; 32]).is_ok());
+        assert!(configure_node_key([11u8; 32]).is_ok());
+        assert!(configure_node_key([12u8; 32]).is_err());
+        let bad = unsafe { mobile_core_set_node_key(std::ptr::null(), 31) };
+        let text = unsafe { std::ffi::CStr::from_ptr(bad) }.to_str().unwrap();
+        assert!(text.contains("invalid device identity buffer"));
+        mobile_core_free_string(bad);
+    }
+
+    #[test]
     fn ffi_version_and_parse_qr_work() {
         let ver_ptr = mobile_core_version();
-        let ver = unsafe { CStr::from_ptr(ver_ptr) }.to_str().unwrap().to_string();
+        let ver = unsafe { CStr::from_ptr(ver_ptr) }
+            .to_str()
+            .unwrap()
+            .to_string();
         mobile_core_free_string(ver_ptr);
         assert!(ver.contains("\"ok\":true"));
         assert!(ver.contains("mobile-core"));
@@ -288,7 +348,10 @@ mod tests {
         )
         .unwrap();
         let out_ptr = mobile_core_parse_qr(sample.as_ptr());
-        let out = unsafe { CStr::from_ptr(out_ptr) }.to_str().unwrap().to_string();
+        let out = unsafe { CStr::from_ptr(out_ptr) }
+            .to_str()
+            .unwrap()
+            .to_string();
         mobile_core_free_string(out_ptr);
         assert!(out.contains("\"ok\":true"));
         assert!(out.contains("192.168.1.6:4433"));
