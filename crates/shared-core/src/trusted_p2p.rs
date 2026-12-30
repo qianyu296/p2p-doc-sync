@@ -361,6 +361,12 @@ impl TrustedP2pNode {
         self.endpoint.close().await;
     }
 
+    /// Explicitly tell iroh after an app resumes or the platform reports a
+    /// network change. The endpoint keeps its protected identity.
+    pub async fn network_changed(&self) {
+        self.endpoint.network_change().await;
+    }
+
     pub async fn connect(&self, addr: EndpointAddr) -> Result<TrustedSession> {
         if addr
             .relay_urls()
@@ -1227,7 +1233,7 @@ mod tests {
             ClientRequest, RelayConfig as ServerRelayConfig, RelayUrls, Server, ServerConfig,
             TlsConfig,
         };
-        use std::net::{Ipv4Addr, TcpListener};
+        use std::net::Ipv4Addr;
 
         #[derive(Debug)]
         struct AllowList(Vec<NodeId>);
@@ -1244,29 +1250,39 @@ mod tests {
         }
 
         let (certificates, tls_server) = self_signed_tls_certs_and_config();
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let relay_url: RelayUrl = format!("https://{}", listener.local_addr().unwrap())
-            .parse()
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap()
+            .into_std()
             .unwrap();
-        let tls = TlsConfig::from_https_listener(
-            listener,
-            CertConfig::Manual {
-                server_config: tls_server,
-            },
-        )
-        .unwrap();
+        let relay_addr = listener.local_addr().unwrap();
+        let relay_url: RelayUrl = format!("https://{}", relay_addr).parse().unwrap();
         let pc_id = SecretKey::from_bytes(&[41; 32]).public();
         let phone_id = SecretKey::from_bytes(&[42; 32]).public();
         let outsider_id = SecretKey::from_bytes(&[43; 32]).public();
-        let mut relay_cfg = ServerRelayConfig::new((Ipv4Addr::LOCALHOST, 0));
-        relay_cfg.tls = Some(tls);
-        relay_cfg.key_cache_capacity = Some(1024);
-        relay_cfg.access = Arc::new(AllowList(vec![pc_id, phone_id, outsider_id]));
-        relay_cfg.relay_urls = Some(RelayUrls::new([relay_url.clone()]).unwrap());
-        relay_cfg.min_protocol_version = iroh::RelayProtocolVersion::V3;
-        let mut server_cfg = ServerConfig::default();
-        server_cfg.relay = Some(relay_cfg);
-        let server = Server::spawn(server_cfg).await.unwrap();
+        let make_server = |listener| {
+            let tls_server = tls_server.clone();
+            let relay_url = relay_url.clone();
+            async move {
+                let tls = TlsConfig::from_https_listener(
+                    listener,
+                    CertConfig::Manual {
+                        server_config: tls_server,
+                    },
+                )
+                .unwrap();
+                let mut relay_cfg = ServerRelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+                relay_cfg.tls = Some(tls);
+                relay_cfg.key_cache_capacity = Some(1024);
+                relay_cfg.access = Arc::new(AllowList(vec![pc_id, phone_id, outsider_id]));
+                relay_cfg.relay_urls = Some(RelayUrls::new([relay_url]).unwrap());
+                relay_cfg.min_protocol_version = iroh::RelayProtocolVersion::V3;
+                let mut server_cfg = ServerConfig::default();
+                server_cfg.relay = Some(relay_cfg);
+                Server::spawn(server_cfg).await.unwrap()
+            }
+        };
+        let server = make_server(listener).await;
         let map: RelayMap = iroh::RelayConfig::new(relay_url.clone(), None).into();
         let roots = CaTlsConfig::custom_roots(certificates);
         let make_node = |seed| {
@@ -1380,8 +1396,64 @@ mod tests {
             .iter()
             .any(|path| path.is_selected() && path.is_relay()));
         assert!(!session.conn.paths().iter().any(|path| path.is_ip()));
+        // Stop the actual relay while both endpoints and their keys stay alive.
+        // There must be no hidden public fallback or false successful response.
+        server.shutdown().await.unwrap();
+        timeout(Duration::from_secs(12), async {
+            loop {
+                if !pc
+                    .endpoint
+                    .home_relay_status()
+                    .get()
+                    .iter()
+                    .any(|r| r.is_connected())
+                    && !phone
+                        .endpoint
+                        .home_relay_status()
+                        .get()
+                        .iter()
+                        .any(|r| r.is_connected())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("endpoints must observe the relay outage");
+        let during_outage = timeout(Duration::from_secs(4), session.list(&token)).await;
+        assert!(
+            !matches!(during_outage, Ok(Ok(_))),
+            "relay-only outage must not report success"
+        );
+        let replacement_listener = tokio::net::TcpListener::bind(relay_addr)
+            .await
+            .unwrap()
+            .into_std()
+            .unwrap();
+        let server = make_server(replacement_listener).await;
+        pc.network_changed().await;
+        phone.network_changed().await;
+        timeout(Duration::from_secs(20), async {
+            tokio::join!(pc.endpoint.online(), phone.endpoint.online());
+        })
+        .await
+        .expect("private endpoints must reconnect to the same configured relay");
+        let reconnected = phone
+            .connect_by_reachability(&pc_id.to_string(), &pc.reachability())
+            .await
+            .unwrap();
+        let second = temp.path().join("after-restart.bin");
+        let resumed = reconnected
+            .download_with_receipt(&token, "fixture.bin", &second)
+            .await
+            .unwrap();
+        assert_eq!(resumed.size_bytes, fixture.len() as u64);
+        assert!(resumed.transport.observed_relay);
+        assert_eq!(std::fs::read(second).unwrap(), fixture);
         assert!(owner.lock().await.revoke(phone_id).unwrap());
-        assert!(session.list(&token).await.is_err());
+        assert!(reconnected.list(&token).await.is_err());
+        println!("PASS private relay outage, explicit network refresh and reconnect retain trusted identity");
         // A peer-supplied relay different from local configuration is never dialed.
         let forged = PeerReachability {
             relay_url: Some("https://other.example.test/".into()),
@@ -1398,6 +1470,139 @@ mod tests {
         serve.abort();
         server.shutdown().await.unwrap();
         println!("PASS actual private TLS relay: forced relay path, allowlist denial, exact bytes, app authorization and revoke");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "isolated real endpoint restart and changed port lab"]
+    async fn real_restart_updates_address_preserves_identity_and_permissions() {
+        // Sandboxed CI can expose only loopback; exercise a real changed UDP
+        // port there, or nonloopback private heartbeat hints where available.
+        let ip: std::net::IpAddr = crate::p2p::enumerate_lan_ipv4()
+            .first()
+            .map(|a| a.parse().unwrap())
+            .unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
+        let make_pc = || async {
+            let endpoint = Endpoint::builder(presets::Minimal)
+                .secret_key(SecretKey::from_bytes(&[51; 32]))
+                .alpns(vec![TRUSTED_ALPN.to_vec()])
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr(SocketAddr::new(ip, 0))
+                .unwrap()
+                .bind()
+                .await
+                .unwrap();
+            Arc::new(TrustedP2pNode {
+                endpoint,
+                allowed_relay: None,
+            })
+        };
+        let first_pc = make_pc().await;
+        let pc_id = first_pc.node_id();
+        let old_socket = first_pc.endpoint.bound_sockets()[0];
+        let phone = {
+            let endpoint = Endpoint::builder(presets::Minimal)
+                .secret_key(SecretKey::from_bytes(&[52; 32]))
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr(SocketAddr::new(ip, 0))
+                .unwrap()
+                .bind()
+                .await
+                .unwrap();
+            TrustedP2pNode {
+                endpoint,
+                allowed_relay: None,
+            }
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("share");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("hello.txt"), b"restart fixture").unwrap();
+        let registry = temp.path().join("registry.json");
+        let owner = Arc::new(Mutex::new(OwnerDeviceState::open(&registry).unwrap()));
+        let sandbox = Arc::new(RwLock::new(Some(SharedSandbox::new(&root).unwrap())));
+        let serving = tokio::spawn({
+            let pc = first_pc.clone();
+            let owner = owner.clone();
+            let sandbox = sandbox.clone();
+            async move { pc.serve(sandbox, owner).await }
+        });
+        let first_hints = PeerReachability {
+            wire: 1,
+            direct_addrs: vec![old_socket.to_string()],
+            relay_url: None,
+        };
+        let session = if ip.is_loopback() {
+            phone
+                .connect_by_id(&pc_id.to_string(), &first_hints.direct_addrs)
+                .await
+                .unwrap()
+        } else {
+            phone
+                .connect_by_reachability(&pc_id.to_string(), &first_hints)
+                .await
+                .unwrap()
+        };
+        let inv = owner.lock().await.issue_invite().unwrap();
+        let req = session.request_pair(&inv.code, "phone").await.unwrap();
+        owner
+            .lock()
+            .await
+            .approve(&req, DevicePermissions::READ_ONLY)
+            .unwrap();
+        let ClaimResult::Granted { token, .. } = session.claim(&req).await.unwrap() else {
+            panic!("claim failed")
+        };
+        assert_eq!(session.list(&token).await.unwrap().len(), 1);
+        first_pc.close().await;
+        serving.abort();
+        let _ = serving.await;
+        drop(first_pc);
+        assert!(session.list(&token).await.is_err());
+        // Reserve the old port so the restarted peer cannot unintentionally reuse it.
+        let _old_port = std::net::UdpSocket::bind(old_socket).unwrap();
+        let next_pc = make_pc().await;
+        assert_eq!(next_pc.node_id(), pc_id);
+        assert_ne!(next_pc.endpoint.bound_sockets()[0], old_socket);
+        let owner = Arc::new(Mutex::new(OwnerDeviceState::open(&registry).unwrap()));
+        let serving = tokio::spawn({
+            let pc = next_pc.clone();
+            let owner = owner.clone();
+            async move { pc.serve(sandbox, owner).await }
+        });
+        phone.network_changed().await;
+        let new_socket = next_pc.endpoint.bound_sockets()[0];
+        let current_hints = PeerReachability {
+            wire: 1,
+            direct_addrs: vec![new_socket.to_string()],
+            relay_url: None,
+        };
+        let reconnected = if ip.is_loopback() {
+            phone
+                .connect_by_id(&pc_id.to_string(), &current_hints.direct_addrs)
+                .await
+                .unwrap()
+        } else {
+            phone
+                .connect_by_reachability(&pc_id.to_string(), &current_hints)
+                .await
+                .unwrap()
+        };
+        let dest = temp.path().join("reconnected.txt");
+        let receipt = reconnected
+            .download_with_receipt(&token, "hello.txt", &dest)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"restart fixture");
+        assert!(receipt.transport.observed_direct);
+        assert!(!receipt.transport.observed_relay);
+        assert!(owner.lock().await.revoke(phone.node_id()).unwrap());
+        assert!(reconnected.list(&token).await.is_err());
+        next_pc.close().await;
+        phone.close().await;
+        serving.abort();
+        println!("PASS endpoint restart with new IP port, fresh private hint, stable identity and persisted grant");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
