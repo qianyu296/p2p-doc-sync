@@ -63,7 +63,23 @@ def install() -> None:
         attr("name"): "android.support.FILE_PROVIDER_PATHS",
         attr("resource"): "@xml/p2p_update_paths",
     })
-    # FileProvider authority is separate from the open_filex plugin's provider.
+    # Documents are exposed through a distinct, narrow provider; neither
+    # preview/resume caches nor APKs are ever in this provider's scope.
+    share_authority = "${applicationId}.shared-documents"
+    for e in application.findall("provider"):
+        if e.get(attr("authorities")) == share_authority:
+            application.remove(e)
+    share = ET.SubElement(application, "provider", {
+        attr("name"): "com.local.p2p_doc_sync_mobile.DocumentShareProvider",
+        attr("authorities"): share_authority,
+        attr("exported"): "false",
+        attr("grantUriPermissions"): "true",
+    })
+    ET.SubElement(share, "meta-data", {
+        attr("name"): "android.support.FILE_PROVIDER_PATHS",
+        attr("resource"): "@xml/p2p_document_share_paths",
+    })
+    # FileProvider authorities are separate from the open_filex plugin's provider.
     ET.indent(tree, space="    ")
     tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
     for src in OVERLAY.rglob("*"):
