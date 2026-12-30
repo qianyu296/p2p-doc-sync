@@ -56,6 +56,12 @@ enum Request {
         token: String,
         relative_path: String,
     },
+    ResumeDownload {
+        token: String,
+        relative_path: String,
+        offset: u64,
+        version: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -79,6 +85,12 @@ enum Response {
     FileData {
         size_bytes: u64,
     },
+    ResumeFileData {
+        size_bytes: u64,
+        offset: u64,
+        version: String,
+    },
+    ResumeRejected,
     FileComplete {
         sha256: String,
     },
@@ -863,86 +875,148 @@ async fn handle<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
                 error("shared directory not configured")
             }
         }
-        Request::Download {
-            token,
-            relative_path,
-        } => {
+        request @ (Request::Download { .. } | Request::ResumeDownload { .. }) => {
+            let (token, relative_path, resume) = match request {
+                Request::Download {
+                    token,
+                    relative_path,
+                } => (token, relative_path, None),
+                Request::ResumeDownload {
+                    token,
+                    relative_path,
+                    offset,
+                    version,
+                } => (token, relative_path, Some((offset, version))),
+                _ => unreachable!(),
+            };
             if let Err(response) =
                 check_file_auth(owner, peer, &token, FileOperation::Download).await
             {
                 response
             } else if let Some(sb) = sandbox.read().await.as_ref().cloned() {
-                let file = match tokio::task::spawn_blocking(move || sb.open_read(&relative_path))
-                    .await?
-                {
-                    Ok(file) => tokio::fs::File::from_std(file),
-                    Err(_) => {
-                        return write_frame(
-                            send,
-                            &error("file not found or forbidden"),
-                            RESPONSE_LIMIT,
-                        )
-                        .await;
-                    }
-                };
-                let metadata = file.metadata().await?;
-                if !metadata.is_file() {
-                    error("file not found or forbidden")
-                } else {
-                    let size = metadata.len();
-                    write_frame(
-                        send,
-                        &Response::FileData { size_bytes: size },
-                        RESPONSE_LIMIT,
-                    )
+                send_verified_p2p_file(send, owner, peer, &token, sb, relative_path, resume)
                     .await?;
-                    let mut file = file.take(size);
-                    // Revocation must also end an active transfer. Recheck each
-                    // bounded chunk; never keep a registry lock across I/O.
-                    let mut remaining = size;
-                    let mut hash = Sha256::new();
-                    let source_modified = metadata.modified().ok();
-                    let mut buffer = vec![0_u8; 64 * 1024];
-                    while remaining != 0 {
-                        if !owner.lock().await.registry.authorize(
-                            peer,
-                            &token,
-                            FileOperation::Download,
-                        ) {
-                            bail!("device authorization revoked");
-                        }
-                        let want = remaining.min(buffer.len() as u64) as usize;
-                        let n = timeout(Duration::from_secs(60), file.read(&mut buffer[..want]))
-                            .await??;
-                        if n == 0 {
-                            bail!("source file changed during transfer");
-                        }
-                        hash.update(&buffer[..n]);
-                        timeout(Duration::from_secs(60), send.write_all(&buffer[..n])).await??;
-                        remaining -= n as u64;
-                    }
-                    let after = file.get_ref().metadata().await?;
-                    if after.len() != size || source_modified != after.modified().ok() {
-                        bail!("source changed during transfer");
-                    }
-                    if !owner
-                        .lock()
-                        .await
-                        .registry
-                        .authorize(peer, &token, FileOperation::Download)
-                    {
-                        bail!("device authorization revoked");
-                    }
-                    let sha256 = crate::integrity::sha256_hex(&hash.finalize().into());
-                    write_frame(send, &Response::FileComplete { sha256 }, RESPONSE_LIMIT).await?;
-                    return Ok(());
-                }
+                return Ok(());
             } else {
                 error("shared directory not configured")
             }
         }
     };
     write_frame(send, &response, RESPONSE_LIMIT).await
+}
+
+/// Regular and resumable downloads share one authorization and hashing path.
+/// Resume rehashes the skipped prefix from the same open file; only the suffix
+/// is sent, and the full-content digest remains mandatory.
+async fn send_verified_p2p_file<S: AsyncWrite + Unpin>(
+    send: &mut S,
+    owner: &Arc<Mutex<OwnerDeviceState>>,
+    peer: NodeId,
+    token: &str,
+    sb: SharedSandbox,
+    relative_path: String,
+    resume: Option<(u64, Option<String>)>,
+) -> Result<()> {
+    let need_version = resume.is_some();
+    let path = relative_path.clone();
+    let opened = tokio::task::spawn_blocking(move || -> Result<_> {
+        let file = sb.open_read(&path)?;
+        let meta = file.metadata()?;
+        let version = if need_version {
+            Some(crate::integrity::file_snapshot_version(&path, &file)?)
+        } else {
+            None
+        };
+        Ok((file, meta, version))
+    })
+    .await?;
+    let (opened, metadata, version) = match opened {
+        Ok(opened) => opened,
+        Err(_) => {
+            return write_frame(send, &error("file not found or forbidden"), RESPONSE_LIMIT).await
+        }
+    };
+    if !metadata.is_file() {
+        return write_frame(send, &error("file not found or forbidden"), RESPONSE_LIMIT).await;
+    }
+    let size = metadata.len();
+    let offset = if let Some((offset, requested_version)) = resume {
+        let version = version.as_ref().expect("version for resume");
+        if offset > size || (offset > 0 && requested_version.as_deref() != Some(version.as_str())) {
+            return write_frame(send, &Response::ResumeRejected, RESPONSE_LIMIT).await;
+        }
+        write_frame(
+            send,
+            &Response::ResumeFileData {
+                size_bytes: size,
+                offset,
+                version: version.clone(),
+            },
+            RESPONSE_LIMIT,
+        )
+        .await?;
+        offset
+    } else {
+        write_frame(
+            send,
+            &Response::FileData { size_bytes: size },
+            RESPONSE_LIMIT,
+        )
+        .await?;
+        0
+    };
+    let mut file = tokio::fs::File::from_std(opened).take(size);
+    let mut hash = Sha256::new();
+    let mut prefix = offset;
+    let mut suffix = size - offset;
+    let source_modified = metadata.modified().ok();
+    let mut buffer = vec![0u8; 64 * 1024];
+    while prefix != 0 || suffix != 0 {
+        if !owner
+            .lock()
+            .await
+            .registry
+            .authorize(peer, token, FileOperation::Download)
+        {
+            bail!("device authorization revoked");
+        }
+        let skipped = prefix != 0;
+        let remaining = if skipped { &mut prefix } else { &mut suffix };
+        let want = (*remaining).min(buffer.len() as u64) as usize;
+        let n = timeout(Duration::from_secs(60), file.read(&mut buffer[..want])).await??;
+        if n == 0 {
+            bail!("source file changed during transfer");
+        }
+        hash.update(&buffer[..n]);
+        if !skipped {
+            timeout(Duration::from_secs(60), send.write_all(&buffer[..n])).await??;
+        }
+        *remaining -= n as u64;
+    }
+    let after = file.get_ref().metadata().await?;
+    if after.len() != size || source_modified != after.modified().ok() {
+        bail!("source changed during transfer");
+    }
+    if let Some(version) = version {
+        let file = file.into_inner().into_std().await;
+        let after_version = tokio::task::spawn_blocking(move || {
+            crate::integrity::file_snapshot_version(&relative_path, &file)
+        })
+        .await??;
+        if version != after_version {
+            bail!("source snapshot changed during transfer");
+        }
+    }
+    if !owner
+        .lock()
+        .await
+        .registry
+        .authorize(peer, token, FileOperation::Download)
+    {
+        bail!("device authorization revoked");
+    }
+    let sha256 = crate::integrity::sha256_hex(&hash.finalize().into());
+    write_frame(send, &Response::FileComplete { sha256 }, RESPONSE_LIMIT).await
 }
 
 fn error(message: &str) -> Response {
@@ -1362,6 +1436,192 @@ mod tests {
                 .0,
             Response::Error { .. }
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "actual QUIC resume wire protocol lab"]
+    async fn real_p2p_resume_only_suffix_and_version_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("share");
+        std::fs::create_dir(&root).unwrap();
+        let fixture: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(root.join("file.bin"), &fixture).unwrap();
+        std::fs::write(root.join("empty.bin"), b"").unwrap();
+        let sandbox = Arc::new(RwLock::new(Some(SharedSandbox::new(&root).unwrap())));
+        let owner = Arc::new(Mutex::new(
+            OwnerDeviceState::open(temp.path().join("registry.json")).unwrap(),
+        ));
+        let pc = Arc::new(TrustedP2pNode::bind_from_bytes(&[201u8; 32]).await.unwrap());
+        let addr = format!(
+            "127.0.0.1:{}",
+            pc.endpoint
+                .bound_sockets()
+                .iter()
+                .find(|a| a.is_ipv4())
+                .unwrap()
+                .port()
+        );
+        let task = tokio::spawn({
+            let pc = pc.clone();
+            let owner = owner.clone();
+            async move { pc.serve(sandbox, owner).await }
+        });
+        let phone = TrustedP2pNode::bind_from_bytes(&[202u8; 32]).await.unwrap();
+        let mut session = phone
+            .connect_by_id(&pc.node_id().to_string(), std::slice::from_ref(&addr))
+            .await
+            .unwrap();
+        let inv = owner.lock().await.issue_invite().unwrap();
+        let req = session.request_pair(&inv.code, "phone").await.unwrap();
+        owner
+            .lock()
+            .await
+            .approve(&req, DevicePermissions::READ_ONLY)
+            .unwrap();
+        let ClaimResult::Granted { token, .. } = session.claim(&req).await.unwrap() else {
+            panic!("pairing failed")
+        };
+        async fn request_resume(
+            session: &TrustedSession,
+            token: &str,
+            path: &str,
+            offset: u64,
+            version: Option<String>,
+        ) -> (Response, iroh::endpoint::RecvStream) {
+            let (mut send, mut recv) = session.conn.open_bi().await.unwrap();
+            write_frame(
+                &mut send,
+                &Request::ResumeDownload {
+                    token: token.into(),
+                    relative_path: path.into(),
+                    offset,
+                    version,
+                },
+                REQUEST_LIMIT,
+            )
+            .await
+            .unwrap();
+            send.finish().unwrap();
+            let response = read_frame(&mut recv, RESPONSE_LIMIT).await.unwrap();
+            (response, recv)
+        }
+        let (
+            Response::ResumeFileData {
+                size_bytes,
+                offset,
+                version,
+            },
+            mut recv,
+        ) = request_resume(&session, &token, "file.bin", 0, None).await
+        else {
+            panic!("initial resume header missing")
+        };
+        assert_eq!(size_bytes, fixture.len() as u64);
+        assert_eq!(offset, 0);
+        let mut prefix = vec![0u8; 65536];
+        recv.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(prefix, fixture[..65536]);
+        drop(recv);
+        session.conn.close(0u32.into(), b"interrupted");
+        phone.network_changed().await;
+        session = phone
+            .connect_by_id(&pc.node_id().to_string(), std::slice::from_ref(&addr))
+            .await
+            .unwrap();
+        let (
+            Response::ResumeFileData {
+                size_bytes,
+                offset,
+                version: current,
+            },
+            mut recv,
+        ) = request_resume(
+            &session,
+            &token,
+            "file.bin",
+            prefix.len() as u64,
+            Some(version.clone()),
+        )
+        .await
+        else {
+            panic!("resume header missing")
+        };
+        assert_eq!(offset, 65536);
+        assert_eq!(current, version);
+        let mut suffix = vec![0u8; (size_bytes - offset) as usize];
+        recv.read_exact(&mut suffix).await.unwrap();
+        assert_eq!(suffix, fixture[65536..]);
+        prefix.extend_from_slice(&suffix);
+        let Response::FileComplete { sha256 } =
+            read_frame(&mut recv, RESPONSE_LIMIT).await.unwrap()
+        else {
+            panic!("digest missing")
+        };
+        assert_eq!(
+            sha256,
+            crate::integrity::sha256_hex(&Sha256::digest(&prefix).into())
+        );
+        assert_eq!(prefix, fixture);
+        let (Response::ResumeFileData { offset, .. }, mut recv) = request_resume(
+            &session,
+            &token,
+            "file.bin",
+            size_bytes,
+            Some(version.clone()),
+        )
+        .await
+        else {
+            panic!("digest-only resume missing")
+        };
+        assert_eq!(offset, size_bytes);
+        assert!(matches!(
+            read_frame::<Response>(&mut recv, RESPONSE_LIMIT)
+                .await
+                .unwrap(),
+            Response::FileComplete { .. }
+        ));
+        assert!(matches!(
+            request_resume(
+                &session,
+                &token,
+                "file.bin",
+                size_bytes + 1,
+                Some(version.clone())
+            )
+            .await
+            .0,
+            Response::ResumeRejected
+        ));
+        let (Response::ResumeFileData { size_bytes: 0, .. }, mut recv) =
+            request_resume(&session, &token, "empty.bin", 0, None).await
+        else {
+            panic!("empty file header missing")
+        };
+        assert!(matches!(
+            read_frame::<Response>(&mut recv, RESPONSE_LIMIT)
+                .await
+                .unwrap(),
+            Response::FileComplete { .. }
+        ));
+        let stage = tempfile::NamedTempFile::new_in(&root).unwrap();
+        std::fs::write(stage.path(), vec![2u8; fixture.len()]).unwrap();
+        stage.persist(root.join("file.bin")).unwrap();
+        assert!(matches!(
+            request_resume(&session, &token, "file.bin", 65536, Some(version))
+                .await
+                .0,
+            Response::ResumeRejected
+        ));
+        assert!(owner.lock().await.revoke(phone.node_id()).unwrap());
+        assert!(matches!(
+            request_resume(&session, &token, "file.bin", 0, None)
+                .await
+                .0,
+            Response::Error { .. }
+        ));
+        phone.close().await;
+        pc.close().await;
+        task.abort();
     }
 
     #[tokio::test]
