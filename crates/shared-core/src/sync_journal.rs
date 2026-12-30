@@ -70,10 +70,19 @@ impl FileStamp {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 enum TaskState {
-    Pending { failures: u32, due_ms: u64 },
-    Complete { sha256: String },
+    Pending {
+        failures: u32,
+        due_ms: u64,
+    },
+    Complete {
+        sha256: String,
+    },
     Conflict,
-    Deferred { sha256: String },
+    Deferred {
+        sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        copy_path: Option<String>,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -105,6 +114,7 @@ pub struct QueueSummary {
 pub struct ConflictInfo {
     pub relative_path: String,
     pub action_id: String,
+    pub copy_path: Option<String>,
 }
 #[derive(Debug, Clone)]
 pub struct PendingTask {
@@ -139,6 +149,38 @@ fn valid_relative(path: &str) -> bool {
                     .any(|c| c.is_control() || c == '\\' || c == ':')
         })
 }
+/// Deterministic new server name for this conflict revision. No random retries
+/// that create duplicates, and never target the original path.
+pub fn conflict_copy_destination(path: &str, action_id: &str) -> Option<String> {
+    if !valid_relative(path) || !is_valid_sha256(action_id) {
+        return None;
+    }
+    let (parent, name) = path
+        .rsplit_once('/')
+        .map(|(a, b)| (format!("{a}/"), b))
+        .unwrap_or((String::new(), path));
+    let (stem, extension) = name
+        .rsplit_once('.')
+        .filter(|(a, b)| !a.is_empty() && !b.is_empty() && b.len() <= 32)
+        .map(|(a, b)| (a, format!(".{b}")))
+        .unwrap_or((name, String::new()));
+    let mut prefix = String::new();
+    for c in stem.chars() {
+        if prefix.len() + c.len_utf8() > 120 {
+            break;
+        }
+        prefix.push(c);
+    }
+    // Trim characters that are disallowed at the end of portable basenames.
+    let prefix = prefix.trim_end_matches([' ', '.']);
+    let prefix = if prefix.is_empty() { "file" } else { prefix };
+    let copy = format!(
+        "{parent}{prefix} (冲突副本-{}){extension}",
+        &action_id[..16]
+    );
+    (copy != path && valid_relative(&copy)).then_some(copy)
+}
+
 fn pending(stamp: FileStamp, now: u64) -> Entry {
     Entry {
         stamp,
@@ -175,7 +217,16 @@ fn validate(data: &JournalData, scope: &JournalScope) -> Result<()> {
         {
             bail!("invalid remote baseline digest");
         }
-        if let TaskState::Complete { sha256 } | TaskState::Deferred { sha256 } = &entry.status {
+        if let TaskState::Deferred {
+            copy_path: Some(copy),
+            ..
+        } = &entry.status
+        {
+            if !valid_relative(copy) || copy == path {
+                bail!("invalid deferred copy path");
+            }
+        }
+        if let TaskState::Complete { sha256 } | TaskState::Deferred { sha256, .. } = &entry.status {
             if !is_valid_sha256(sha256) {
                 bail!("invalid confirmed digest");
             }
@@ -255,7 +306,7 @@ impl SyncJournal {
             return None;
         }
         match &entry.status {
-            TaskState::Deferred { sha256 } => Some(sha256),
+            TaskState::Deferred { sha256, .. } => Some(sha256),
             _ => None,
         }
     }
@@ -488,9 +539,11 @@ impl SyncJournal {
             .filter(|(_, e)| matches!(e.status, TaskState::Conflict))
             .take(limit)
             .filter_map(|(path, e)| {
+                let action_id = self.conflict_action_id(path, e).ok()?;
                 Some(ConflictInfo {
                     relative_path: path.clone(),
-                    action_id: self.conflict_action_id(path, e).ok()?,
+                    copy_path: conflict_copy_destination(path, &action_id),
+                    action_id,
                 })
             })
             .collect()
@@ -518,6 +571,31 @@ impl SyncJournal {
         let mut next = self.data.clone();
         next.entries.get_mut(path).unwrap().status = TaskState::Deferred {
             sha256: local_sha256,
+            copy_path: None,
+        };
+        self.commit(next)?;
+        Ok(true)
+    }
+
+    pub fn defer_conflict_copy(
+        &mut self,
+        path: &str,
+        action_id: &str,
+        local_sha256: String,
+        destination: String,
+    ) -> Result<bool> {
+        if !is_valid_sha256(&local_sha256)
+            || conflict_copy_destination(path, action_id).as_deref() != Some(destination.as_str())
+        {
+            bail!("invalid conflict copy");
+        }
+        if self.conflict_stamp(path, action_id).is_none() {
+            return Ok(false);
+        }
+        let mut next = self.data.clone();
+        next.entries.get_mut(path).unwrap().status = TaskState::Deferred {
+            sha256: local_sha256,
+            copy_path: Some(destination),
         };
         self.commit(next)?;
         Ok(true)
@@ -677,6 +755,51 @@ mod tests {
         assert!(j.conflict_stamp("doc", &action.action_id).is_none());
         assert_eq!(j.last_confirmed_digest("doc"), Some(DIGEST));
         assert!(j.next_due(3000).is_some());
+    }
+
+    #[test]
+    fn copy_name_is_deterministic_new_and_bound_to_conflict_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = SyncJournal::open(dir.path(), scope("https://a.test"), 0).unwrap();
+        let p = "资料/报告.txt";
+        j.observe_edits(vec![(p.into(), stamp(1))], 0).unwrap();
+        let task = j.next_due(900).unwrap();
+        j.mark_conflict(&task).unwrap();
+        let a = j.conflicts(1).pop().unwrap();
+        let dest = a.copy_path.unwrap();
+        assert!(dest.starts_with("资料/报告 (冲突副本-") && dest.ends_with(".txt"));
+        assert_eq!(
+            conflict_copy_destination(p, &a.action_id).as_deref(),
+            Some(dest.as_str())
+        );
+        assert_ne!(dest, p);
+        assert!(j
+            .defer_conflict_copy(p, &a.action_id, DIGEST.into(), p.into())
+            .is_err());
+        assert!(j
+            .defer_conflict_copy(p, &a.action_id, DIGEST.into(), dest.clone())
+            .unwrap());
+        assert_eq!(j.summary().deferred, 1);
+        assert_eq!(j.summary().completed, 0);
+        assert_eq!(j.last_confirmed_digest(p), None);
+        assert!(!j
+            .defer_conflict_copy(p, &a.action_id, DIGEST.into(), dest.clone())
+            .unwrap());
+        drop(j);
+        let mut j = SyncJournal::open(dir.path(), scope("https://a.test"), 2000).unwrap();
+        j.retry_pending_now(2000).unwrap();
+        assert!(j.next_due(u64::MAX).is_none());
+        assert_eq!(j.deferred_digest(p, stamp(1)), Some(DIGEST));
+        assert!(
+            matches!(&j.data.entries[p].status,TaskState::Deferred{copy_path:Some(saved),..} if saved==&dest)
+        );
+        assert!(conflict_copy_destination("../x", &a.action_id).is_none());
+        assert!(
+            conflict_copy_destination(&format!("{}.pdf", "字".repeat(200)), &a.action_id)
+                .unwrap()
+                .len()
+                < 200
+        );
     }
 
     #[test]
