@@ -40,7 +40,7 @@ PeerStatus? selectOnlinePeer(List<PeerStatus> peers, LanQrPayload? paired) {
   return matching.length == 1 ? matching.single : null;
 }
 
-/// LAN hints, authenticated paired WAN node, then archive. Archive credentials
+/// Fresh exact-identity hints, short QR-only LAN fallback, then archive. Archive credentials
 /// are deliberately not an argument, so they can never leak into P2P.
 List<DownloadCandidate> planDownloadRoutes({
   required bool rustAvailable,
@@ -53,25 +53,48 @@ List<DownloadCandidate> planDownloadRoutes({
       paired.version == 2 &&
       paired.irohNodeId.isNotEmpty &&
       isValidAccessToken(paired.token)) {
+    // Fresh, authenticated heartbeat hints go first. Merge cached LAN
+    // addresses (within the wire cap) so iroh can select the actual path.
+    // Stale QR-only probing remains a short fallback, not a 10s tax.
+    final peer = selectOnlinePeer(onlinePeers, paired);
+    if (peer != null) {
+      final merged = <String>{...peer.directAddrs};
+      for (final address in paired.lanAddrs) {
+        final colon = address.lastIndexOf(':');
+        if (colon <= 0 || merged.length >= 16) continue;
+        final host = address
+            .substring(0, colon)
+            .replaceAll(RegExp(r'^\[|\]$'), '');
+        final ip = InternetAddress.tryParse(host);
+        final port = int.tryParse(address.substring(colon + 1));
+        if (ip != null &&
+            !ip.isLoopback &&
+            port != null &&
+            port > 0 &&
+            port <= 65535 &&
+            ip.address != '0.0.0.0' &&
+            ip.address != '::' &&
+            !ip.isMulticast) {
+          merged.add(address);
+        }
+      }
+      routes.add(
+        DownloadCandidate(
+          'WanP2p',
+          nodeId: peer.irohNodeId,
+          lanAddrs: List.unmodifiable(merged.take(16)),
+          relayUrl: peer.relayUrl,
+          useFreshHints: true,
+          token: paired.token,
+        ),
+      );
+    }
     if (paired.lanAddrs.isNotEmpty) {
       routes.add(
         DownloadCandidate(
           'LanDirect',
           nodeId: paired.irohNodeId,
-          lanAddrs: List.unmodifiable(paired.lanAddrs),
-          token: paired.token,
-        ),
-      );
-    }
-    final peer = selectOnlinePeer(onlinePeers, paired);
-    if (peer != null) {
-      routes.add(
-        DownloadCandidate(
-          'WanP2p',
-          nodeId: peer.irohNodeId,
-          lanAddrs: List.unmodifiable(peer.directAddrs),
-          relayUrl: peer.relayUrl,
-          useFreshHints: true,
+          lanAddrs: List.unmodifiable(paired.lanAddrs.take(16)),
           token: paired.token,
         ),
       );
