@@ -3,6 +3,8 @@
 Run: python3 crates/server/archive_auth_smoke.py /path/to/archive-server
 """
 import contextlib
+import http.client
+import urllib.parse
 import json
 import os
 import pathlib
@@ -102,6 +104,82 @@ def verify(executable: pathlib.Path) -> None:
             assert req("POST", "/api/files/upload?path=private.txt", writer["token"], fixture)[0] == 200
             assert req("GET", "/api/files/download/private.txt", reader["token"])[1] == fixture
             print("PASS authorized writer uploads; reader downloads exact data")
+
+            # Existing links cannot be followed, even before directory creation.
+            outside = base / "outside"; outside.mkdir()
+            (outside / "secret.txt").write_bytes(b"outside")
+            (archive / "jump").symlink_to(outside, target_is_directory=True)
+            (archive / "linked.txt").symlink_to(outside / "secret.txt")
+            os.link(outside / "secret.txt", archive / "hardlink.txt")
+            for forbidden in ["jump/secret.txt", "linked.txt", "hardlink.txt",
+                              "../security/archive-devices.json", "name:stream", "COM1.txt",
+                              ".p2p-stage-fake"]:
+                encoded = urllib.parse.quote(forbidden, safe="/")
+                assert req("GET", "/api/files/download/" + encoded, reader["token"])[0] in (400, 404)
+                assert req("POST", "/api/files/upload?" + urllib.parse.urlencode({"path":forbidden}),
+                           writer["token"], b"blocked")[0] == 400
+            assert req("POST", "/api/files/upload?path=jump/new/escape.txt", writer["token"], b"x")[0] == 400
+            assert not (outside / "new").exists()
+            assert (outside / "secret.txt").read_bytes() == b"outside"
+            files = json.loads(req("GET", "/api/files", reader["token"])[1])
+            assert {f["relative_path"] for f in files} == {"private.txt"}
+            assert req("DELETE", "/api/files/linked.txt", master)[0] == 404
+            print("PASS links, hardlinks, path aliases and traversal denied without outside writes")
+
+            def wait_for(predicate, message):
+                for _ in range(100):
+                    if predicate(): return
+                    time.sleep(.03)
+                raise AssertionError(message)
+
+            def start_partial(token, path, total=100):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+                conn.putrequest("POST", "/api/files/upload?" + urllib.parse.urlencode({"path":path}))
+                conn.putheader("Authorization", "Bearer " + token)
+                conn.putheader("Content-Length", str(total))
+                conn.endheaders()
+                conn.send(b"abc")
+                wait_for(lambda: any(archive.glob(".p2p-stage-*")), "no in-progress stage")
+                return conn
+
+            active = start_partial(writer["token"], "private.txt")
+            stage = next(archive.glob(".p2p-stage-*"))
+            assert req("POST", "/api/files/upload?path=other.txt", writer["token"], b"x")[0] == 503
+            assert req("DELETE", "/api/files/private.txt", master)[0] == 503
+            assert req("GET", "/api/files/download/" + stage.name, reader["token"])[0] == 404
+            assert stage.name.encode() not in req("GET", "/api/files", reader["token"])[1]
+            active.close()
+            wait_for(lambda: not list(archive.glob(".p2p-stage-*")), "orphan stage after disconnect")
+            assert (archive / "private.txt").read_bytes() == fixture
+            print("PASS conflicting writes rejected, stage hidden, disconnect preserves old file")
+
+            revoked = issue("temporary uploader", role_writer)
+            active = start_partial(revoked["token"], "revoked.txt", total=6)
+            assert req("DELETE", "/api/admin/devices/" + revoked["device"]["id"], master)[0] == 204
+            active.send(b"def")
+            assert active.getresponse().status == 403
+            active.close()
+            wait_for(lambda: not list(archive.glob(".p2p-stage-*")), "orphan after revoke")
+            assert not (archive / "revoked.txt").exists()
+            print("PASS revoked in-flight upload cannot commit")
+
+            # Sparse file simulates the 10 GiB quota without allocating gigabytes.
+            filler = archive / "filler.bin"
+            with filler.open("wb") as sparse:
+                sparse.truncate(10 * 1024**3 - len(fixture) - 2)
+            try:
+                assert req("POST", "/api/files/upload?path=private.txt", writer["token"], fixture + b"overflow")[0] == 507
+                assert (archive / "private.txt").read_bytes() == fixture
+                assert not list(archive.glob(".p2p-stage-*"))
+                assert req("POST", "/api/files/upload?path=private.txt", writer["token"], b"replacement")[0] == 200
+                assert (archive / "private.txt").read_bytes() == b"replacement"
+            finally:
+                filler.unlink()
+            assert req("POST", "/api/files/upload?path=private.txt", writer["token"], fixture)[0] == 200
+            print("PASS quota rejection leaves previous version intact; atomic replacement succeeds")
+
+            (archive / "jump").unlink(); (archive / "linked.txt").unlink(); (archive / "hardlink.txt").unlink()
+
 
             assert req("GET", "/api/files", reader["token"])[0] == 200
             assert req("POST", "/api/files/upload?path=forbidden.txt", reader["token"], b"x")[0] == 403
