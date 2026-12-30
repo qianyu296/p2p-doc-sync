@@ -25,6 +25,7 @@ class TransferFailure implements Exception {
         409 || 416 => TransferFailureKind.changed,
         429 || 503 => TransferFailureKind.busy,
         422 => TransferFailureKind.integrity,
+        507 => TransferFailureKind.storage,
         408 || 502 || 504 => TransferFailureKind.network,
         _ => TransferFailureKind.unavailable,
       });
@@ -55,6 +56,10 @@ class TransferFailure implements Exception {
     if (value.contains('already active') || value.contains('too many')) {
       return const TransferFailure(TransferFailureKind.busy);
     }
+    if (value.contains('mobile transfer limit') || value.contains('no space left') ||
+        value.contains('disk full') || value.contains('os error 28')) {
+      return const TransferFailure(TransferFailureKind.storage);
+    }
     if (value.contains('timeout') ||
         value.contains('timed out') ||
         value.contains('超时') ||
@@ -71,7 +76,7 @@ class TransferFailure implements Exception {
     TransferFailureKind.missing => '文件不存在或已移动',
     TransferFailureKind.integrity => '文件完整性校验失败，未保存损坏文件',
     TransferFailureKind.network => '网络连接中断或超时',
-    TransferFailureKind.storage => '本机文件无法写入，请检查可用空间',
+    TransferFailureKind.storage => '文件无法写入或超过单文件10 GiB上限，请检查可用空间',
     TransferFailureKind.changed => '源文件版本已变化，请刷新后重试',
     TransferFailureKind.busy => '文件或服务正忙，请稍后重试',
     TransferFailureKind.unavailable => '当前下载通道不可用',

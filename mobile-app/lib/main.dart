@@ -43,6 +43,13 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
+class _ActiveDownload {
+  final String title;
+  final String route;
+  final DownloadProgress? progress;
+  const _ActiveDownload(this.title,this.route,this.progress);
+}
+
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   int _tabIndex = 0;
   bool _resumingNetwork = false;
@@ -71,6 +78,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   List<PeerStatus> _onlinePeers = const [];
   PeerStatus? get _onlinePc => selectOnlinePeer(_onlinePeers, _pairedPc);
   final Set<String> _activeDownloads = {};
+  final Map<String,_ActiveDownload> _transferViews={};
+  String? _lastTransferError;
   bool _autoCleanup = false;
 
   LanQrPayload? _pairedPc;
@@ -411,9 +420,82 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  bool _startTrackedDownload(String key, String title) {
+    if(_activeDownloads.contains(key))return false;
+    if(_activeDownloads.length>=4){
+      _showSnack('最多同时下载四个文件，请等待现有任务完成');
+      return false;
+    }
+    setState((){
+      _activeDownloads.add(key);
+      _transferViews[key]=_ActiveDownload(title,'正在连接',null);
+      _lastTransferError=null;
+    });
+    return true;
+  }
+
+  void _trackDownload(String key,String title,String route,[DownloadProgress? progress]){
+    if(!mounted||!_activeDownloads.contains(key))return;
+    setState(()=>_transferViews[key]=_ActiveDownload(title,route,progress));
+  }
+
+  void _finishTrackedDownload(String key) {
+    _activeDownloads.remove(key);
+    _transferViews.remove(key);
+    if(mounted)setState((){});
+  }
+
+  void _recordDownloadError(Object error){
+    final message=safeDownloadError(error);
+    if(mounted)setState(()=>_lastTransferError=message);
+    _showSnack(message);
+  }
+
+  String _transferBytes(int bytes){
+    if(bytes<1024)return '$bytes B';
+    if(bytes<1024*1024)return '${(bytes/1024).toStringAsFixed(1)} KB';
+    return '${(bytes/(1024*1024)).toStringAsFixed(1)} MB';
+  }
+
+  Widget _buildTransfers(){
+    if(_transferViews.isEmpty && _lastTransferError==null)return const SizedBox.shrink();
+    return Material(
+      color:Theme.of(context).colorScheme.surfaceContainerLow,
+      child:ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * .32),
+        child:SingleChildScrollView(
+          padding:const EdgeInsets.fromLTRB(16,8,16,8),
+          child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+          if(_transferViews.isNotEmpty)Text('传输任务 ${_transferViews.length}/4',style:const TextStyle(fontWeight:FontWeight.w600)),
+          for(final item in _transferViews.values) Padding(
+            padding:const EdgeInsets.only(top:6),
+            child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+              Text('${item.title} · ${item.route}',maxLines:1,overflow:TextOverflow.ellipsis),
+              LinearProgressIndicator(value:item.progress==null?null:
+                item.progress!.phase==DownloadPhase.published?1.0:
+                item.progress!.totalBytes==0?null:
+                (item.progress!.writtenBytes/item.progress!.totalBytes).clamp(0.0,1.0).toDouble()),
+              if(item.progress!=null)Text(
+                '${switch(item.progress!.phase){DownloadPhase.receiving=>"已写入暂存",DownloadPhase.verifying=>"最终完整性校验中",DownloadPhase.published=>"校验完成"}} '
+                '${_transferBytes(item.progress!.writtenBytes)} / ${_transferBytes(item.progress!.totalBytes)}'
+                '${item.progress!.resumedBytes>0?" · 续传 "+_transferBytes(item.progress!.resumedBytes):""}',
+                style:Theme.of(context).textTheme.bodySmall,
+              ),
+            ]),
+          ),
+          if(_lastTransferError!=null)Row(children:[
+            Expanded(child:Text('传输未完成：$_lastTransferError',style:TextStyle(color:Theme.of(context).colorScheme.error))),
+            IconButton(onPressed:()=>setState(()=>_lastTransferError=null),icon:const Icon(Icons.close),tooltip:'关闭提示'),
+          ]),
+        ]),
+        ),
+      ),
+    );
+  }
+
   Future<void> _openCloudFile(FileEntry file) async {
     final key = 'cloud:${file.relativePath}';
-    if (!_activeDownloads.add(key)) return;
+    if (!_startTrackedDownload(key,file.fileName)) return;
 
     File? destination;
     var previewOpened = false;
@@ -438,7 +520,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         destPath: destPath,
         archive: api,
         p2pTransfer: RustBridge.p2pDownloadFile,
-        onAttempt: (route) => _showSnack('正在下载 (${_routeLabel(route)})...'),
+        p2pProgressTransfer: RustBridge.p2pDownloadFile,
+        onAttempt: (route) => _trackDownload(key,file.fileName,_routeLabel(route)),
+        onProgress: (route,p) => _trackDownload(key,file.fileName,_routeLabel(route),p),
       );
 
       if (!mounted) return;
@@ -454,9 +538,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ),
       );
     } catch (e) {
-      _showSnack(safeDownloadError(e));
+      _recordDownloadError(e);
     } finally {
-      _activeDownloads.remove(key);
+      _finishTrackedDownload(key);
       // Successful previews remain in the app cache for external file viewers.
       if (!previewOpened && destination != null) {
         try {
@@ -473,7 +557,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       case 'LanDirect':
         return '局域网地址优先 (P2P)';
       case 'WanP2p':
-        return '跨网 P2P';
+        return 'P2P（跨网地址候选）';
       default:
         return '服务器 10GB 存档';
     }
@@ -671,7 +755,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _openLanFile(FileEntry file) async {
     final pc = _pairedPc;
     final key = 'lan:${file.relativePath}';
-    if (pc == null || !_activeDownloads.add(key)) return;
+    if (pc == null || !_startTrackedDownload(key,file.fileName)) return;
     File? destination;
     var previewOpened = false;
     try {
@@ -687,7 +771,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         destPath: destPath,
         archive: null,
         p2pTransfer: RustBridge.p2pDownloadFile,
-        onAttempt: (route) => _showSnack('正在下载 (${_routeLabel(route)})...'),
+        p2pProgressTransfer: RustBridge.p2pDownloadFile,
+        onAttempt: (route) => _trackDownload(key,file.fileName,_routeLabel(route)),
+        onProgress: (route,p) => _trackDownload(key,file.fileName,_routeLabel(route),p),
       );
       if (!mounted) return;
       previewOpened = true;
@@ -702,9 +788,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ),
       );
     } catch (e) {
-      _showSnack(safeDownloadError(e));
+      _recordDownloadError(e);
     } finally {
-      _activeDownloads.remove(key);
+      _finishTrackedDownload(key);
       if (!previewOpened && destination != null) {
         try {
           await destination.parent.delete(recursive: true);
@@ -747,10 +833,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ),
         ],
       ),
-      body: IndexedStack(
-        index: _tabIndex,
-        children: [_buildCloudTab(), _buildLanTab(), _buildSettingsTab()],
-      ),
+      body: Column(children:[
+        _buildTransfers(),
+        Expanded(child:IndexedStack(
+          index: _tabIndex,
+          children: [_buildCloudTab(), _buildLanTab(), _buildSettingsTab()],
+        )),
+      ]),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tabIndex,
         onDestinationSelected: (idx) => setState(() => _tabIndex = idx),

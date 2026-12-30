@@ -62,6 +62,16 @@ typedef _DownloadFileDart = Pointer<Utf8> Function(
   Pointer<Utf8>,
 );
 
+typedef _NativeProgressC = Void Function(Uint64,Uint64,Uint64,Uint8);
+typedef _DownloadProgressFileC = Pointer<Utf8> Function(
+  Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,
+  Pointer<NativeFunction<_NativeProgressC>>,
+);
+typedef _DownloadProgressFileDart = Pointer<Utf8> Function(
+  Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,
+  Pointer<NativeFunction<_NativeProgressC>>,
+);
+
 typedef _UploadFileC = Pointer<Utf8> Function(
   Pointer<Utf8>,
   Pointer<Utf8>,
@@ -335,6 +345,7 @@ class RustBridge {
     required String token,
     required String relativePath,
     required String destPath,
+    void Function(DownloadProgress progress)? onProgress,
   }) async {
     // Named independently from HTTP archive partials; cache survives process
     // restart unless Android evicts app cache.
@@ -346,11 +357,43 @@ class RustBridge {
             'relay_url': relayUrl,
           })
         : jsonEncode(lanAddrs);
+    NativeCallable<_NativeProgressC>? listener;
+    if (onProgress != null) {
+      final observer = onProgress;
+      listener = NativeCallable<_NativeProgressC>.listener((int written,int size,int resumed,int phase) {
+        if (phase < 0 || phase >= DownloadPhase.values.length) return;
+        final p = DownloadProgress(written,size,resumed,DownloadPhase.values[phase]);
+        if (p.valid) {
+          try { observer(p); } catch (_) {}
+        }
+      });
+    }
+    try {
+      return await _downloadInWorker(nodeId, addrsJson, token, relativePath, destPath,
+        cachePath, listener?.nativeFunction.address ?? 0);
+    } finally {
+      // Native calls are synchronous in the worker isolate. Once it returns,
+      // Rust no longer holds the callback pointer.
+      listener?.close();
+    }
+  }
+
+  // Only sendable primitive values cross the isolate boundary, never the
+  // main-isolate NativeCallable or the widget's progress observer.
+  static Future<P2pTransferReceipt> _downloadInWorker(
+    String nodeId,String addrsJson,String token,String relativePath,String destPath,
+    String cachePath,int address,
+  ) {
     return Isolate.run(() {
       final lib = _openLibrary();
       final fn = lib.lookupFunction<_DownloadFileC, _DownloadFileDart>(
         'mobile_core_p2p_download_resumable',
       );
+      _DownloadProgressFileDart? progressFn;
+      if(address!=0){
+        try { progressFn=lib.lookupFunction<_DownloadProgressFileC,_DownloadProgressFileDart>('mobile_core_p2p_download_resumable_with_progress'); }
+        on ArgumentError { /* Older verified native ABI remains usable, without intermediate byte reports. */ }
+      }
       final nidPtr = nodeId.toNativeUtf8();
       final addrsPtr = addrsJson.toNativeUtf8();
       final tokPtr = token.toNativeUtf8();
@@ -360,7 +403,10 @@ class RustBridge {
       try {
         final res = _decodeAndFree(
           lib,
-          fn(nidPtr, addrsPtr, tokPtr, relPtr, destPtr, cachePtr),
+          progressFn==null
+              ? fn(nidPtr, addrsPtr, tokPtr, relPtr, destPtr, cachePtr)
+              : progressFn(nidPtr,addrsPtr,tokPtr,relPtr,destPtr,cachePtr,
+                  Pointer<NativeFunction<_NativeProgressC>>.fromAddress(address)),
         );
         if (res['ok'] == true) {
           final data = res['data'] as Map<String, dynamic>;

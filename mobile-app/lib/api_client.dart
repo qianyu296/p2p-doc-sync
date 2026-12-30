@@ -221,7 +221,17 @@ class ArchiveApiClient {
         .toList();
   }
 
-  Future<File> downloadFile(String relativePath, String destPath) async {
+  Future<File> downloadFile(String relativePath, String destPath) =>
+      downloadFileWithProgress(relativePath,destPath);
+
+  Future<File> downloadFileWithProgress(
+    String relativePath, String destPath, {
+    void Function(DownloadProgress progress)? onProgress,
+  }) async {
+    void report(int bytes,int total,int resumed,DownloadPhase phase) {
+      try { onProgress?.call(DownloadProgress(bytes,total,resumed,phase)); }
+      catch (_) { /* Progress observers cannot invalidate an otherwise safe download. */ }
+    }
     final authorization = _headers;
     final encodedPath = relativePath
         .split('/')
@@ -312,6 +322,10 @@ class ArchiveApiClient {
           final expectedSize = int.tryParse(
             resp.headers['x-p2p-file-size'] ?? '',
           );
+          if(expectedSize!=null && expectedSize>10*1024*1024*1024){
+            invalid=true;
+            throw const TransferFailure(TransferFailureKind.storage);
+          }
           final returnedOffset = int.tryParse(
             resp.headers['x-p2p-file-offset'] ?? '',
           );
@@ -354,6 +368,8 @@ class ArchiveApiClient {
           );
           output = handle;
           var received = offset;
+          final progressClock=Stopwatch()..start();
+          report(received,expectedSize,offset,received==expectedSize?DownloadPhase.verifying:DownloadPhase.receiving);
           final trailer = <int>[];
           // Resume may require the server to rehash a large prefix before
           // sending the first suffix byte. No network bytes are retransmitted.
@@ -372,6 +388,10 @@ class ArchiveApiClient {
               );
               await handle.writeFrom(chunk, 0, dataCount);
               received += dataCount;
+              if(received==expectedSize||progressClock.elapsedMilliseconds>=250){
+                report(received,expectedSize,offset,received==expectedSize?DownloadPhase.verifying:DownloadPhase.receiving);
+                progressClock.reset();
+              }
             }
             if (dataCount < chunk.length) {
               if (trailer.length + chunk.length - dataCount > 32) {
@@ -403,6 +423,7 @@ class ArchiveApiClient {
             throw const FormatException('存档文件 SHA-256 内容校验失败');
           }
           final published = await partial.rename(destination.path);
+          report(expectedSize,expectedSize,offset,DownloadPhase.published);
           try {
             await manifest.delete();
           } on FileSystemException {

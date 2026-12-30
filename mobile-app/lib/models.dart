@@ -315,6 +315,18 @@ class P2pPathObservation {
   }
 }
 
+enum DownloadPhase { receiving, verifying, published }
+
+/// Actual bytes written for this attempt. A temporary byte count does not
+/// imply integrity verification, and resets when the source snapshot changes.
+class DownloadProgress {
+  final int writtenBytes;
+  final int totalBytes;
+  final int resumedBytes;
+  final DownloadPhase phase;
+  const DownloadProgress(this.writtenBytes,this.totalBytes,this.resumedBytes,this.phase);
+  bool get valid=>writtenBytes>=0&&writtenBytes<=totalBytes&&resumedBytes>=0&&resumedBytes<=writtenBytes;
+}
 class P2pTransferReceipt {
   final int sizeBytes;
   final int resumedBytes;

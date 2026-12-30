@@ -115,6 +115,17 @@ typedef P2pTransfer = Future<P2pTransferReceipt> Function({
   required String destPath,
 });
 
+typedef P2pProgressTransfer = Future<P2pTransferReceipt> Function({
+  required String nodeId,
+  required List<String> lanAddrs,
+  String? relayUrl,
+  required bool useFreshHints,
+  required String token,
+  required String relativePath,
+  required String destPath,
+  required void Function(DownloadProgress progress) onProgress,
+});
+
 class DownloadReceipt {
   final String route;
   final int sizeBytes;
@@ -147,6 +158,8 @@ Future<DownloadReceipt> downloadWithFallback({
   required ArchiveApiClient? archive,
   required P2pTransfer p2pTransfer,
   void Function(String route)? onAttempt,
+  P2pProgressTransfer? p2pProgressTransfer,
+  void Function(String route, DownloadProgress progress)? onProgress,
 }) async {
   final destination = File(destPath);
   final failures = <String>[];
@@ -154,12 +167,29 @@ Future<DownloadReceipt> downloadWithFallback({
   final timer = Stopwatch()..start();
   for (final candidate in routes) {
     onAttempt?.call(candidate.route);
+    var acceptProgress=true;
+    void progress(DownloadProgress p) {
+      if(acceptProgress && p.valid) {
+        try{ onProgress?.call(candidate.route,p); }catch(_){}
+      }
+    }
     try {
       P2pTransferReceipt? transfer;
       if (candidate.nodeId == null) {
         if (archive == null) throw StateError('存档尚未配置');
-        await archive.downloadFile(file.relativePath, destPath);
+        if(onProgress==null) {
+          await archive.downloadFile(file.relativePath, destPath);
+        }else{
+          await archive.downloadFileWithProgress(file.relativePath,destPath,onProgress:progress);
+        }
       } else {
+        if(onProgress!=null && p2pProgressTransfer!=null) {
+          transfer = await p2pProgressTransfer(
+            nodeId:candidate.nodeId!, lanAddrs:candidate.lanAddrs,
+            relayUrl:candidate.relayUrl, useFreshHints:candidate.useFreshHints,
+            token:candidate.token,relativePath:file.relativePath,destPath:destPath,onProgress:progress,
+          );
+        }else{
         transfer = await p2pTransfer(
           nodeId: candidate.nodeId!,
           lanAddrs: candidate.lanAddrs,
@@ -169,15 +199,18 @@ Future<DownloadReceipt> downloadWithFallback({
           relativePath: file.relativePath,
           destPath: destPath,
         );
+        }
         if (transfer.sizeBytes < 0 ||
             !RegExp(r'^[0-9a-f]{64}$').hasMatch(transfer.sha256) ||
             await destination.length() != transfer.sizeBytes) {
           throw const TransferFailure(TransferFailureKind.integrity);
         }
       }
+      final size=await destination.length();
+      if(transfer!=null) progress(DownloadProgress(size,size,transfer.resumedBytes,DownloadPhase.published));
       return DownloadReceipt(
         route: candidate.route,
-        sizeBytes: await destination.length(),
+        sizeBytes: size,
         elapsedMs: timer.elapsedMilliseconds,
         failedRoutes: List.unmodifiable(failures),
         p2p: transfer,
@@ -188,7 +221,7 @@ Future<DownloadReceipt> downloadWithFallback({
       failures.add(candidate.route);
       reasons.add(classifyTransferFailure(error).kind);
       if (await destination.exists()) await destination.delete();
-    }
+    }finally{acceptProgress=false;}
   }
   throw DownloadAttemptsException(List.unmodifiable(reasons));
 }
