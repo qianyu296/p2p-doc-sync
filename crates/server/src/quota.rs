@@ -140,7 +140,8 @@ mod tests {
         std::fs::create_dir(&private).unwrap();
         let p = archive.join("expired.txt");
         std::fs::write(&p, b"old data").unwrap();
-        let f = std::fs::File::open(&p).unwrap();
+        // set_times requires a writable handle on Windows.
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
         f.set_times(
             std::fs::FileTimes::new()
                 .set_modified(SystemTime::now() - std::time::Duration::from_secs(7 * 86400)),
@@ -171,7 +172,10 @@ mod tests {
         let writes = std::sync::Arc::new(crate::writes::ArchiveWrites::default());
         let v = shared_core::integrity::file_snapshot_version("fresh.txt", &sb.open_read("fresh.txt").unwrap()).unwrap();
         history.capture(&sb, "fresh.txt", &v, "replace").unwrap();
-        let f = std::fs::File::open(archive.join("expired.txt")).unwrap();
+        let f = std::fs::File::options()
+            .write(true)
+            .open(archive.join("expired.txt"))
+            .unwrap();
         f.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now() - std::time::Duration::from_secs(7 * 86400))).unwrap();
         drop(f);
         assert!(cleanup_expired_files(&sb, &history, 3, &writes).unwrap_err().is::<crate::history::HistoryFull>());

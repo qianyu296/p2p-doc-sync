@@ -279,12 +279,14 @@ impl HistoryStore {
             bail!("history directory must be private and separate");
         }
         if !root.try_exists()? {
-            let mut builder = fs::DirBuilder::new();
+            let builder = fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let builder = {
                 use std::os::unix::fs::DirBuilderExt;
+                let mut builder = builder;
                 builder.mode(0o700);
-            }
+                builder
+            };
             builder.create(&root)?;
         }
         directory(&root)?;
