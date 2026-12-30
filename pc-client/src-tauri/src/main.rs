@@ -771,8 +771,7 @@ fn main() {
                         identity::identity_directory()?.join("trusted-devices.json"),
                     )?;
                     let relay = state_init.config.read().await.relay_url.clone();
-                    let node =
-                        TrustedP2pNode::bind_from_bytes_with_relay(&key, Some(&relay)).await?;
+                    let node = TrustedP2pNode::bind_desktop_from_bytes(&key, Some(&relay)).await?;
                     Ok::<_, anyhow::Error>((node, owner))
                 }
                 .await;
