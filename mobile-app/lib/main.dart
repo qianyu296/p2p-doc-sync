@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -40,8 +41,9 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   int _tabIndex = 0;
+  bool _resumingNetwork = false;
 
   final _serverUrlController = TextEditingController();
   final _tokenController = TextEditingController();
@@ -80,7 +82,36 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _initialize();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _archiveLoaded) {
+      unawaited(_onAppResumed());
+    }
+  }
+
+  Future<void> _onAppResumed() async {
+    if (!mounted || _resumingNetwork || _savingArchiveSettings) return;
+    _resumingNetwork = true;
+    try {
+      if (_pairedPc != null && _rustVersion != null) {
+        try {
+          await RustBridge.notifyNetworkChanged();
+        } catch (_) {
+          // Archive fallback and fresh address attempts remain available.
+        }
+      }
+      if (!mounted) return;
+      if (_configuredArchive != null) await _refreshCloud();
+      if (mounted && _tabIndex == 1 && _pairedPc != null) {
+        await _refreshLanFiles();
+      }
+    } finally {
+      _resumingNetwork = false;
+    }
   }
 
   Future<void> _initialize() async {
@@ -648,6 +679,7 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _serverUrlController.dispose();
     _tokenController.dispose();
     _relayController.dispose();

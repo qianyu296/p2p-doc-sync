@@ -166,6 +166,15 @@ class RustBridge {
     return null;
   }
 
+  static Future<void> notifyNetworkChanged() => Isolate.run(() {
+    final lib = _openLibrary();
+    final fn = lib.lookupFunction<_VersionC, _VersionDart>(
+      'mobile_core_network_changed',
+    );
+    final result = _decodeAndFree(lib, fn());
+    if (result['ok'] != true) throw StateError('P2P 网络刷新暂不可用');
+  });
+
   static LanQrPayload parseQr(String rawJson) {
     final lib = _openLibrary();
     final fn = lib.lookupFunction<_ParseQrC, _ParseQrDart>(
