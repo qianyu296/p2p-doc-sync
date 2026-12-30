@@ -43,6 +43,10 @@ jobs:
         run: cargo test --locked -p shared-core trusted_p2p::tests::real_corrupt_peer_cannot_publish_over_existing_destination -- --ignored --nocapture
       - name: Real endpoint restart using changed address and persisted authorization
         run: cargo test --locked -p shared-core trusted_p2p::tests::real_restart_updates_address_preserves_identity_and_permissions -- --ignored --nocapture
+      - name: Desktop restart preserves LAN port with collision fallback
+        run: cargo test --locked -p shared-core trusted_p2p::tests::real_desktop_stable_lan_port_and_collision_fallback -- --ignored --nocapture
+      - name: Actual QUIC 6500-file listing across bounded pages
+        run: cargo test --locked -p shared-core trusted_p2p::tests::real_large_directory_listing_multiple_frames -- --ignored --nocapture
       - name: Verify fail-closed relay deployment preflight
         run: python3 relay_config_check.py --self-test
       - name: Actual archive roles, verified upload and version-bound resume checks

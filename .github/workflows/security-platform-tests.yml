@@ -101,7 +101,7 @@ jobs:
           '@ | Set-Content (Join-Path $dir "Cargo.toml")
           cargo test --manifest-path (Join-Path $dir "Cargo.toml")
 
-      - name: Check full Windows desktop adapter types (no build artifacts)
+      - name: Check desktop adapter types after review (no build artifacts)
         run: cargo check --locked -p pc-client
 
   mobile-analysis:
