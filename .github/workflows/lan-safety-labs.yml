@@ -12,8 +12,8 @@ concurrency:
   group: lan-safety-labs-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  native-windows:
-    name: Actual Windows NTFS and DNS-SD allocation-only tests
+  native-windows-receive:
+    name: Actual Windows NTFS no-clobber safety lab
     runs-on: windows-latest
     timeout-minutes: 12
     steps:
@@ -21,5 +21,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Test isolated Windows NTFS handle boundaries
         run: cargo test --locked --manifest-path scripts/windows_receive_lab/Cargo.toml -- --nocapture --test-threads=1
+  native-windows-mdns:
+    name: Windows DNS-SD allocation-only and lifecycle
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: Test dormant Windows DNS-SD lifetime and allocation
         run: cargo test --locked --manifest-path experiments/win-mdns-native-prototype/Cargo.toml -- --nocapture --test-threads=1
