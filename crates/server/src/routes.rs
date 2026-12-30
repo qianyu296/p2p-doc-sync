@@ -20,7 +20,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use shared_core::failure_budget::FailureBudget;
-use shared_core::integrity::{is_valid_sha256, sha256_hex};
+use shared_core::integrity::{file_snapshot_version, is_valid_sha256, sha256_hex};
 use shared_core::{
     trusted_p2p::normalize_reachability, FileEntry, NodeId, PeerReachability, PeerStatus,
     QuotaStatus, SharedSandbox,
@@ -535,6 +535,7 @@ async fn download_file(
 struct VerifiedArchiveStream {
     file: tokio::fs::File,
     remaining: u64,
+    prefix_remaining: u64,
     size: u64,
     modified: Option<std::time::SystemTime>,
     hash: Sha256,
@@ -547,29 +548,51 @@ async fn download_verified_file(
     State(state): State<AppState>,
     Extension(session): Extension<SessionInfo>,
     AxumPath(path): AxumPath<String>,
+    headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     let permit = state
         .download_slots
         .clone()
         .try_acquire_owned()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let file = tokio::fs::File::from_std(
-        state
-            .sandbox
-            .open_read(&path)
-            .map_err(|_| StatusCode::NOT_FOUND)?,
-    );
+    let opened = state
+        .sandbox
+        .open_read(&path)
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let version =
+        file_snapshot_version(&path, &opened).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let file = tokio::fs::File::from_std(opened);
     let meta = file
         .metadata()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let size = meta.len();
-    let body_size = size
+    let offset = match headers.get("x-p2p-resume-offset") {
+        Some(value) => value
+            .to_str()
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or(StatusCode::BAD_REQUEST)?,
+        None => 0,
+    };
+    if offset > size {
+        return Err(StatusCode::RANGE_NOT_SATISFIABLE);
+    }
+    if offset > 0
+        && headers
+            .get("x-p2p-resume-version")
+            .and_then(|v| v.to_str().ok())
+            != Some(version.as_str())
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    let body_size = (size - offset)
         .checked_add(32)
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
     let initial = VerifiedArchiveStream {
         file,
-        remaining: size,
+        remaining: size - offset,
+        prefix_remaining: offset,
         size,
         modified: meta.modified().ok(),
         hash: Sha256::new(),
@@ -593,7 +616,56 @@ async fn download_verified_file(
                 None,
             ));
         }
+        // Rehash the skipped prefix from this same open snapshot. The client
+        // validates the complete hash of its durable prefix plus the suffix,
+        // so a same-metadata replacement still cannot publish mixed bytes.
+        while state.prefix_remaining > 0 {
+            if !state
+                .store
+                .read()
+                .await
+                .session_allows(&state.session, Access::Read)
+            {
+                return Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "download authorization revoked",
+                    )),
+                    None,
+                ));
+            }
+            let want = state.prefix_remaining.min(64 * 1024) as usize;
+            let mut prefix = vec![0u8; want];
+            match tokio::time::timeout(Duration::from_secs(30), state.file.read(&mut prefix)).await
+            {
+                Ok(Ok(count)) if count != 0 => {
+                    state.hash.update(&prefix[..count]);
+                    state.prefix_remaining -= count as u64;
+                }
+                Ok(Err(error)) => return Some((Err(error), None)),
+                _ => {
+                    return Some((
+                        Err(std::io::Error::other("archive prefix changed or stalled")),
+                        None,
+                    ))
+                }
+            }
+        }
         if state.remaining == 0 {
+            if !state
+                .store
+                .read()
+                .await
+                .session_allows(&state.session, Access::Read)
+            {
+                return Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "download authorization revoked",
+                    )),
+                    None,
+                ));
+            }
             let meta = match state.file.metadata().await {
                 Ok(meta) => meta,
                 Err(error) => return Some((Err(error), None)),
@@ -640,6 +712,8 @@ async fn download_verified_file(
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header("x-p2p-integrity", "sha256-trailer-v1")
         .header("x-p2p-file-size", size.to_string())
+        .header("x-p2p-file-offset", offset.to_string())
+        .header("x-p2p-version", version)
         .header(header::CONTENT_LENGTH, body_size)
         .body(Body::from_stream(stream))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
