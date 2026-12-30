@@ -131,6 +131,7 @@ async function init() {
     const cfg = await invoke("get_config");
     serverUrlInput.value = cfg.server_url || "";
     authTokenInput.value = "";
+    document.getElementById("relayUrl").value = cfg.relay_url || "";
     authTokenInput.placeholder = cfg.has_archive_token ? "管理员 Token 已安全保存（同地址可留空）" : "管理员 Token（不要发给手机）";
     sharedDirInput.value = cfg.shared_dir || "";
     autostartToggle.checked = !!cfg.autostart_enabled;
@@ -427,6 +428,34 @@ document.getElementById("issueArchiveBtn").addEventListener("click", async (even
   }
 });
 
+const relayStatus = document.getElementById("relayStatus");
+const relayUrlInput = document.getElementById("relayUrl");
+async function refreshRelayState() {
+  if (!invoke) return;
+  try {
+    const state = await invoke("get_relay_state");
+    if ((state.active_url || "") !== state.saved_url) {
+      relayStatus.textContent = "中继配置已保存；请从系统托盘退出并重新打开软件后生效";
+    } else if (!state.active_url) {
+      relayStatus.textContent = "中继已关闭，仅尝试直接连接与自有存档回退";
+    } else {
+      relayStatus.textContent = state.online ? "自建中继已连接" : "自建中继尚未连接，请检查服务器、证书与设备白名单";
+    }
+    document.getElementById("localNodeId").textContent = state.node_id ? `本机公钥 ID（中继白名单）: ${state.node_id}` : "正在初始化设备身份";
+  } catch (err) { relayStatus.textContent = `中继状态不可用：${err}`; }
+}
+document.getElementById("refreshRelayBtn").addEventListener("click", refreshRelayState);
+document.getElementById("saveRelayBtn").addEventListener("click", async (event) => {
+  if (!invoke) return;
+  event.target.disabled = true;
+  try {
+    relayUrlInput.value = await invoke("save_relay_settings", { relayUrl: relayUrlInput.value.trim() });
+    await refreshRelayState();
+  } catch (err) { relayStatus.textContent = `保存失败：${err}`; }
+  finally { event.target.disabled = false; }
+});
+
 init();
+refreshRelayState();
 refreshTrustedDevices();
 setInterval(refreshTrustedDevices, 2000);
