@@ -7,6 +7,7 @@ const path=require('node:path');
  await page.route("**/*",route=>{const url=route.request().url();return url.startsWith("file://")||url.startsWith("data:")?route.continue():route.abort()});
  const errors=[];page.on('pageerror',e=>errors.push(e.message));
  await page.goto('file://'+path.resolve('M4_UI_PROTOTYPE.html'));
+ await page.evaluate(async()=>{await document.fonts.load('14px "DocSync Prototype CJK"','文件');await document.fonts.ready;});
  const desk=page.locator('#desktop'),phone=page.locator('#phone');
  await desk.getByRole('heading',{name:'概览',exact:true}).waitFor();
  await phone.getByRole('heading',{name:'文件',exact:true}).first().waitFor();
