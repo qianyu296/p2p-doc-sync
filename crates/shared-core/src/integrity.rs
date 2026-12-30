@@ -9,6 +9,11 @@ pub fn sha256_hex(digest: &[u8; 32]) -> String {
     text
 }
 
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    sha256_hex(&Sha256::digest(bytes).into())
+}
+
 pub fn is_valid_sha256(text: &str) -> bool {
     text.len() == 64
         && text
