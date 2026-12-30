@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api_client.dart';
 import 'download_service.dart';
+import 'history_page.dart';
 import 'transfer_failure.dart';
 import 'models.dart';
 import 'preview_page.dart';
@@ -369,14 +370,36 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _openHistory() async {
+    final api=_verifiedArchive;
+    if(api==null || _archiveSession?.canHistoryRead!=true) return;
+    await Navigator.push<void>(context,MaterialPageRoute<void>(builder:(_)=>ArchiveHistoryScreen(
+      api:api,
+      isCurrent:()=>mounted && identical(_verifiedArchive,api) && _archiveSession?.canHistoryRead==true,
+      canRestore:()=>mounted && identical(_verifiedArchive,api) && _archiveSession?.canHistoryRestore==true,
+    )));
+    if(mounted) await _refreshCloud();
+  }
+
   Future<void> _deleteCloudFile(FileEntry file) async {
     if (_archiveSession?.canDelete != true) {
       _showSnack('此设备没有删除存档权限');
       return;
     }
+    final api=_verifiedArchive;
+    if(api==null) return;
+    final confirm=await showDialog<bool>(context:context,builder:(dialogContext)=>AlertDialog(
+      title:const Text('移入服务器回收站？'),
+      content:Text('${file.relativePath}\n原电脑文件不会删除。已存档旧版本由管理员或获准恢复历史的设备恢复。'),
+      actions:[
+        TextButton(onPressed:()=>Navigator.pop(dialogContext,false),child:const Text('取消')),
+        FilledButton(onPressed:()=>Navigator.pop(dialogContext,true),child:const Text('确认删除存档')),
+      ],
+    ));
+    if(!mounted || confirm!=true || !identical(_verifiedArchive,api) || _archiveSession?.canDelete!=true)return;
     try {
       final generation = _cloudGeneration;
-      final updated = await _api.deleteFile(file.relativePath);
+      final updated = await api.deleteFile(file.relativePath);
       if (!mounted || generation != _cloudGeneration) return;
       setState(() {
         _quota = updated;
@@ -810,6 +833,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               ),
             ),
           ),
+          if (_archiveSession?.canHistoryRead == true)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: OutlinedButton.icon(
+                onPressed: _openHistory,
+                icon: const Icon(Icons.history),
+                label: const Text('历史版本与回收站'),
+              ),
+            ),
           if (_cloudError != null)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 12),

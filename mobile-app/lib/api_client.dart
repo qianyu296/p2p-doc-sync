@@ -53,6 +53,13 @@ class _DigestResult implements Sink<Digest> {
   void close() {}
 }
 
+class HistoryRequestFailure implements Exception {
+  final String message;
+  const HistoryRequestFailure(this.message);
+  @override
+  String toString()=>message;
+}
+
 class ArchiveApiClient {
   final String baseUrl;
   final String authToken;
@@ -80,6 +87,7 @@ class ArchiveApiClient {
     String path, {
     String? body,
     Duration timeout = const Duration(seconds: 8),
+    int? maxResponseBytes,
   }) async {
     final request = http.Request(method, Uri.parse('$baseUrl$path'))
       ..followRedirects = false
@@ -91,7 +99,21 @@ class ArchiveApiClient {
     final client = http.Client();
     try {
       final response = await client.send(request).timeout(timeout);
-      return await http.Response.fromStream(response).timeout(timeout);
+      if(maxResponseBytes==null) {
+        return await http.Response.fromStream(response).timeout(timeout);
+      }
+      final declared=response.contentLength;
+      if(declared!=null && declared>maxResponseBytes) {
+        throw const HistoryRequestFailure('历史响应过大');
+      }
+      final bytes=<int>[];
+      await for(final chunk in response.stream.timeout(timeout)) {
+        if(bytes.length+chunk.length>maxResponseBytes) {
+          throw const HistoryRequestFailure('历史响应过大');
+        }
+        bytes.addAll(chunk);
+      }
+      return http.Response.bytes(bytes,response.statusCode,headers:response.headers);
     } finally {
       client.close();
     }
@@ -105,6 +127,54 @@ class ArchiveApiClient {
     return ArchiveSession.fromJson(
       jsonDecode(response.body) as Map<String, dynamic>,
     );
+  }
+
+  void _checkHistoryResponse(http.Response response) {
+    if(response.statusCode==200) return;
+    final message=switch(response.statusCode) {
+      401 || 403 => '没有历史访问权限或设备授权已撤销',
+      404 => '历史版本不存在或服务器尚未支持此功能',
+      409 => '远端文件已变化，请重新预览',
+      507 => '存档或历史空间不足，原文件保持不变',
+      429 || 503 => '服务器正在处理其他任务，请稍后重试',
+      _ => '历史操作未确认，请刷新查看状态',
+    };
+    throw HistoryRequestFailure(message);
+  }
+
+  Future<ArchiveHistoryPage> listHistory({String? after,String? relativePath}) async {
+    if(after!=null&&!isArchiveVersionId(after)) {
+      throw const FormatException('历史分页游标无效');
+    }
+    if(relativePath!=null&&(relativePath.isEmpty||relativePath.length>4096)) {
+      throw const FormatException('历史路径无效');
+    }
+    final query=Uri(queryParameters:{'limit':'30',if(after!=null)'after':after,
+      if(relativePath!=null)'path':relativePath}).query;
+    final response=await _request('GET','/api/history?$query',
+      timeout:const Duration(seconds:30),maxResponseBytes:2*1024*1024);
+    _checkHistoryResponse(response);
+    return ArchiveHistoryPage.fromJson(jsonDecode(response.body) as Map<String,dynamic>);
+  }
+
+  Future<ArchiveRestorePreview> previewHistory(String id) async {
+    if(!isArchiveVersionId(id)) throw const FormatException('无效历史版本');
+    final response=await _request('GET','/api/history/$id/preview',
+      timeout:const Duration(seconds:30),maxResponseBytes:64*1024);
+    _checkHistoryResponse(response);
+    final preview=ArchiveRestorePreview.fromJson(jsonDecode(response.body) as Map<String,dynamic>);
+    if(preview.version.id!=id) throw const FormatException('历史预览与所选版本不一致');
+    return preview;
+  }
+
+  Future<QuotaStatus> restoreHistory(ArchiveRestorePreview preview) async {
+    final id=preview.version.id;
+    if(!isArchiveVersionId(id)) throw const FormatException('无效历史版本');
+    final response=await _request('POST','/api/history/$id/restore',
+      body:jsonEncode({'expected_current':preview.expectedCurrent}),
+      timeout:const Duration(minutes:10),maxResponseBytes:64*1024);
+    _checkHistoryResponse(response);
+    return QuotaStatus.fromJson(jsonDecode(response.body) as Map<String,dynamic>);
   }
 
   Future<QuotaStatus> getQuota() async {

@@ -166,6 +166,8 @@ class ArchiveSession {
   final bool canRead;
   final bool canUpload;
   final bool canDelete;
+  final bool canHistoryRead;
+  final bool canHistoryRestore;
 
   const ArchiveSession({
     required this.admin,
@@ -173,6 +175,8 @@ class ArchiveSession {
     required this.canRead,
     required this.canUpload,
     required this.canDelete,
+    this.canHistoryRead = false,
+    this.canHistoryRestore = false,
   });
 
   factory ArchiveSession.fromJson(Map<String, dynamic> json) {
@@ -183,11 +187,95 @@ class ArchiveSession {
       canRead: permissions['read'] as bool,
       canUpload: permissions['upload'] as bool,
       canDelete: permissions['delete'] as bool,
+      canHistoryRead: permissions['history_read'] == true && permissions['read'] == true,
+      canHistoryRestore: permissions['history_restore'] == true &&
+          permissions['history_read'] == true &&
+          permissions['read'] == true && permissions['upload'] == true,
     );
   }
 
   bool get mobileAllowed =>
       !admin && deviceId != null && deviceId!.isNotEmpty && canRead;
+}
+
+bool isArchiveVersionId(Object? value) =>
+    value is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(value);
+
+class ArchiveHistoryVersion {
+  final String id;
+  final String relativePath;
+  final int sizeBytes;
+  final int savedAtSeconds;
+  final String reason;
+  const ArchiveHistoryVersion({
+    required this.id, required this.relativePath, required this.sizeBytes,
+    required this.savedAtSeconds, required this.reason,
+  });
+  factory ArchiveHistoryVersion.fromJson(Map<String, dynamic> json) {
+    final id = json['id'];
+    final path = json['relative_path'];
+    final size = json['size_bytes'];
+    final saved = json['saved_at'];
+    final reason = json['reason'];
+    const reasons = ['delete','cleanup','replace','restore'];
+    if (!isArchiveVersionId(id) || path is! String || path.isEmpty ||
+        path.length > 4096 || size is! int || size < 0 ||
+        saved is! int || saved < 0 || saved > 253402300799 ||
+        reason is! String || !reasons.contains(reason) ||
+        !isArchiveVersionId(json['sha256'])) {
+      throw const FormatException('历史版本响应格式无效');
+    }
+    return ArchiveHistoryVersion(id:id as String, relativePath:path, sizeBytes:size,
+      savedAtSeconds:saved, reason:reason);
+  }
+}
+
+class ArchiveHistoryPage {
+  final List<ArchiveHistoryVersion> versions;
+  final String? nextAfter;
+  final int usedBytes;
+  final int limitBytes;
+  final int totalRecords;
+  const ArchiveHistoryPage(this.versions,this.nextAfter,this.usedBytes,this.limitBytes,this.totalRecords);
+  factory ArchiveHistoryPage.fromJson(Map<String, dynamic> json) {
+    final entries=json['versions'];
+    final after=json['next_after'];
+    final used=json['history_used_bytes'];
+    final limit=json['history_limit_bytes'];
+    final count=json['total_records'];
+    if (entries is! List || entries.length>30 ||
+        (after!=null && !isArchiveVersionId(after)) ||
+        used is! int || used<0 || limit is! int || limit<=0 ||
+        count is! int || count<0 || count>10000) {
+      throw const FormatException('历史分页格式无效');
+    }
+    return ArchiveHistoryPage(entries.map((e)=>ArchiveHistoryVersion.fromJson(e as Map<String,dynamic>)).toList(),
+      after as String?,used,limit,count);
+  }
+}
+
+class ArchiveRestorePreview {
+  final ArchiveHistoryVersion version;
+  final String? currentVersion;
+  final int currentSizeBytes;
+  const ArchiveRestorePreview(this.version,this.currentVersion,this.currentSizeBytes);
+  bool get targetExists=>currentVersion!=null;
+  Map<String,dynamic> get expectedCurrent => currentVersion == null
+      ? {'state':'absent'} : {'state':'present','version':currentVersion};
+  factory ArchiveRestorePreview.fromJson(Map<String,dynamic> json) {
+    final current=json['current'] as Map<String,dynamic>;
+    final state=current['state'];
+    final version=current['version'];
+    final size=json['current_size_bytes'];
+    if (size is! int || size<0 ||
+        (state=='absent' && (version!=null||size!=0)) ||
+        (state=='present' && !isArchiveVersionId(version)) ||
+        (state!='absent'&&state!='present')) {
+      throw const FormatException('恢复预览格式无效');
+    }
+    return ArchiveRestorePreview(ArchiveHistoryVersion.fromJson(json['version'] as Map<String,dynamic>),
+      version as String?,size);
+  }
 }
 
 /// Samples of the real transport selected by the Rust QUIC connection.
