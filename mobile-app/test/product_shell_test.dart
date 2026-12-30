@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -50,6 +51,66 @@ void main() {
     expect(find.text('服务器地址'), findsOneWidget);
     expect(find.text('独立设备访问凭据'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('actual My diagnostic supports safe copy and failure fallback', (tester) async {
+    SharedPreferences.setMockInitialValues({'private_relay_url':'https://secret-relay.invalid'});
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    String? copied;
+    var failCopy = false;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        if (failCopy) throw PlatformException(code: 'clipboard-denied');
+        copied = (call.arguments as Map)['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    await tester.pumpWidget(const P2pDocSyncApp());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('我的').last);
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(find.byKey(const ValueKey('open-diagnostic')), 160,
+      scrollable: find.descendant(of: find.byKey(const ValueKey('my-settings')), matching: find.byType(Scrollable)).first);
+    await tester.tap(find.byKey(const ValueKey('open-diagnostic')));
+    await tester.pumpAndSettle();
+    final snapshot = tester.widget<SelectableText>(find.byKey(const ValueKey('diagnostic-text'))).data!;
+    expect(snapshot, contains('尚未配对'));
+    expect(snapshot, contains('存档授权：未配置'));
+    expect(snapshot, contains('尚未生效'));
+    expect(snapshot, isNot(contains('secret-relay.invalid')));
+    expect(copied, isNull);
+    await tester.tap(find.text('复制脱敏诊断'));
+    await tester.pumpAndSettle();
+    expect(copied, snapshot);
+    expect(find.text('已复制脱敏诊断。'), findsOneWidget);
+    failCopy = true;
+    await tester.tap(find.text('复制脱敏诊断'));
+    await tester.pumpAndSettle();
+    expect(find.text('自动复制不可用，请长按诊断文字手动复制。'), findsOneWidget);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  test('diagnostic state distinguishes configured from verified and invalidates quota', () {
+    String snapshot({required bool verified, required bool failed}) => formatMobileDiagnostic(
+      loaded:true, coreReady:true, paired:true, pcRead:true, pcLoading:false, pcFailed:false,
+      archiveConfigured:true, archiveVerified:verified, archiveLoading:false, archiveFailed:failed,
+      historyRead:true, historyRestore:true, quotaKnown:true, quotaFull:true, quotaWarning:true,
+      relayConfigured:true, relayRestartNeeded:false, activeTransfers:2, completedTransfers:3, transferFailed:false);
+    final ready = snapshot(verified:true, failed:false);
+    expect(ready, contains('最近验证通过（独立授权）'));
+    expect(ready, contains('存档空间：已满'));
+    expect(ready, contains('已配置，未证明中继连通'));
+    final failed = snapshot(verified:false, failed:true);
+    expect(failed, contains('存档授权：最近验证失败'));
+    expect(failed, contains('存档空间：未验证'));
+    expect(failed, contains('历史恢复：未确认'));
   });
 
   testWidgets('failed transfer notice offers explicit recovery and dismiss', (tester) async {
