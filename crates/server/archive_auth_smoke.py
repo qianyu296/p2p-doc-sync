@@ -199,6 +199,26 @@ def verify(executable: pathlib.Path) -> None:
                        {"label": "attack", "permissions": role_writer})[0] == 403
             print("PASS non-admin cannot change settings, spoof heartbeat or issue credentials")
 
+            pc_id = "d54207da194977dcf46adbfec2bc2e75b52d5a8a42184fedfdc00024f0e3e8da"
+            heartbeat = {"device_id":"test PC", "iroh_node_id":pc_id,
+                         "reachability":{"wire":1,"direct_addrs":["192.168.1.5:4321","192.168.1.5:4321"],
+                                         "relay_url":"https://relay.example.test"}}
+            assert req("POST","/api/peers/heartbeat",master,heartbeat)[0] == 200
+            peers=json.loads(req("GET","/api/peers",reader["token"])[1])
+            assert len(peers)==1 and peers[0]["iroh_node_id"]==pc_id and peers[0]["online"]
+            assert peers[0]["reachability"] == {"wire":1,"direct_addrs":["192.168.1.5:4321"],
+                                                 "relay_url":"https://relay.example.test/"}
+            assert req("GET","/api/peers")[0] == 401
+            for bad in [
+                {"wire":1,"direct_addrs":["127.0.0.1:4321"],"relay_url":None},
+                {"wire":2,"direct_addrs":[],"relay_url":None},
+                {"wire":1,"direct_addrs":[],"relay_url":"http://relay.example.test"},
+                {"wire":1,"direct_addrs":["192.168.1.5:4321"]*17,"relay_url":None}
+            ]:
+                assert req("POST","/api/peers/heartbeat",master,{**heartbeat,"reachability":bad})[0] == 400
+            print("PASS private reachability metadata authorized, bounded, normalized and identity-bound")
+
+
             registry = (state / "archive-devices.json").read_text()
             assert master not in registry and reader["token"] not in registry and writer["token"] not in registry
             assert not (archive / "archive-devices.json").exists()
