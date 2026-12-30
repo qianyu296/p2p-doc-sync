@@ -1,3 +1,13 @@
+let desktopVisible = true;
+const shouldPoll = () => desktopVisible && !document.hidden;
+function guardedPoll(fn) {
+  let pending = false;
+  return async () => {
+    if (!shouldPoll() || pending) return;
+    pending = true;
+    try { await fn(); } finally { pending = false; }
+  };
+}
 const invoke = window.__TAURI__?.core?.invoke;
 const listen = window.__TAURI__?.event?.listen;
 
@@ -128,6 +138,7 @@ async function refreshServerFiles() {
 async function init() {
   if (!invoke) return;
   try {
+    desktopVisible = await invoke("desktop_window_visible");
     const cfg = await invoke("get_config");
     serverUrlInput.value = cfg.server_url || "";
     authTokenInput.value = "";
@@ -150,6 +161,12 @@ async function init() {
   }
 
   if (listen) {
+    await listen("desktop-visibility", (event) => {
+      desktopVisible = !!event.payload;
+      if (desktopVisible) {
+        pollQueue(); pollDevices(); refreshFileList(); refreshServerFiles();
+      }
+    });
     await listen("sync-status", (event) => {
       const { state, message, quota } = event.payload;
       syncLog.textContent = `同步状态: ${message}`;
@@ -157,7 +174,7 @@ async function init() {
       if (quota) {
         renderQuota(quota);
       }
-      if (state === "synced") {
+      if (state === "synced" && shouldPoll()) {
         refreshFileList();
         refreshServerFiles();
       }
@@ -484,9 +501,13 @@ document.getElementById("retryPendingBtn").addEventListener("click", async () =>
   catch (err) { syncLog.textContent = `重试失败: ${err}`; }
 });
 
-init();
-refreshRelayState();
-refreshSyncQueue();
-setInterval(refreshSyncQueue, 3000);
-refreshTrustedDevices();
-setInterval(refreshTrustedDevices, 2000);
+const pollQueue = guardedPoll(refreshSyncQueue);
+const pollDevices = guardedPoll(refreshTrustedDevices);
+document.addEventListener("visibilitychange", () => {
+  if (shouldPoll()) { pollQueue(); pollDevices(); }
+});
+init().then(() => {
+  if (shouldPoll()) { refreshRelayState(); pollQueue(); pollDevices(); }
+});
+setInterval(pollQueue, 3000);
+setInterval(pollDevices, 2000);
