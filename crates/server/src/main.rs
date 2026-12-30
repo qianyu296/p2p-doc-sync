@@ -2,6 +2,7 @@ mod auth;
 mod config;
 mod quota;
 mod routes;
+mod writes;
 
 use config::ServerConfig;
 use quota::cleanup_expired_files;
@@ -53,10 +54,11 @@ async fn main() -> anyhow::Result<()> {
         auth_backoff_slots: Arc::new(Semaphore::new(16)),
         request_slots: Arc::new(Semaphore::new(32)),
         download_slots: Arc::new(Semaphore::new(16)),
-        write_guard: Arc::new(Mutex::new(())),
+        writes: Arc::new(writes::ArchiveWrites::default()),
+        upload_slots: Arc::new(Semaphore::new(8)),
     };
 
-    let write_guard = state.write_guard.clone();
+    let writes = state.writes.clone();
     // Background task: periodically clean up files with mtime > 3 days when enabled.
     tokio::spawn(async move {
         let mut ticker = interval(Duration::from_secs(3600));
@@ -64,13 +66,15 @@ async fn main() -> anyhow::Result<()> {
             ticker.tick().await;
             let cfg = shared_config.read().await;
             if cfg.auto_cleanup_enabled {
-                let Ok(_guard) = write_guard.try_lock() else {
+                let Ok(guard) = writes.commit.clone().try_lock_owned() else {
                     continue;
                 };
                 let sb = sandbox.clone();
                 let retention = cfg.retention_days;
+                let manager = writes.clone();
                 match tokio::task::spawn_blocking(move || {
-                    cleanup_expired_files(sb.root(), retention)
+                    let _guard = guard;
+                    cleanup_expired_files(&sb, retention, |path| manager.path_active(path))
                 })
                 .await
                 {

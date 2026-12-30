@@ -3,7 +3,8 @@ use crate::auth::{
     SessionInfo,
 };
 use crate::config::{persist_cleanup_settings, CleanupSettings, ServerConfig};
-use crate::quota::quota_status;
+use crate::quota::{compute_archive_usage, quota_status};
+use crate::writes::{ArchiveWrites, WriteError};
 use axum::{
     body::{Body, Bytes},
     extract::{
@@ -45,7 +46,8 @@ pub struct AppState {
     pub auth_backoff_slots: Arc<Semaphore>,
     pub request_slots: Arc<Semaphore>,
     pub download_slots: Arc<Semaphore>,
-    pub write_guard: Arc<Mutex<()>>,
+    pub writes: Arc<ArchiveWrites>,
+    pub upload_slots: Arc<Semaphore>,
 }
 
 const PEER_ONLINE_TTL: Duration = Duration::from_secs(45);
@@ -289,7 +291,7 @@ async fn health() -> Json<HealthResponse> {
 async fn get_quota(State(state): State<AppState>) -> Result<Json<QuotaStatus>, StatusCode> {
     let limit = state.config.read().await.quota_bytes;
     let sb = state.sandbox.clone();
-    let quota = tokio::task::spawn_blocking(move || quota_status(sb.root(), limit))
+    let quota = tokio::task::spawn_blocking(move || quota_status(&sb, limit))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -306,6 +308,49 @@ async fn list_files(State(state): State<AppState>) -> Result<Json<Vec<FileEntry>
     Ok(Json(entries))
 }
 
+type UploadError = (StatusCode, String);
+
+fn storage_error(_: impl std::fmt::Display) -> UploadError {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "archive storage operation failed".into(),
+    )
+}
+fn lease_error(e: WriteError) -> UploadError {
+    match e {
+        WriteError::Busy => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "archive path busy; retry".into(),
+        ),
+        WriteError::Quota => (
+            StatusCode::INSUFFICIENT_STORAGE,
+            "archive quota reserved or exceeded".into(),
+        ),
+        WriteError::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "archive write coordinator unavailable".into(),
+        ),
+    }
+}
+fn existing_snapshot(
+    sb: &SharedSandbox,
+    relative: &str,
+) -> Result<(u64, Option<String>), UploadError> {
+    match sb.open_read(relative) {
+        Ok(file) => Ok((
+            file.metadata().map_err(storage_error)?.len(),
+            Some(file_snapshot_version(relative, &file).map_err(storage_error)?),
+        )),
+        Err(shared_core::SandboxError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok((0, None))
+        }
+        Err(_) => Err((
+            StatusCode::BAD_REQUEST,
+            "invalid or forbidden archive path".into(),
+        )),
+    }
+}
+
 /// Uploads a document via streaming write, overwriting any existing file with the same path.
 /// Rejects new uploads with 507 Insufficient Storage when the 10GB quota is full or exceeded mid-stream.
 async fn upload_file(
@@ -314,13 +359,7 @@ async fn upload_file(
     Query(query): Query<UploadQuery>,
     headers: HeaderMap,
     body: Body,
-) -> Result<Json<QuotaStatus>, (StatusCode, String)> {
-    fn internal(_: impl std::fmt::Display) -> (StatusCode, String) {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "archive storage operation failed".into(),
-        )
-    }
+) -> Result<Json<QuotaStatus>, UploadError> {
     let expected_digest = headers
         .get("x-p2p-sha256")
         .and_then(|v| v.to_str().ok())
@@ -330,50 +369,59 @@ async fn upload_file(
             "valid X-P2P-SHA256 upload digest required".into(),
         ))?
         .to_owned();
-    // Serialize all archive mutations (including cleanup) to prevent
-    // competing quota calculations and same-path temporary-file races.
-    let _guard = state.write_guard.try_lock().map_err(|_| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "another archive write is in progress; retry".into(),
-        )
-    })?;
-    let cfg = state.config.read().await.clone();
-    let status = quota_status(state.sandbox.root(), cfg.quota_bytes).map_err(internal)?;
-    let target = state.sandbox.resolve_write(&query.path).map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            "invalid or forbidden archive path".into(),
-        )
-    })?;
-    let existing_len = match state.sandbox.open_read(&query.path) {
-        Ok(file) => file.metadata().map_err(internal)?.len(),
-        Err(shared_core::SandboxError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(_) => {
-            return Err((
+    // Exact byte count permits pre-reservation. Desktop already sends it.
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .ok_or((
+            StatusCode::LENGTH_REQUIRED,
+            "Content-Length is required".into(),
+        ))?
+        .to_str()
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .ok_or((StatusCode::BAD_REQUEST, "invalid Content-Length".into()))?;
+    let limit = state.config.read().await.quota_bytes;
+    if declared > limit {
+        return Err(lease_error(WriteError::Quota));
+    }
+    let _slot = state
+        .upload_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| lease_error(WriteError::Busy))?;
+    let lease = state.writes.acquire(&query.path).map_err(lease_error)?;
+
+    // Move owned guards into blocking tasks so cancellation cannot unlock a
+    // mutation still running in the blocking pool. No lock across network I/O.
+    let commit = state.writes.commit.clone().lock_owned().await;
+    let sb = state.sandbox.clone();
+    let relative = query.path.clone();
+    let hold = lease.clone();
+    let (target, previous, stage) = tokio::task::spawn_blocking(move || {
+        let _commit = commit;
+        let target = sb.resolve_write(&relative).map_err(|_| {
+            (
                 StatusCode::BAD_REQUEST,
                 "invalid or forbidden archive path".into(),
-            ))
-        }
-    };
-    if status.is_full && existing_len == 0 {
-        return Err((
-            StatusCode::INSUFFICIENT_STORAGE,
-            "archive quota is full".into(),
-        ));
-    }
-    let parent = target
-        .parent()
-        .ok_or((StatusCode::BAD_REQUEST, "invalid archive path".into()))?;
-    // Unique exclusive stage, automatically removed on any error, cancellation,
-    // quota failure or disconnect. Stages cannot be addressed via the API.
-    let stage = tempfile::Builder::new()
-        .prefix(shared_core::sandbox::STAGE_PREFIX)
-        .tempfile_in(parent)
-        .map_err(internal)?;
-    let std_file = stage.as_file().try_clone().map_err(internal)?;
-    let mut tmp = tokio::fs::File::from_std(std_file);
-    let base_used = status.used_bytes.saturating_sub(existing_len);
+            )
+        })?;
+        let (existing, previous) = existing_snapshot(&sb, &relative)?;
+        let used = compute_archive_usage(&sb).map_err(storage_error)?;
+        hold.reserve(used, existing, declared, limit)
+            .map_err(lease_error)?;
+        let parent = target
+            .parent()
+            .ok_or((StatusCode::BAD_REQUEST, "invalid archive path".into()))?;
+        let stage = tempfile::Builder::new()
+            .prefix(shared_core::sandbox::STAGE_PREFIX)
+            .tempfile_in(parent)
+            .map_err(storage_error)?;
+        Ok::<_, UploadError>((target, previous, stage))
+    })
+    .await
+    .map_err(storage_error)??;
+
+    let mut tmp = tokio::fs::File::from_std(stage.as_file().try_clone().map_err(storage_error)?);
     let mut written = 0u64;
     let mut hash = Sha256::new();
     let mut stream = body.into_data_stream();
@@ -390,14 +438,13 @@ async fn upload_file(
             })?;
         let Some(chunk) = next else { break };
         let chunk = chunk.map_err(|_| (StatusCode::BAD_REQUEST, "upload interrupted".into()))?;
-        written = written.checked_add(chunk.len() as u64).ok_or((
-            StatusCode::INSUFFICIENT_STORAGE,
-            "file exceeds archive quota".into(),
-        ))?;
-        if base_used.saturating_add(written) > cfg.quota_bytes {
+        written = written
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| lease_error(WriteError::Quota))?;
+        if written > declared {
             return Err((
-                StatusCode::INSUFFICIENT_STORAGE,
-                "file exceeds archive quota".into(),
+                StatusCode::BAD_REQUEST,
+                "upload exceeds declared length".into(),
             ));
         }
         if !state
@@ -417,7 +464,10 @@ async fn upload_file(
                     "archive write timed out".into(),
                 )
             })?
-            .map_err(internal)?;
+            .map_err(storage_error)?;
+    }
+    if written != declared {
+        return Err((StatusCode::BAD_REQUEST, "upload length mismatch".into()));
     }
     if sha256_hex(&hash.finalize().into()) != expected_digest {
         return Err((
@@ -425,36 +475,56 @@ async fn upload_file(
             "upload SHA-256 verification failed".into(),
         ));
     }
-    tmp.flush().await.map_err(internal)?;
-    tmp.sync_all().await.map_err(internal)?;
+    tmp.flush().await.map_err(storage_error)?;
+    tmp.sync_all().await.map_err(storage_error)?;
     drop(tmp);
-    // Revalidate destination after streaming. Archive roots are service-owned;
-    // unrelated OS-level writers must not mutate the server storage tree.
-    let final_target = state.sandbox.resolve_write(&query.path).map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            "destination changed during upload".into(),
-        )
-    })?;
-    if final_target != target {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "destination changed during upload".into(),
-        ));
-    }
-    let auth = state.archive_auth.read().await;
+
+    let commit = state.writes.commit.clone().lock_owned().await;
+    let auth = state.archive_auth.clone().read_owned().await;
     if !auth.session_allows(&session, Access::Upload) {
         return Err((StatusCode::FORBIDDEN, "upload authorization revoked".into()));
     }
-    // persist uses atomic replacement in the same directory; no partial file
-    // is ever published. Retain the old file on unsuccessful replacement.
-    stage.persist(&target).map_err(internal)?;
-    drop(auth);
-    #[cfg(unix)]
-    std::fs::File::open(parent)
+    let sb = state.sandbox.clone();
+    let relative = query.path;
+    let hold = lease.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        let _commit = commit;
+        let _auth = auth;
+        let final_target = sb.resolve_write(&relative).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "destination changed during upload".into(),
+            )
+        })?;
+        let (existing, current) = existing_snapshot(&sb, &relative)?;
+        if final_target != target || current != previous {
+            return Err((
+                StatusCode::CONFLICT,
+                "destination version changed during upload".into(),
+            ));
+        }
+        let used = compute_archive_usage(&sb).map_err(storage_error)?;
+        hold.reserve(used, existing, written, limit)
+            .map_err(lease_error)?;
+        let updated = used
+            .checked_sub(existing)
+            .and_then(|n| n.checked_add(written))
+            .ok_or_else(|| lease_error(WriteError::Quota))?;
+        stage.persist(&target).map_err(storage_error)?;
+        // Published bytes are now counted in committed usage.
+        hold.release();
+        #[cfg(unix)]
+        std::fs::File::open(
+            target
+                .parent()
+                .ok_or((StatusCode::BAD_REQUEST, "invalid archive path".into()))?,
+        )
         .and_then(|dir| dir.sync_all())
-        .map_err(internal)?;
-    let updated = quota_status(state.sandbox.root(), cfg.quota_bytes).map_err(internal)?;
+        .map_err(storage_error)?;
+        Ok::<_, UploadError>(QuotaStatus::from_usage(updated, limit))
+    })
+    .await
+    .map_err(storage_error)??;
     Ok(Json(updated))
 }
 
@@ -726,30 +796,36 @@ async fn delete_file(
     Extension(session): Extension<SessionInfo>,
     AxumPath(path): AxumPath<String>,
 ) -> Result<Json<QuotaStatus>, StatusCode> {
-    let _guard = state
-        .write_guard
-        .try_lock()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let auth = state.archive_auth.read().await;
+    let lease = state.writes.acquire(&path).map_err(|e| lease_error(e).0)?;
+    let commit = state.writes.commit.clone().lock_owned().await;
+    let auth = state.archive_auth.clone().read_owned().await;
     if !auth.session_allows(&session, Access::Delete) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let file = state
-        .sandbox
-        .open_read(&path)
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-    drop(file);
-    let resolved = state
-        .sandbox
-        .resolve_read(&path)
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-    tokio::fs::remove_file(&resolved)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    let cfg = state.config.read().await;
-    let updated = quota_status(state.sandbox.root(), cfg.quota_bytes)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let limit = state.config.read().await.quota_bytes;
+    let sb = state.sandbox.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        let _commit = commit;
+        let _auth = auth;
+        let file = sb.open_read(&path).map_err(|_| StatusCode::NOT_FOUND)?;
+        drop(file);
+        let resolved = sb.resolve_read(&path).map_err(|_| StatusCode::NOT_FOUND)?;
+        std::fs::remove_file(&resolved).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })?;
+        lease.release();
+        #[cfg(unix)]
+        std::fs::File::open(resolved.parent().ok_or(StatusCode::INTERNAL_SERVER_ERROR)?)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        quota_status(&sb, limit).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
     Ok(Json(updated))
 }
 

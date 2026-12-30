@@ -1,12 +1,17 @@
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 use shared_core::{QuotaStatus, SharedSandbox};
+#[cfg(test)]
 use std::path::Path;
 
 /// Computes total used bytes inside the archive directory.
+#[cfg(test)]
 pub fn compute_used_bytes(root: &Path) -> Result<u64> {
+    compute_archive_usage(&SharedSandbox::new(root)?)
+}
+
+pub fn compute_archive_usage(sb: &SharedSandbox) -> Result<u64> {
     let mut total = 0u64;
-    let sb = SharedSandbox::new(root)?;
     for (_, metadata) in sb.walk_file_metadata(100_000)? {
         total = total
             .checked_add(metadata.len())
@@ -15,36 +20,39 @@ pub fn compute_used_bytes(root: &Path) -> Result<u64> {
     Ok(total)
 }
 
-pub fn quota_status(root: &Path, limit_bytes: u64) -> Result<QuotaStatus> {
-    let used = compute_used_bytes(root)?;
-    Ok(QuotaStatus::from_usage(used, limit_bytes))
+pub fn quota_status(sb: &SharedSandbox, limit_bytes: u64) -> Result<QuotaStatus> {
+    Ok(QuotaStatus::from_usage(
+        compute_archive_usage(sb)?,
+        limit_bytes,
+    ))
 }
 
-/// Removes files whose `mtime` is older than `retention_days`.
-pub fn cleanup_expired_files(root: &Path, retention_days: i64) -> Result<usize> {
+/// Caller holds the mutation commit guard. Do not remove an active upload's
+/// old version; unpublished stages are excluded by the sandbox itself.
+pub fn cleanup_expired_files(
+    sb: &SharedSandbox,
+    retention_days: i64,
+    active: impl Fn(&str) -> bool,
+) -> Result<usize> {
     let cutoff = Utc::now() - Duration::days(retention_days);
     let mut removed = 0usize;
-
-    let sb = SharedSandbox::new(root)?;
-    for path in sb.walk_files(100_000)? {
+    for (path, meta) in sb.walk_file_metadata(100_000)? {
         let relative = path
             .strip_prefix(sb.root())?
             .to_string_lossy()
             .replace('\\', "/");
-        let Ok(file) = sb.open_read(&relative) else {
-            continue;
-        };
-        let Ok(meta) = file.metadata() else { continue };
-        drop(file);
         let Ok(modified) = meta.modified() else {
             continue;
         };
-        let modified_dt: DateTime<Utc> = modified.into();
-        if modified_dt < cutoff
+        if DateTime::<Utc>::from(modified) < cutoff
+            && !active(&relative)
             && sb.resolve_read(&relative).is_ok()
-            && std::fs::remove_file(&path).is_ok()
         {
-            removed += 1;
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            }
         }
     }
     Ok(removed)
@@ -71,6 +79,24 @@ mod tests {
     }
 
     #[test]
+    fn periodic_cleanup_skips_active_upload_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600);
+        for name in ["active.txt", "expire.txt"] {
+            let f = std::fs::File::create(dir.path().join(name)).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(old))
+                .unwrap();
+        }
+        let sb = SharedSandbox::new(dir.path()).unwrap();
+        assert_eq!(
+            cleanup_expired_files(&sb, 3, |path| path == "active.txt").unwrap(),
+            1
+        );
+        assert!(dir.path().join("active.txt").exists());
+        assert!(!dir.path().join("expire.txt").exists());
+    }
+
+    #[test]
     fn walk_and_usage_count_files() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -82,7 +108,10 @@ mod tests {
         std::fs::write(dir.join("b.bin"), vec![0u8; 2048]).unwrap();
 
         assert_eq!(compute_used_bytes(&dir).unwrap(), 3072);
-        assert_eq!(cleanup_expired_files(&dir, 3).unwrap(), 0);
+        assert_eq!(
+            cleanup_expired_files(&SharedSandbox::new(&dir).unwrap(), 3, |_| false).unwrap(),
+            0
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
