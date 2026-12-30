@@ -96,5 +96,52 @@ def verify(executable):
             assert request("DELETE","/api/files/other.txt")[0] == 507
             assert request("GET","/api/files/download/other.txt")[1] == b"dddd"
             print("PASS history persisted after process kill; capacity and original bytes preserved")
+            # History list, preview and restoration require admin. Cursor is
+            # bounded and does not expose server paths or private credentials.
+            code, result = request("POST", "/api/admin/devices", {
+                "label":"fixture","permissions":{"read":True,"upload":True,"delete":True}})
+            assert code == 201
+            device = json.loads(result)["token"]
+            page = json.loads(request("GET","/api/admin/history?limit=1")[1])
+            assert len(page["versions"]) == 1 and page["total_records"] == 3
+            assert page["history_used_bytes"] == page["history_limit_bytes"] == 12
+            all_versions = list(page["versions"])
+            while page["next_after"]:
+                page = json.loads(request("GET","/api/admin/history?limit=1&after="+page["next_after"])[1])
+                all_versions.extend(page["versions"])
+            assert len({v["id"] for v in all_versions}) == 3
+            assert request("GET","/api/admin/history?limit=51")[0] == 400
+            chosen = next(v for v in all_versions if v["sha256"]==hashlib.sha256(b"aaaa").hexdigest())
+            route = "/api/admin/history/"+chosen["id"]
+            assert request("GET","/api/admin/history",auth=device)[0] == 403
+            assert request("GET",route+"/preview",auth=device)[0] == 403
+            assert request("POST",route+"/restore",{"expected_current":{"state":"absent"}},auth=device)[0] == 403
+            expected = json.loads(request("GET",route+"/preview")[1])["current"]
+            assert expected == {"state":"absent"}
+            assert request("POST",route+"/restore",{})[0] == 422
+            assert request("POST",route+"/restore",{"expected_current":expected})[0] == 200
+            assert request("GET","/api/files/download/doc.txt")[1] == b"aaaa"
+            assert request("POST",route+"/restore",{"expected_current":expected})[0] == 409
+            current = json.loads(request("GET",route+"/preview")[1])["current"]
+            assert current["state"] == "present"
+            other = next(v for v in all_versions if v["sha256"]==hashlib.sha256(b"bbbb").hexdigest())
+            replace_route = "/api/admin/history/"+other["id"]
+            assert request("POST",replace_route+"/restore",{"expected_current":current})[0] == 507
+            assert request("GET","/api/files/download/doc.txt")[1] == b"aaaa"
+            print("PASS admin-only pagination and preview, restore deleted file, stale precondition and full-history rejection")
+        env["ARCHIVE_HISTORY_BYTES"]="20"
+        with running():
+            assert request("POST",replace_route+"/restore",{"expected_current":current})[0] == 200
+            assert request("GET","/api/files/download/doc.txt")[1] == b"bbbb"
+            previous = next((v,b,d) for v,b,d in versions() if v["reason"]=="restore")
+            assert previous[1] == b"aaaa"
+            # Tampered history must not replace current archive contents.
+            tampered = next((v,b,d) for v,b,d in versions() if b==b"cccc")
+            (tampered[2]/"content").write_bytes(b"xxxx")
+            broken = "/api/admin/history/"+tampered[0]["id"]
+            current = json.loads(request("GET",broken+"/preview")[1])["current"]
+            assert request("POST",broken+"/restore",{"expected_current":current})[0] == 500
+            assert request("GET","/api/files/download/doc.txt")[1] == b"bbbb"
+            print("PASS overwrite restore snapshots current version; corrupted historical bytes cannot overwrite archive")
 if __name__ == "__main__":
     verify(str(pathlib.Path(sys.argv[1]).resolve()))
