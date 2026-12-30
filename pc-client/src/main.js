@@ -111,10 +111,10 @@ async function saveSharedFolder(path,wizard=false) {
     workspaceView.sharedPath=res;workspaceView.configured=true;wizardDraft=null;
     sharedDirInput.value=res;
     dirStatus.textContent=`已启用沙箱隔离目录: ${res}`;
-    el("wizardMessage").textContent="共享位置已保存。";
+    el("wizardMessage").textContent="共享位置已保存。";toast("共享位置已保存","success");
     updateOverview();await refreshFileList();
   }catch(err){
-    dirStatus.textContent=`设置未确认: ${err}`;
+    dirStatus.textContent=`设置未确认: ${err}`;toast("共享位置保存未确认","error");
     if(wizard)el("wizardMessage").textContent="保存操作未确认，请检查目录权限。正在重新读取配置。";
     // The backend may have persisted the new root before watcher startup
     // failed. Never infer either success or rollback from a generic error.
@@ -126,7 +126,7 @@ async function saveSharedFolder(path,wizard=false) {
         fileListBody.replaceChildren();fileCount.textContent="";
         workspaceView.sharedPath=current;workspaceView.configured=true;workspaceView.readOnly=!!cfg.config_read_only;
         sharedDirInput.value=current||"";wizardDraft=null;
-        syncLog.textContent="共享位置已更新；请检查实时监听与同步状态。";
+        feedback("共享位置已更新；请检查实时监听与同步状态。","共享位置已更新，监听状态待确认","warning");
         updateOverview();await refreshFileList();
       }
     }catch(_){}
@@ -160,7 +160,7 @@ function updateDiagnostic() {
   const box=el("diagnosticText"), value=diagnosticText();
   if(box.value!==value) box.value=value;
 }
-let diagnosticRefreshing=false;
+let diagnosticRefreshing=false,lastToastSyncState=null;
 async function refreshDiagnostic() {
   if(!invoke||diagnosticRefreshing)return;
   diagnosticRefreshing=true;el("diagnosticRefresh").disabled=true;
@@ -173,11 +173,30 @@ async function refreshDiagnostic() {
     updateDiagnostic();el("diagnosticStatus").textContent="已更新检查结果；未验证不代表已连通。";
   } finally {diagnosticRefreshing=false;el("diagnosticRefresh").disabled=false;}
 }
+// Toasts are transient, bounded and deliberately contain only allowlisted
+// action descriptions (never raw IPC errors, endpoint, credential or filename).
+function toast(message, tone="info") {
+  const stack=el("toastStack"), item=document.createElement("div");
+  item.className="toast";item.dataset.tone=tone;item.textContent=message;
+  while(stack.children.length>=3)stack.firstElementChild.remove();
+  stack.append(item);setTimeout(()=>item.remove(),6500);
+}
+function feedback(detail,message,tone="info"){
+  syncLog.textContent=detail;toast(message,tone);
+}
+function updateCapsules(){
+  const v=workspaceView,connection=el("connectionCapsule"),sync=el("syncCapsule");
+  const conn=!v.configured?["配置未确认","neutral"]:v.readOnly?["配置只读","warning"]:v.archive==="verified"?["存档最近验证通过","ok"]:v.archive==="unavailable"?["存档最近验证失败","warning"]:v.archive==="not_configured"?["纯局域网模式","neutral"]:["存档未验证","neutral"];
+  const task=v.archiveSaved===null?["同步未确认","neutral"]:!v.archiveSaved?["存档同步未启用","neutral"]:v.queue==="paused"?["同步已暂停","warning"]:v.queue==="unavailable"?["队列暂不可用","warning"]:v.queue!=="active"?["同步未确认","neutral"]:v.conflicts>0?["冲突待处理 "+v.conflicts,"warning"]:v.retrying>0?["待重试 "+v.retrying,"warning"]:["待同步 "+safeCount(v.pendingCount),"ok"];
+  for(const [node,value] of [[connection,conn],[sync,task]]){if(node.textContent!==value[0])node.textContent=value[0];node.dataset.tone=value[1];}
+}
 function updateOverview() {
   renderArchiveMode();
+  updateCapsules();
   updateDiagnostic();
   refreshOnboarding();
   el("openSharedRootBtn").disabled=!workspaceView.sharedPath;
+  for(const button of document.querySelectorAll("[data-history-shortcut]"))button.disabled=!archiveReady()||historyBusy;
   el("metricFiles").textContent = safeCount(workspaceView.localFiles?.length);
   el("metricDevices").textContent = safeCount(workspaceView.pairedCount);
   el("metricTasks").textContent = safeCount(workspaceView.pendingCount);
@@ -205,17 +224,6 @@ function updateOverview() {
       const td=document.createElement("td");td.textContent=value;row.append(td);
     }
     rows.append(row);
-  }
-}
-function applyFileFilter(body, search) {
-  const query = search.value.trim().toLocaleLowerCase();
-  const rows = [...body.querySelectorAll("tr[data-file-row]")];
-  for (const row of rows) row.hidden = query !== "" && !row.cells[0].textContent.toLocaleLowerCase().includes(query);
-  body.querySelector("tr[data-filter-empty]")?.remove();
-  if (query && rows.length && rows.every(row=>row.hidden)) {
-    const row=document.createElement("tr"),cell=document.createElement("td");
-    row.dataset.filterEmpty="true";cell.colSpan=body===fileListBody?3:4;cell.className="status";cell.textContent="未找到匹配的文件";
-    row.append(cell);body.append(row);
   }
 }
 function setupWorkspaceShell() {
@@ -255,6 +263,41 @@ function setupWorkspaceShell() {
   });
   el("localFileSearch").addEventListener("input",renderLocalFiles);
   el("archiveFileSearch").addEventListener("input",renderArchiveFiles);
+  for(const [kind,render] of [["local",renderLocalFiles],["archive",renderArchiveFiles]]){
+    for(const control of ["FileSort","FileType"])el(kind+control).addEventListener("change",render);
+  }
+  document.addEventListener("keydown",event=>{
+    if(event.isComposing||event.repeat)return;
+    const current=document.querySelector(".nav[aria-current=page]")?.dataset.pageTarget;
+    if(event.ctrlKey&&!event.altKey&&!event.metaKey&&event.key.toLowerCase()==="f"){
+      event.preventDefault();
+      const active=document.activeElement;
+      const archive=archiveReady()&&el("archiveFileControls").contains(active);
+      if(current!=="files")navigate("files");
+      const search=el(archive?"archiveFileSearch":"localFileSearch");search.focus();search.select();
+    }else if(event.key==="F5"&&!event.ctrlKey&&!event.altKey&&!event.metaKey){
+      event.preventDefault();
+      if(current==="files"){
+        if(el("archiveHistoryControls").contains(document.activeElement)&&archiveReady())readHistory();
+        else {refreshFileList();refreshServerFiles();}
+      }else if(current==="overview")el("overviewRefresh").click();
+      else if(current==="transfer")pollQueue();
+      else if(current==="devices"){pollDevices();refreshArchiveDevices();}
+      else if(current==="settings")refreshDiagnostic();
+    }else if(event.key==="Escape"){
+      if(current==="files"&&!historyPanel.hidden&&!historyBusy){event.preventDefault();historyCancel.click();}
+      else if(current==="devices"&&!el("archiveIssued").hidden){event.preventDefault();clearIssuedArchiveToken();el("issueArchiveBtn").focus();}
+      else if(current==="transfer"){
+        const visible=[...el("conflictActions").querySelectorAll("[data-conflict-cancel]")].filter(button=>!button.hidden&&!button.disabled);
+        const target=visible.find(button=>button.parentElement.contains(document.activeElement))||(visible.length===1?visible[0]:null);
+        if(target){event.preventDefault();target.click();}
+      }
+      else if(current==="overview"&&!el("wizardDraft").hidden&&!el("wizardCancel").disabled){event.preventDefault();el("wizardCancel").click();el("wizardBrowse").focus();}
+      else if(document.activeElement?.closest("details[open]")){
+        const detail=document.activeElement.closest("details[open]");detail.open=false;detail.querySelector("summary")?.focus();event.preventDefault();
+      }
+    }
+  });
   el("openSharedRootBtn").addEventListener("click",()=>locateLocal(null));
   el("wizardBrowse").addEventListener("click",()=>browseSharedFolder(true));
   el("browseDirBtn").addEventListener("click",()=>browseSharedFolder(false));
@@ -304,9 +347,40 @@ function renderQuota(quota) {
 }
 
 // Virtual folders use existing flat relative paths only; no wire change.
-function folderRows(view,query){
+const fileTypeGroups={
+  document:["pdf","doc","docx","odt","rtf","txt","pages"],
+  sheet:["xls","xlsx","ods","csv","tsv","ppt","pptx","odp","numbers","key"],
+  image:["jpg","jpeg","png","webp","gif","bmp","svg","heic","heif","tif","tiff","avif","ico"],
+  media:["mp3","wav","flac","aac","ogg","m4a","mp4","mkv","mov","avi","webm","wmv"],
+  code:["md","markdown","log","json","yaml","yml","xml","html","css","js","ts","tsx","jsx","rs","py","dart","java","c","cpp","h","go","sh","sql","toml"],
+  zip:["zip","rar","7z","tar","gz","xz","bz2","tgz","zst","cab"],
+};
+const fileTypeNames={folder:"文件夹",document:"文档",sheet:"表格 / 演示",image:"图片",media:"音视频",code:"Markdown / 代码",zip:"压缩包",other:"其他文件"};
+function fileType(path){
+  const ext=path.split("/").at(-1).toLowerCase().match(/\.([^.]+)$/)?.[1];
+  return Object.entries(fileTypeGroups).find(([,values])=>values.includes(ext))?.[0]||"other";
+}
+function fileIcon(kind){
+  const icon=document.createElementNS("http://www.w3.org/2000/svg","svg"),use=document.createElementNS(icon.namespaceURI,"use");
+  icon.setAttribute("aria-hidden","true");icon.setAttribute("class","file-icon "+kind);use.setAttribute("href","#i-"+kind);icon.append(use);return icon;
+}
+function fileName(cell,item){
+  const kind=item.folder?"folder":fileType(item.file.relative_path),wrap=document.createElement("span"),name=document.createElement("span"),type=document.createElement("span");
+  wrap.className="file-name";name.textContent=item.text;type.className="file-type";type.textContent=fileTypeNames[kind];wrap.append(fileIcon(kind),name,type);cell.dataset.type=kind;cell.append(wrap);
+}
+function typeMatches(file,kind){const actual=fileType(file.relative_path);return kind==="all"||kind===actual||kind==="document"&&actual==="sheet";}
+function sortFiles(rows,mode){
+  const [by,dir]=mode.split("-"),sign=dir==="asc"?1:-1;
+  const name=(a,b)=>a.text.localeCompare(b.text,undefined,{numeric:true,sensitivity:"base"});
+  return rows.sort((a,b)=>{
+    if(a.folder||b.folder)return a.folder&&b.folder?name(a,b)*(by==="name"?sign:1):a.folder?-1:1;
+    const comparison=by==="size"?Number(a.file.size_bytes)-Number(b.file.size_bytes):by==="modified"?new Date(a.file.modified_at)-new Date(b.file.modified_at):name(a,b);
+    return (comparison||name(a,b))*sign;
+  });
+}
+function folderRows(view,query,kind,sort){
   const files=Array.isArray(view.files)?view.files:[];
-  if(query.trim())return files.filter(f=>f.is_dir!==true&&f.relative_path.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())).map(f=>({file:f,text:f.relative_path}));
+  if(query.trim())return sortFiles(files.filter(f=>f.is_dir!==true&&typeMatches(f,kind)&&f.relative_path.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())).map(f=>({file:f,text:f.relative_path})),sort);
   while(view.dir&&!files.some(f=>f.relative_path.startsWith(view.dir+"/")))view.dir=view.dir.split("/").slice(0,-1).join("/");
   const prefix=view.dir?view.dir+"/":"",folders=new Map(),visible=[];
   for(const file of files){
@@ -315,11 +389,16 @@ function folderRows(view,query){
     const slash=tail.indexOf("/");
     if(slash>=0){const name=tail.slice(0,slash);folders.set(name,{folder:prefix+name,text:name});}
     else if(file.is_dir===true)folders.set(tail,{folder:prefix+tail,text:tail});
-    else visible.push({file,text:tail});
+    else if(typeMatches(file,kind))visible.push({file,text:tail});
   }
-  return [...folders.values()].sort((a,b)=>a.text.localeCompare(b.text)).concat(visible);
+  return sortFiles([...folders.values(),...visible],sort);
 }
-function emptyFileRows(body,text,filter=false){const row=document.createElement("tr"),cell=document.createElement("td");cell.colSpan=4;cell.className="status";cell.textContent=text;if(filter)row.dataset.filterEmpty="true";row.append(cell);body.replaceChildren(row);}
+function emptyFileRows(body,text,clear=null,loading=false){
+  const row=document.createElement("tr"),cell=document.createElement("td");cell.colSpan=4;cell.className="status empty-state";cell.textContent=text;
+  if(loading){cell.classList.add("loading-state");body.setAttribute("aria-busy","true");}else body.removeAttribute("aria-busy");
+  if(clear){row.dataset.filterEmpty="true";const button=document.createElement("button");button.className="secondary";button.textContent="清除筛选";button.addEventListener("click",clear);cell.append(button);}
+  row.append(cell);body.replaceChildren(row);
+}
 function breadcrumb(view,box,rootLabel,search,render){
   box.replaceChildren();const parts=view.dir?view.dir.split("/"):[];
   for(const [index,label] of [rootLabel,...parts].entries()){
@@ -332,33 +411,41 @@ function breadcrumb(view,box,rootLabel,search,render){
 }
 function drawTree(view,body,crumb,search,rootLabel,render,actions){
   if(!Array.isArray(view.files)){breadcrumb(view,crumb,rootLabel,search,render);return;}
-  const rows=folderRows(view,search.value);breadcrumb(view,crumb,rootLabel,search,render);body.replaceChildren();
-  if(!rows.length){emptyFileRows(body,search.value.trim()?"未找到匹配的文件":"当前目录为空",!!search.value.trim());return;}
+  const kind=body===fileListBody?"local":"archive",type=el(kind+"FileType"),sort=el(kind+"FileSort");
+  const rows=folderRows(view,search.value,type.value,sort.value);breadcrumb(view,crumb,rootLabel,search,render);body.removeAttribute("aria-busy");body.replaceChildren();
+  const filtered=!!search.value.trim()||type.value!=="all";
+  if(!rows.length){emptyFileRows(body,filtered?"未找到匹配的文件":view.files.length?"当前目录为空":kind==="archive"?"服务器暂无存档":workspaceView.sharedPath?"当前共享目录为空":"尚未配置共享目录",filtered?()=>{search.value="";type.value="all";render();search.focus();}:null);return;}
+  // Keep navigable folders even while filtering; clearly explain when only
+  // folders are shown, so a filter doesn't imply folder contents are absent.
+  if(filtered&&!rows.some(item=>item.file)){
+    const row=document.createElement("tr"),cell=document.createElement("td");cell.colSpan=4;cell.className="status empty-state";cell.textContent="本目录无匹配文件，可进入子目录";const button=document.createElement("button");button.className="secondary";button.textContent="清除筛选";button.addEventListener("click",()=>{search.value="";type.value="all";render();search.focus();});cell.append(button);row.dataset.filterEmpty="true";row.append(cell);body.append(row);
+  }
   for(const item of rows){
     const row=document.createElement("tr"),name=document.createElement("td");
     if(item.folder){
-      row.dataset.folderRow="true";const button=document.createElement("button");button.className="ghost folder-label";button.type="button";button.textContent="文件夹 · "+item.text;
+      row.dataset.folderRow="true";const button=document.createElement("button");button.className="ghost folder-label";button.type="button";fileName(button,item);
       button.addEventListener("click",()=>{view.dir=item.folder;search.value="";render();});name.append(button);row.append(name);
       for(let i=0;i<3;i++){const td=document.createElement("td");td.textContent="—";row.append(td);}
     }else{
-      row.dataset.fileRow="true";name.textContent=item.text;name.title=item.file.relative_path;row.append(name);
+      row.dataset.fileRow="true";fileName(name,item);name.title=item.file.relative_path;row.append(name);
       for(const value of [formatSize(item.file.size_bytes),new Date(item.file.modified_at).toLocaleString()]){const td=document.createElement("td");td.textContent=value;row.append(td);}
-      const td=document.createElement("td");td.className="file-actions";actions(td,item.file);row.append(td);
+      const td=document.createElement("td"),group=document.createElement("div");group.className="file-actions";actions(group,item.file);td.append(group);row.append(td);
     }body.append(row);
   }
 }
 async function locateLocal(path){
   if(!invoke||!workspaceView.sharedPath)return;
-  try{await invoke("locate_shared_file",{path});}catch(err){syncLog.textContent=`无法定位：${err}`;}
+  try{await invoke("locate_shared_file",{path});}catch(err){feedback(`无法定位：${err}`,"无法定位文件","error");}
 }
 function renderLocalFiles(){
   drawTree(localBrowse,fileListBody,el("localBreadcrumb"),el("localFileSearch"),"共享根目录",renderLocalFiles,(cell,file)=>{
-    const button=document.createElement("button");button.className="secondary";button.textContent="定位文件";button.addEventListener("click",()=>locateLocal(file.relative_path));cell.append(button);
+    const button=document.createElement("button");button.className="secondary";button.textContent="定位文件";button.addEventListener("click",()=>locateLocal(file.relative_path));cell.append(button,historyShortcut(file.relative_path));
   });
 }
 async function refreshFileList(){
   if(!invoke)return;
   const request=++localListRequest;
+  localBrowse.files=null;fileCount.textContent="正在读取共享文件";emptyFileRows(fileListBody,"正在读取共享文件…",null,true);
   try{
     const files=await invoke("list_shared_files");if(request!==localListRequest)return;
     workspaceView.localFiles=files;localBrowse.files=files;updateOverview();fileCount.textContent=`共 ${files.length} 个文件`;
@@ -405,8 +492,8 @@ function renderArchiveFiles(){
       try{
         const result=await invoke("download_archive_to_local",{path:rel});
         if(configVersion!==archiveConfigVersion)return;
-        el("archiveDownloadStatus").textContent=result?`已通过 SHA-256 校验并保存 ${formatSize(result.bytes)}：${result.path}`:"已取消选择，本地文件未改变";
-      }catch(err){if(configVersion===archiveConfigVersion)el("archiveDownloadStatus").textContent=`下载未完成：${err}`;}
+        el("archiveDownloadStatus").textContent=result?`已通过 SHA-256 校验并保存 ${formatSize(result.bytes)}：${result.path}`:"已取消选择，本地文件未改变";toast(result?"存档已通过校验并保存":"已取消下载，文件未改变",result?"success":"info");
+      }catch(err){if(configVersion===archiveConfigVersion){el("archiveDownloadStatus").textContent=`下载未完成：${err}`;toast("下载未完成，请查看详情","error");}}
       finally{archiveDownloadBusy=false;renderArchiveFiles();}
     });
     del.className="danger";del.textContent="删除";del.dataset.del=rel;
@@ -414,19 +501,19 @@ function renderArchiveFiles(){
       if(configVersion!==archiveConfigVersion||request!==archiveListRequest||!archiveReady())return;
       if(!window.confirm(`确认将服务器存档 ${rel} 移入回收站？本地共享文件不会删除。`))return;
       del.disabled=true;
-      try{const quota=await invoke("delete_server_file",{path:rel});if(configVersion!==archiveConfigVersion||!archiveReady())return;renderQuota(quota);await refreshServerFiles();syncLog.textContent=`已从服务器删除: ${rel}`;}
-      catch(err){if(configVersion===archiveConfigVersion)syncLog.textContent=`删除失败: ${err}`;}finally{del.disabled=false;}
-    });cell.append(download,del);
+      try{const quota=await invoke("delete_server_file",{path:rel});if(configVersion!==archiveConfigVersion||!archiveReady())return;renderQuota(quota);await refreshServerFiles();feedback(`已从服务器删除: ${rel}`,"存档已移入回收站","success");}
+      catch(err){if(configVersion===archiveConfigVersion)feedback(`删除失败: ${err}`,"删除未完成","error");}finally{del.disabled=false;}
+    });cell.append(download,historyShortcut(rel),del);
   });
 }
 async function refreshServerFiles(){
   if(!invoke||!archiveReady())return;
   const configVersion=archiveConfigVersion,request=++archiveListRequest;
-  serverFileCount.textContent="正在读取存档";archiveBrowse.files=null;emptyFileRows(serverFileListBody,"正在读取存档…");
+  serverFileCount.textContent="正在读取存档";archiveBrowse.files=null;emptyFileRows(serverFileListBody,"正在读取存档…",null,true);
   try{
     const files=await invoke("list_server_files");if(configVersion!==archiveConfigVersion||request!==archiveListRequest||!archiveReady())return;
     archiveBrowse.files=files;serverFileCount.textContent=`共 ${files.length} 个存档`;
-    if(!files.length){archiveBrowse.dir="";emptyFileRows(serverFileListBody,"服务器暂无存档");breadcrumb(archiveBrowse,el("archiveBreadcrumb"),"存档根目录",el("archiveFileSearch"),renderArchiveFiles);return;}
+    if(!files.length)archiveBrowse.dir="";
     renderArchiveFiles();
   }catch(err){if(configVersion!==archiveConfigVersion||request!==archiveListRequest||!archiveReady())return;archiveBrowse.files=null;archiveBrowse.dir="";serverFileCount.textContent="";emptyFileRows(serverFileListBody,String(err));}
 }
@@ -437,13 +524,21 @@ const historyPanel=document.getElementById("historyPreview");
 const historyRefresh=document.getElementById("historyRefresh");
 const historyMore=document.getElementById("historyMore");
 const historyPath=document.getElementById("historyPath");
+const historyCategory=el("historyCategory");
 const historyRestore=document.getElementById("historyRestore");
 const historyCancel=document.getElementById("historyCancel");
 const historyPurge=document.getElementById("historyPurge");
-let historyAfter=null, historyFilter=null, historyGeneration=0, historyNonce=null, historyBusy=false, historyAction=null;
+let historyAfter=null, historyFilter=null, historyGeneration=0, historyNonce=null, historyBusy=false, historyAction=null, historyPage=null, historyFocus=null;
+function historyShortcut(path){
+  const button=document.createElement("button");button.className="secondary";button.textContent="查看历史";button.dataset.historyShortcut="true";button.disabled=!archiveReady()||historyBusy;
+  button.addEventListener("click",()=>{
+    if(!archiveReady()||historyBusy)return;
+    historyPath.value=path;historyCategory.value="all";historyPath.focus();readHistory();
+  });return button;
+}
 function resetHistory() {
   historyGeneration++;
-  historyAfter=null; historyFilter=null; historyNonce=null; historyAction=null; historyPanel.hidden=true; historyMore.hidden=true;
+  historyAfter=null; historyFilter=null; historyNonce=null; historyAction=null; historyPage=null; historyPanel.hidden=true; historyMore.hidden=true;
   historyBody.replaceChildren();
   historyStatus.textContent="按需查看已保存的旧版本和回收站记录";
 }
@@ -453,9 +548,10 @@ function historyEmpty(text) {
   row.append(cell); historyBody.replaceChildren(row);
 }
 function setHistoryBusy(busy) {
-  historyBusy=busy; historyRefresh.disabled=busy; historyMore.disabled=busy; historyPath.disabled=busy;
+  historyBusy=busy; historyRefresh.disabled=busy; historyMore.disabled=busy; historyPath.disabled=busy;historyCategory.disabled=busy;historyBody.setAttribute("aria-busy",String(busy));
   document.getElementById("saveServerBtn").disabled=busy||serverChanging||workspaceView.readOnly;
   historyRestore.disabled=busy; historyPurge.disabled=busy; historyCancel.disabled=busy;
+  for(const button of document.querySelectorAll("[data-history-shortcut]"))button.disabled=busy||!archiveReady();
   for(const button of historyBody.querySelectorAll("button"))button.disabled=busy;
 }
 async function readHistory(more=false){
@@ -463,33 +559,48 @@ async function readHistory(more=false){
   const generation=++historyGeneration;
   if(!more){historyFilter=historyPath.value.trim()||null;historyAfter=null;}
   historyNonce=null; historyAction=null; historyPanel.hidden=true;
-  setHistoryBusy(true);
+  setHistoryBusy(true);historyEmpty("正在读取历史…");
   try{
     await invoke("cancel_history_restore");
     const page=await invoke("list_archive_history",{after:historyAfter,path:historyFilter});
     if(generation!==historyGeneration)return;
     historyAfter=page.next_after;
     historyMore.hidden=!historyAfter;
-    historyStatus.textContent=`历史容量 ${formatSize(page.history_used_bytes)} / ${formatSize(page.history_limit_bytes)} · 全部 ${page.total_records} 个版本`;
-    historyBody.replaceChildren();
-    if(!page.versions.length)historyEmpty("未找到历史版本");
-    for(const v of page.versions){
-      const row=document.createElement("tr");
-      for(const value of [v.relative_path,formatSize(v.size_bytes),new Date(v.saved_at*1000).toLocaleString(),
-        ({delete:"回收站·手动删除",cleanup:"回收站·自动清理",replace:"旧版本",restore:"恢复前版本"})[v.reason]||"历史版本"]){
-        const cell=document.createElement("td");cell.textContent=value;row.append(cell);
-      }
-      const cell=document.createElement("td"),button=document.createElement("button");
-      button.className="secondary";button.textContent="预览恢复";
-      button.addEventListener("click",()=>previewHistory(v.id));
-      const purge=document.createElement("button");
-      purge.className="secondary";purge.textContent="预览永久删除";
-      purge.addEventListener("click",()=>previewHistoryPurge(v.id));
-      cell.append(button,purge);row.append(cell);historyBody.append(row);
-    }
-  }catch(err){if(generation===historyGeneration){historyAfter=null;historyMore.hidden=true;historyEmpty("历史暂不可用");historyStatus.textContent=String(err);}}
+    historyPage=page;
+    renderHistoryPage();
+  }catch(err){if(generation===historyGeneration){historyAfter=null;historyPage=null;historyMore.hidden=true;historyEmpty("历史暂不可用");historyStatus.textContent=String(err);}}
   finally{setHistoryBusy(false);}
 }
+function renderHistoryPage(){
+  if(!historyPage)return;
+  const page=historyPage,category=historyCategory.value;
+  const trash=v=>["delete","cleanup"].includes(v.reason),old=v=>["replace","restore"].includes(v.reason);
+  const versions=page.versions.filter(v=>category==="all"||category==="trash"&&trash(v)||category==="old"&&old(v));
+  historyStatus.textContent=`历史容量 ${formatSize(page.history_used_bytes)} / ${formatSize(page.history_limit_bytes)} · 全部 ${page.total_records} 个版本 · 当前页匹配 ${versions.length} / ${page.versions.length}`+(historyAfter?" · 可查看下一页":"");
+  historyBody.replaceChildren();
+  if(!versions.length){
+    historyEmpty(category==="all"?"未找到历史版本":historyAfter?"本页无匹配历史；可切换分类或查看下一页":"本页无匹配历史；可切换分类");
+    return;
+  }
+  for(const v of versions){
+    const row=document.createElement("tr");
+    for(const value of [v.relative_path,formatSize(v.size_bytes),new Date(v.saved_at*1000).toLocaleString(),
+      ({delete:"回收站·手动删除",cleanup:"回收站·自动清理",replace:"旧版本",restore:"恢复前版本"})[v.reason]||"历史版本"]){
+      const cell=document.createElement("td");cell.textContent=value;row.append(cell);
+    }
+    const cell=document.createElement("td"),group=document.createElement("div"),button=document.createElement("button"),purge=document.createElement("button");
+    group.className="file-actions";button.className=purge.className="secondary";button.textContent="预览恢复";purge.textContent="预览永久删除";
+    button.addEventListener("click",()=>{historyFocus=button;previewHistory(v.id);});
+    purge.addEventListener("click",()=>{historyFocus=purge;previewHistoryPurge(v.id);});
+    group.append(button,purge);cell.append(group);row.append(cell);historyBody.append(row);
+  }
+}
+historyCategory.addEventListener("change",async()=>{
+  if(!archiveReady()||historyBusy)return;
+  // A new category discards the current two-minute authorization preview.
+  if(!historyPanel.hidden)await cancelHistoryPreview(false);
+  if(historyPage)renderHistoryPage();else await readHistory();
+});
 async function previewHistory(id){
   if(!invoke || !archiveReady() || historyBusy)return;
   const generation=++historyGeneration;
@@ -501,7 +612,7 @@ async function previewHistory(id){
     document.getElementById("historyPreviewText").textContent=`恢复 ${view.version.relative_path} 的 ${new Date(view.version.saved_at*1000).toLocaleString()} 版本（${formatSize(view.version.size_bytes)}）。`+
       (view.current_exists?"当前服务器文件会先保存为历史版本，再替换。":"目标已不存在，将恢复原路径。")+
       " 本地文件不变，预览2分钟内有效。";
-    historyPanel.hidden=false;
+    historyPanel.hidden=false;historyPanel.focus();
   }catch(err){if(generation===historyGeneration)historyStatus.textContent=String(err);}
   finally{setHistoryBusy(false);}
 }
@@ -515,16 +626,21 @@ async function previewHistoryPurge(id){
     historyNonce=view.nonce;historyAction="purge";historyRestore.hidden=true;historyPurge.hidden=false;
     document.getElementById("historyPreviewText").textContent=`永久删除 ${view.version.relative_path} 的 ${new Date(view.version.saved_at*1000).toLocaleString()} 历史版本（释放 ${formatSize(view.version.size_bytes)}）。`+
       " 此历史版本将不可恢复，服务器当前文件与本地文件均不会被修改。预览2分钟内有效。";
-    historyPanel.hidden=false;
+    historyPanel.hidden=false;historyPanel.focus();
   }catch(err){if(generation===historyGeneration)historyStatus.textContent=String(err);}
   finally{setHistoryBusy(false);}
 }
 historyRefresh.addEventListener("click",()=>readHistory());
 historyMore.addEventListener("click",()=>readHistory(true));
-historyCancel.addEventListener("click",async()=>{
+async function cancelHistoryPreview(restoreFocus=true){
+  if(historyBusy)return;
   historyGeneration++;historyNonce=null;historyAction=null;historyPanel.hidden=true;
-  if(invoke&&archiveReady())try{await invoke("cancel_history_restore");}catch(_){}
-});
+  setHistoryBusy(true);
+  try{if(invoke&&archiveReady())await invoke("cancel_history_restore");}catch(_){}
+  finally{setHistoryBusy(false);}
+  if(restoreFocus){if(historyFocus?.isConnected&&!historyFocus.disabled)historyFocus.focus();else historyRefresh.focus();}
+}
+historyCancel.addEventListener("click",()=>cancelHistoryPreview());
 historyRestore.addEventListener("click",async()=>{
   if(!invoke||!archiveReady()||!historyNonce||historyBusy||historyAction!=="restore")return;
   const generation=++historyGeneration,nonce=historyNonce;
@@ -536,8 +652,8 @@ historyRestore.addEventListener("click",async()=>{
     await refreshServerFiles();
     setHistoryBusy(false);
     await readHistory();
-    historyStatus.textContent="恢复成功。"+historyStatus.textContent;
-  }catch(err){if(generation===historyGeneration)historyStatus.textContent=`恢复未确认：${err}。请刷新文件状态并重新预览。`;}
+    historyStatus.textContent="恢复成功。"+historyStatus.textContent;toast("历史版本已恢复","success");
+  }catch(err){if(generation===historyGeneration){historyStatus.textContent=`恢复未确认：${err}。请刷新文件状态并重新预览。`;toast("恢复未确认，请重新预览","error");}}
   finally{setHistoryBusy(false);}
 });
 
@@ -553,8 +669,8 @@ historyPurge.addEventListener("click",async()=>{
     // update the current-file quota or change any local/remote current file.
     setHistoryBusy(false);
     await readHistory();
-    historyStatus.textContent="历史版本已永久删除。"+historyStatus.textContent;
-  }catch(err){if(generation===historyGeneration)historyStatus.textContent=`删除未确认：${err}。请刷新历史并重新预览。`;}
+    historyStatus.textContent="历史版本已永久删除。"+historyStatus.textContent;toast("所选历史版本已永久删除","success");
+  }catch(err){if(generation===historyGeneration){historyStatus.textContent=`删除未确认：${err}。请刷新历史并重新预览。`;toast("历史删除未确认","error");}}
   finally{setHistoryBusy(false);}
 });
 
@@ -616,6 +732,9 @@ async function init() {
       const { state, message, quota } = event.payload;
       if(!archiveReady() && !String(message).startsWith("P2P 节点初始化失败"))return;
       syncLog.textContent = `同步状态: ${message}`;
+      const label={error:"同步遇到错误",offline:"存档连接暂不可用",conflict:"有同步冲突待处理",full:"存档空间已满",synced:"服务器已确认一次同步",warning:"同步有待处理提醒"}[state];
+      if(label&&state!==lastToastSyncState)toast(label,state==="synced"?"success":"warning");
+      lastToastSyncState=state;
       syncLog.className = state === "full" ? "status danger-text" : state === "warning" || state === "conflict" ? "status warn" : "status";
       if (quota) {
         renderQuota(quota);
@@ -655,11 +774,11 @@ document.getElementById("saveServerBtn").addEventListener("click", async () => {
     conflictControlRefresh.clear();el("conflictActions").replaceChildren();el("conflictActions").dataset.key="";conflictWorkerBusy=true;
     workspaceView.pendingCount=null;workspaceView.retrying=null;workspaceView.conflicts=null;workspaceView.queue="unknown";
     workspaceView.archiveSaved=true;workspaceView.archive="unknown";workspaceView.quota="unknown";updateOverview();
-    syncLog.textContent = "服务器配置已安全保存";
+    feedback("服务器配置已安全保存","服务器配置已保存","success");
     serverChanging=false;renderArchiveMode();
     await refreshServerState();
   } catch (err) {
-    syncLog.textContent = `保存失败: ${err}`;
+    feedback(`保存失败: ${err}`,"服务器配置保存未确认","error");
   } finally {serverChanging=false;el("saveServerBtn").disabled=historyBusy||workspaceView.readOnly;renderArchiveMode();}
 });
 
@@ -677,23 +796,23 @@ cleanupToggle.addEventListener("change", async () => {
     const res=await invoke("set_server_cleanup_settings", {autoCleanupEnabled:desired,retentionDays:3});
     if(version!==archiveConfigVersion||!archiveReady())return;
     cleanupKnown=true;cleanupLastEnabled=!!res.auto_cleanup_enabled;cleanupToggle.checked=cleanupLastEnabled;
-    syncLog.textContent=cleanupLastEnabled?"已开启服务器自动清理 3 天前文档（按最后修改时间移入回收站）":"已关闭自动清理（服务器默认永久存档）";
+    feedback(cleanupLastEnabled?"已开启服务器自动清理 3 天前文档（按最后修改时间移入回收站）":"已关闭自动清理（服务器默认永久存档）",cleanupLastEnabled?"已开启服务器自动清理":"已关闭服务器自动清理","success");
   }catch(err){
-    if(version===archiveConfigVersion){cleanupToggle.checked=cleanupLastEnabled;cleanupKnown=false;syncLog.textContent=`更新清理策略未确认：${err}，请刷新服务器状态`;}
+    if(version===archiveConfigVersion){cleanupToggle.checked=cleanupLastEnabled;cleanupKnown=false;feedback(`更新清理策略未确认：${err}，请刷新服务器状态`,"更新清理策略未确认","error");}
   }finally{cleanupChanging=false;renderArchiveMode();}
 });
 
 el("saveDirBtn").addEventListener("click",()=>saveSharedFolder(sharedDirInput.value));
 
-document.getElementById("refreshFilesBtn").addEventListener("click", refreshFileList);
+document.getElementById("refreshFilesBtn").addEventListener("click",()=>refreshFileList());
 
 document.getElementById("syncNowBtn").addEventListener("click", async () => {
   if (!invoke||!archiveReady()) return;
   try {
     await invoke("sync_now");
-    syncLog.textContent = "已触发全量扫描同步...";
+    feedback("已触发全量扫描同步...","已提交同步扫描请求");
   } catch (err) {
-    syncLog.textContent = `触发失败: ${err}`;
+    feedback(`触发失败: ${err}`,"同步扫描请求失败","error");
   }
 });
 
@@ -702,7 +821,7 @@ autostartToggle.addEventListener("change", async () => {
   try {
     await invoke("set_autostart_enabled", { enabled: autostartToggle.checked });
   } catch (err) {
-    syncLog.textContent = `设置开机自启失败: ${err}`;
+    feedback(`设置开机自启失败: ${err}`,"开机自启设置失败","error");
   }
 });
 
@@ -711,7 +830,7 @@ const pendingPair = document.getElementById("pendingPair");
 const trustedDeviceList = document.getElementById("trustedDeviceList");
 let qrTimer;
 let refreshingDevices = false;
-let previouslyPending=null;
+let previouslyPending=null, renderedPendingKey=null, renderedDevicesKey=null;
 
 function clearInvitation() {
   clearTimeout(qrTimer);
@@ -743,7 +862,8 @@ async function refreshTrustedDevices() {
   refreshingDevices = true;
   try {
     const {pending,devices}=await invoke("pairing_snapshot");
-    pendingPair.replaceChildren();
+    const pendingKey=pending?JSON.stringify([pending.request_id,pending.node_id,pending.label,pending.approved]):null;
+    if(pendingKey!==renderedPendingKey)pendingPair.replaceChildren();
     if (pairStatus.textContent.startsWith("可信设备状态暂不可用")) {
       pairStatus.textContent = "等待设备配对";
     }
@@ -752,6 +872,7 @@ async function refreshTrustedDevices() {
       else previouslyPending.approved=previouslyPending.approved||pending.approved;
       clearInvitation();
       pairStatus.textContent = pending.approved ? "等待手机领取授权" : "有设备申请配对，请核对指纹";
+      if(pendingKey!==renderedPendingKey){
       const description = document.createElement("p");
       description.textContent = `申请设备：${pending.label}，公钥：${pending.node_id}`;
       pendingPair.append(description);
@@ -764,14 +885,24 @@ async function refreshTrustedDevices() {
           makeButton("批准浏览和下载", () => invoke("approve_device_pairing", { requestId: pending.request_id })),
           makeButton("拒绝", () => invoke("deny_device_pairing", { requestId: pending.request_id })),
         );
-      }
+      }}
     } else if(previouslyPending || pairStatus.textContent==="等待手机领取授权" || pairStatus.textContent==="有设备申请配对，请核对指纹") {
       const claimed=previouslyPending?.approved&&!previouslyPending.alreadyTrusted&&devices.some(d=>d.node_id===previouslyPending.node_id);
       pairStatus.textContent=claimed?"手机已领取授权，现可浏览及下载电脑文件":"配对申请已结束，请查看已授权设备；如未完成，请重新配对";
       previouslyPending=null;
     }
+    renderedPendingKey=pendingKey;
     workspaceView.pairedCount=devices.length;updateOverview();
-    trustedDeviceList.replaceChildren();
+    // Keep the actual buttons/expanded fingerprint in the DOM across activity
+    // polls when labels and permissions are unchanged, preserving keyboard focus.
+    const devicesKey=JSON.stringify(devices.map(d=>[d.node_id,d.label,d.list,d.download,d.upload]));
+    const activityText=device=>Number.isSafeInteger(device.active_download_requests)&&device.active_download_requests>0?`正在处理 ${device.active_download_requests} 个下载请求`:Number.isSafeInteger(device.last_access_seconds_ago)?`最近认证访问：${device.last_access_seconds_ago<60?device.last_access_seconds_ago+" 秒前":Math.floor(device.last_access_seconds_ago/60)+" 分钟前"}（非实时在线状态）`:"本次运行尚无经认证访问（不代表离线）";
+    if(devicesKey===renderedDevicesKey){
+      const nodes=trustedDeviceList.querySelectorAll(".device-activity");
+      devices.forEach((device,index)=>{const text=activityText(device);if(nodes[index]&&nodes[index].textContent!==text)nodes[index].textContent=text;});
+      return;
+    }
+    renderedDevicesKey=devicesKey;trustedDeviceList.replaceChildren();
     if (devices.length === 0) {
       trustedDeviceList.textContent = "尚无已配对设备";
     }
@@ -783,7 +914,7 @@ async function refreshTrustedDevices() {
       const details=document.createElement("details"),summary=document.createElement("summary"),fingerprint=document.createElement("p");
       summary.textContent="设备公钥";fingerprint.className="status identity";fingerprint.textContent=device.node_id;details.append(summary,fingerprint);text.append(details);
       const recent=document.createElement("small");recent.className="status device-activity";
-      recent.textContent=Number.isSafeInteger(device.active_download_requests)&&device.active_download_requests>0?`正在处理 ${device.active_download_requests} 个下载请求`:Number.isSafeInteger(device.last_access_seconds_ago)?`最近认证访问：${device.last_access_seconds_ago<60?device.last_access_seconds_ago+" 秒前":Math.floor(device.last_access_seconds_ago/60)+" 分钟前"}（非实时在线状态）`:"本次运行尚无经认证访问（不代表离线）";
+      recent.textContent=activityText(device);
       text.append(recent);
       row.append(text,makeButton("修改备注",async()=>{
         const label=window.prompt("修改电脑上的设备备注（1–64 个字符，访问权限不变）",device.label);
@@ -800,8 +931,8 @@ async function refreshTrustedDevices() {
   } catch (error) {
     workspaceView.pairedCount=null;updateOverview();
     pairStatus.textContent = `可信设备状态暂不可用：${error}`;
-    pendingPair.replaceChildren();
-    trustedDeviceList.replaceChildren();
+    pendingPair.replaceChildren();renderedPendingKey=null;
+    trustedDeviceList.replaceChildren();renderedDevicesKey=null;
   } finally {
     refreshingDevices = false;
   }
@@ -1016,7 +1147,7 @@ async function refreshSyncQueue() {
         caption.textContent=item.relative_path;
         const keep=document.createElement("button"),copy=document.createElement("button"),overwrite=document.createElement("button"),cancel=document.createElement("button"),detail=document.createElement("span");
         for(const control of [keep,copy,overwrite,cancel])control.className="secondary";
-        keep.textContent="保留远端，暂不上传";copy.textContent="另存服务器副本";overwrite.textContent="预览并覆盖远端";cancel.textContent="取消";cancel.hidden=true;
+        keep.textContent="保留远端，暂不上传";copy.textContent="另存服务器副本";overwrite.textContent="预览并覆盖远端";cancel.textContent="取消";cancel.dataset.conflictCancel="true";cancel.hidden=true;
         detail.className="status";detail.hidden=true;copy.hidden=!item.copy_path;
         let choice=null,overwriteNonce=null,processing=false;
         function renderControls(){
@@ -1053,7 +1184,7 @@ async function refreshSyncQueue() {
               (exists?`远端版本 ${formatSize(view.remote_size_bytes)}。确认后先保存远端旧版本，再使用本地版本。`:
                 "远端文件已不存在。确认后重新存档此本地版本。")+
               " 本地文件不变，预览两分钟内有效。";
-          }catch(err){syncLog.textContent="无法预览冲突："+err;resetChoice();}
+          }catch(err){feedback("无法预览冲突："+err,"无法预览冲突","error");resetChoice();}
           finally{processing=false;renderControls();}
         }
         async function processChoice(which){
@@ -1069,15 +1200,15 @@ async function refreshSyncQueue() {
             if(which==="overwrite"){
               const nonce=overwriteNonce;overwriteNonce=null;
               await invoke("confirm_conflict_overwrite",{nonce});
-              syncLog.textContent="已明确覆盖并确认远端版本，本地文件原样保留";
+              feedback("已明确覆盖并确认远端版本，本地文件原样保留","已确认远端版本","success");
               await refreshServerFiles();
             }else{
               const result=await invoke(which==="copy"?"copy_conflict_revision":"keep_remote_revision",{path:item.relative_path,actionId:item.action_id});
-              if(which==="copy"){syncLog.textContent="副本已保存："+result;await refreshServerFiles();}
+              if(which==="copy"){feedback("副本已保存："+result,"服务器副本已保存","success");await refreshServerFiles();}
             }
             actions.dataset.key="";
             await refreshSyncQueue();
-          }catch(err){syncLog.textContent="未能处理冲突："+err;resetChoice();}
+          }catch(err){feedback("未能处理冲突："+err,"冲突操作未完成","error");resetChoice();}
           finally{processing=false;renderControls();}
         }
         keep.addEventListener("click",()=>processChoice("keep"));
@@ -1100,14 +1231,14 @@ async function refreshSyncQueue() {
 document.getElementById("pauseSyncBtn").addEventListener("click", async (event) => {
   if (!invoke||!archiveReady()) return;
   event.target.disabled = true;
-  try { await invoke("toggle_sync_pause"); await refreshSyncQueue(); }
-  catch (err) { syncLog.textContent = `暂停设置失败: ${err}`; }
+  try { await invoke("toggle_sync_pause"); await refreshSyncQueue();toast("同步设置已更新","success"); }
+  catch (err) { feedback(`暂停设置失败: ${err}`,"暂停设置未确认","error"); }
   finally { event.target.disabled = false; }
 });
 document.getElementById("retryPendingBtn").addEventListener("click", async () => {
   if (!invoke||!archiveReady()) return;
-  try { await invoke("retry_sync_pending"); await refreshSyncQueue(); }
-  catch (err) { syncLog.textContent = `重试失败: ${err}`; }
+  try { await invoke("retry_sync_pending"); await refreshSyncQueue();toast("已提交重试请求"); }
+  catch (err) { feedback(`重试失败: ${err}`,"重试请求失败","error"); }
 });
 
 const pollQueue = guardedPoll(refreshSyncQueue);

@@ -21,3 +21,30 @@
 .archive-controls{margin:0;padding:0;border:0;min-width:0}.archive-guide{display:grid;gap:8px;justify-items:start}.archive-guide .status{margin:0}#archiveQrBox{margin-top:12px}#archiveQrBox svg{display:block;width:min(280px,100%);height:auto;fill:initial;stroke:none;background:#fff;border-radius:5px}
 
 .folder-breadcrumb{display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin:9px 0}.folder-breadcrumb>button{min-height:28px;padding:3px 8px}.folder-label{justify-content:flex-start;text-align:left;overflow-wrap:anywhere}.file-actions{display:flex;flex-wrap:wrap;gap:5px}.device-activity{display:block;margin-top:4px}
+
+/* Real-state feedback, scoped type controls and file recognition. */
+.status-strip{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:8px}
+.capsule{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);background:var(--surface);color:var(--sub);border-radius:999px;padding:4px 10px;font-size:.85em;font-weight:600;overflow-wrap:anywhere}
+.capsule::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
+.capsule[data-tone=ok]{color:var(--accent)}.capsule[data-tone=warning]{color:var(--warning)}
+.toast-stack{position:fixed;top:12px;right:12px;z-index:10;width:min(300px,calc(100vw - 92px));display:grid;gap:6px;pointer-events:none}
+.toast{border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:8px;padding:10px 12px;background:var(--surface);color:var(--ink);box-shadow:0 4px 16px #0002;font-size:.9em;overflow-wrap:anywhere}
+.toast[data-tone=error]{border-left-color:var(--danger)}.toast[data-tone=warning]{border-left-color:var(--warning)}
+.file-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:10px;color:var(--sub);font-size:13px;margin:8px 0}
+.file-toolbar label{display:flex;align-items:center;flex-wrap:wrap;gap:7px;max-width:100%}.file-toolbar select{max-width:100%;min-width:0}
+.file-name{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0;overflow-wrap:anywhere}.file-name>span{min-width:0}
+.file-icon{color:var(--sub)}.file-icon.document{color:var(--accent)}.file-icon.sheet{color:#258a63}.file-icon.image{color:#9561c7}.file-icon.media{color:#ca742b}.file-icon.code{color:#167f9c}.file-icon.zip,.file-icon.folder{color:var(--warning)}
+:root[data-theme=dark] .file-icon.sheet{color:#7adcb2}:root[data-theme=dark] .file-icon.image{color:#c7a8f2}:root[data-theme=dark] .file-icon.media{color:#f3bd83}:root[data-theme=dark] .file-icon.code{color:#78d4e8}
+@media(prefers-color-scheme:dark){:root:not([data-theme]) .file-icon.sheet{color:#7adcb2}:root:not([data-theme]) .file-icon.image{color:#c7a8f2}:root:not([data-theme]) .file-icon.media{color:#f3bd83}:root:not([data-theme]) .file-icon.code{color:#78d4e8}}
+.file-type{font-size:.8em;color:var(--sub);border:1px solid var(--line);border-radius:4px;padding:0 5px;white-space:normal}
+.empty-state{text-align:center;padding:22px 10px}.empty-state button{margin:8px;display:inline-flex}
+.loading-state::after{content:"";display:block;width:min(180px,85%);height:7px;margin:12px auto 0;border-radius:5px;background:var(--inset);border:1px solid var(--line)}
+.shortcut-hint{font-size:12px;color:var(--sub)}
+/* Keep the update dot accessible/visible when the nav title collapses. */
+@media(max-width:800px){.nav{position:relative}.nav .update-dot:not([hidden]){display:block;position:absolute;right:5px;top:5px}.nav .sr-only{display:block}}
+@media(max-width:680px){#page-files table{table-layout:fixed}#page-files th,#page-files td{white-space:normal;overflow-wrap:anywhere}#page-files th:first-child{width:39%}#page-files th:last-child{width:30%}#page-files .file-actions button{max-width:100%;min-width:0;padding:5px}#page-files .folder-label{padding:2px;max-width:100%;min-width:0}#page-files .file-type{display:none}.toast-stack{top:4px;right:4px}.toast{padding:6px 9px}}
+.alerts{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,300px);gap:6px 12px;align-items:start}
+.status-strip{grid-column:1;margin:0}.toast-stack{position:relative;top:auto;right:auto;grid-column:2;grid-row:1/4;width:100%;justify-self:end}
+.alerts>p{grid-column:1}.toast-stack:empty{display:none}.alerts:has(.toast-stack:empty){grid-template-columns:minmax(0,1fr)}
+@media(max-width:680px){.alerts{grid-template-columns:minmax(0,1fr)}.toast-stack{grid-column:1;grid-row:auto;width:min(100%,300px);top:auto;right:auto}}
+@media(max-width:680px){#page-files .file-type{display:inline;position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden;padding:0;border:0}}
