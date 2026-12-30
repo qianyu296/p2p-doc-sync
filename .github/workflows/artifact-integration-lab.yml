@@ -29,6 +29,8 @@ jobs:
       attempt: ${{ steps.source.outputs.attempt }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Bind artifacts to candidate workflow
         id: source
         env:
@@ -37,7 +39,13 @@ jobs:
           set -euo pipefail
           [[ "$BUILD_RUN_ID" =~ ^[1-9][0-9]*$ ]]
           [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
-          test "$EXPECTED_SHA" = "$GITHUB_SHA"
+          # Allow a later test-harness-only correction without rebuilding the
+          # already verified candidate. Any other tree change is rejected.
+          git merge-base --is-ancestor "$EXPECTED_SHA" "$GITHUB_SHA"
+          git diff --exit-code --no-ext-diff --no-renames "$EXPECTED_SHA" "$GITHUB_SHA" -- . \
+            ':(exclude).github/workflows/artifact-integration-lab.yml' \
+            ':(exclude)test_release_workflows.py'
+          printf 'Exact candidate %s; lab harness %s\n' "$EXPECTED_SHA" "$GITHUB_SHA"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID" > "$RUNNER_TEMP/build-run.json"
           attempt="$(python3 artifact_manifest.py verify-run --repository "$GITHUB_REPOSITORY" --sha "$EXPECTED_SHA" --run-id "$BUILD_RUN_ID" --run-json "$RUNNER_TEMP/build-run.json")"
           echo "attempt=$attempt" >> "$GITHUB_OUTPUT"
@@ -51,6 +59,8 @@ jobs:
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.expected_sha }}
       - uses: actions/download-artifact@v4
         with:
           name: archive-server-linux
@@ -212,6 +222,8 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.expected_sha }}
       - uses: actions/download-artifact@v4
         with:
           name: windows-binaries
@@ -303,6 +315,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.expected_sha }}
       - uses: actions/download-artifact@v4
         with:
           name: archive-server-linux
@@ -437,8 +451,11 @@ jobs:
                       adb('shell','am','start','-W','-n',activity)
                       wait_node('files first',text_contains('尚未配对电脑'),45)
                       tap(wait_node('archive source',text_is('服务器存档')))
-                      tap(wait_node('configure archive',text_contains('连接存档服务')))
-                      scroll_find('server config',text_contains('服务器连接设置'))
+                      # Do not tap the substring in the '尚未连接存档服务'
+                      # status heading. Wait for the exact action and destination.
+                      tap(wait_node('configure archive',text_is('连接存档服务')))
+                      wait_node('my settings opened',text_is('已配对设备'))
+                      scroll_find('server config',text_is('服务器连接设置'))
                       edit_field('服务器地址',url)
                       edit_field('独立设备访问凭据',device_token)
                       tap(scroll_find('save and connect',text_contains('保存并连接')))
