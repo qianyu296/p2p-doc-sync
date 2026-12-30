@@ -39,6 +39,7 @@ use tokio_util::io::ReaderStream;
 pub struct AppState {
     pub config: Arc<RwLock<ServerConfig>>,
     pub cleanup_config_path: std::path::PathBuf,
+    pub resume_store: Arc<crate::upload_resume::ResumeStore>,
     pub sandbox: Arc<SharedSandbox>,
     pub peers: Arc<RwLock<HashMap<String, PeerRecord>>>,
     pub archive_auth: Arc<RwLock<ArchiveAuthStore>>,
@@ -99,6 +100,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/quota", get(get_quota))
         .route("/api/files", get(list_files))
         .route("/api/files/upload", post(upload_file))
+        .route(
+            "/api/files/upload-resume/start",
+            post(crate::upload_resume::start),
+        )
+        .route(
+            "/api/files/upload-resume/chunk/{id}",
+            post(crate::upload_resume::chunk),
+        )
+        .route(
+            "/api/files/upload-resume/finish/{id}",
+            post(crate::upload_resume::finish),
+        )
         .route("/api/files/download/{*path}", get(download_file))
         .route(
             "/api/files/download-verified/{*path}",
@@ -208,7 +221,13 @@ async fn require_auth(
             | "/api/peers"
             | "/api/settings/cleanup",
         ) => Access::Read,
-        (&Method::POST, "/api/files/upload") => Access::Upload,
+        (
+            &Method::POST,
+            "/api/files/upload"
+            | "/api/files/upload-resume/start"
+            | "/api/files/upload-resume/chunk/{id}"
+            | "/api/files/upload-resume/finish/{id}",
+        ) => Access::Upload,
         (&Method::DELETE, "/api/files/{*path}") => Access::Delete,
         (
             &Method::POST,
@@ -306,15 +325,15 @@ async fn list_files(State(state): State<AppState>) -> Result<Json<Vec<FileEntry>
     Ok(Json(entries))
 }
 
-type UploadError = (StatusCode, String);
+pub(crate) type UploadError = (StatusCode, String);
 
-fn storage_error(_: impl std::fmt::Display) -> UploadError {
+pub(crate) fn storage_error(_: impl std::fmt::Display) -> UploadError {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         "archive storage operation failed".into(),
     )
 }
-fn lease_error(e: WriteError) -> UploadError {
+pub(crate) fn lease_error(e: WriteError) -> UploadError {
     match e {
         WriteError::Busy => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -330,7 +349,7 @@ fn lease_error(e: WriteError) -> UploadError {
         ),
     }
 }
-fn existing_snapshot(
+pub(crate) fn existing_snapshot(
     sb: &SharedSandbox,
     relative: &str,
 ) -> Result<(u64, Option<String>), UploadError> {

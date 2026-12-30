@@ -2,6 +2,7 @@ mod auth;
 mod config;
 mod quota;
 mod routes;
+mod upload_resume;
 mod writes;
 
 use config::ServerConfig;
@@ -29,6 +30,10 @@ async fn main() -> anyhow::Result<()> {
     let _instance_lock = sandbox.acquire_archive_instance()?;
     let auth_store = auth::ArchiveAuthStore::open(sandbox.root(), state_dir)?;
     let cleanup_config_path = auth_store.state_directory().join("cleanup-policy.json");
+    let resume_store = Arc::new(upload_resume::ResumeStore::open(
+        auth_store.state_directory().join("upload-resume"),
+        config.quota_bytes,
+    )?);
     if let Some(policy) = config::load_cleanup_settings(&cleanup_config_path)? {
         config.auto_cleanup_enabled = policy.auto_cleanup_enabled;
         config.retention_days = policy.retention_days;
@@ -42,6 +47,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         config: shared_config.clone(),
         cleanup_config_path,
+        resume_store,
         sandbox: sandbox.clone(),
         peers: Arc::new(RwLock::new(HashMap::new())),
         archive_auth,
@@ -59,11 +65,21 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let writes = state.writes.clone();
+    let resume_store = state.resume_store.clone();
     // Background task: periodically clean up files with mtime > 3 days when enabled.
     tokio::spawn(async move {
         let mut ticker = interval(Duration::from_secs(3600));
         loop {
             ticker.tick().await;
+            let manager = writes.clone();
+            let store = resume_store.clone();
+            match tokio::task::spawn_blocking(move || store.prune(|path| manager.path_active(path)))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn!("upload resume cleanup failed: {error}"),
+                Err(error) => warn!("upload resume cleanup task failed: {error}"),
+            }
             let cfg = shared_config.read().await;
             if cfg.auto_cleanup_enabled {
                 let Ok(guard) = writes.commit.clone().try_lock_owned() else {
