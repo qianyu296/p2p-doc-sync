@@ -13,7 +13,7 @@ jobs:
   windows-dpapi:
     name: Windows protected identity runtime tests (no desktop package)
     runs-on: windows-latest
-    timeout-minutes: 8
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -33,6 +33,24 @@ jobs:
           rand = "=0.8.8"
           tempfile = "=3.27.0"
           windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+          '@ | Set-Content (Join-Path $dir "Cargo.toml")
+          cargo test --manifest-path (Join-Path $dir "Cargo.toml")
+
+      - name: Run the exact Windows sandbox module including junction and hardlink tests
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "windows-sandbox-tests"
+          New-Item -ItemType Directory -Path (Join-Path $dir "src") -Force | Out-Null
+          Copy-Item "crates/shared-core/src/sandbox.rs" (Join-Path $dir "src/lib.rs")
+          @'
+          [package]
+          name = "windows-sandbox-tests"
+          version = "0.0.0"
+          edition = "2021"
+          [dependencies]
+          thiserror = "=2.0.24"
+          tempfile = "=3.27.0"
+          windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
           '@ | Set-Content (Join-Path $dir "Cargo.toml")
           cargo test --manifest-path (Join-Path $dir "Cargo.toml")
 
