@@ -606,6 +606,22 @@ pub struct TransferReceipt {
     pub transport: PathObservation,
 }
 
+/// Written bytes of the current snapshot, not a verified file receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DownloadPhase {
+    Receiving = 0,
+    Verifying = 1,
+    Published = 2,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct DownloadProgress {
+    pub written_bytes: u64,
+    pub total_bytes: u64,
+    pub resumed_bytes: u64,
+    pub phase: DownloadPhase,
+}
+
 pub struct TrustedSession {
     conn: iroh::endpoint::Connection,
 }
@@ -747,6 +763,17 @@ impl TrustedSession {
         destination: &Path,
         private_cache: &Path,
     ) -> Result<TransferReceipt> {
+        self.download_resumable_with_progress(token, relative_path, destination, private_cache, |_| {}).await
+    }
+
+    pub async fn download_resumable_with_progress(
+        &self,
+        token: &str,
+        relative_path: &str,
+        destination: &Path,
+        private_cache: &Path,
+        mut report: impl FnMut(DownloadProgress) + Send,
+    ) -> Result<TransferReceipt> {
         use crate::resume_cache::{ResumeCache, ResumeManifest};
         let started = Instant::now();
         let mut transport = PathObservation::new();
@@ -817,6 +844,10 @@ impl TrustedSession {
                 let _ = tokio::task::spawn_blocking(move || cache.clear()).await?;
                 bail!("invalid peer snapshot version");
             }
+            const MAX_MOBILE_DOWNLOAD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+            if size > MAX_MOBILE_DOWNLOAD_BYTES {
+                bail!("file exceeds mobile transfer limit");
+            }
             let manifest = ResumeManifest::new(version, size)?;
             if offset > 0 && previous.as_ref() != Some(&manifest) {
                 drop(recv);
@@ -834,8 +865,16 @@ impl TrustedSession {
             .await??;
             cache = prepared;
             let mut output = tokio::fs::File::from_std(handle);
-            let verified = receive_resume_body(&mut recv, &mut output, size, offset, || {
-                transport.sample(&self.conn)
+            report(DownloadProgress {
+                written_bytes: offset, total_bytes: size, resumed_bytes: offset,
+                phase: if offset == size { DownloadPhase::Verifying } else { DownloadPhase::Receiving },
+            });
+            let verified = receive_resume_body(&mut recv, &mut output, size, offset, |written_bytes| {
+                transport.sample(&self.conn);
+                report(DownloadProgress {
+                    written_bytes, total_bytes: size, resumed_bytes: offset,
+                    phase: if written_bytes == size { DownloadPhase::Verifying } else { DownloadPhase::Receiving },
+                });
             })
             .await;
             match verified {
@@ -862,6 +901,10 @@ impl TrustedSession {
                     let dest = destination.to_path_buf();
                     tokio::task::spawn_blocking(move || cache.publish(&dest)).await??;
                     transport.sample(&self.conn);
+                    report(DownloadProgress {
+                        written_bytes: size, total_bytes: size, resumed_bytes: offset,
+                        phase: DownloadPhase::Published,
+                    });
                     return Ok(TransferReceipt {
                         size_bytes: size,
                         resumed_bytes: offset,
@@ -916,7 +959,7 @@ async fn receive_resume_body<
     output: &mut F,
     size: u64,
     offset: u64,
-    mut sample: impl FnMut(),
+    mut sample: impl FnMut(u64),
 ) -> Result<Option<String>> {
     let mut hash = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
@@ -947,7 +990,7 @@ async fn receive_resume_body<
         hash.update(&buffer[..count]);
         output.write_all(&buffer[..count]).await?;
         remaining -= count as u64;
-        sample();
+        sample(size - remaining);
     }
     output.flush().await?;
     let expected = crate::integrity::sha256_hex(&hash.finalize().into());
@@ -1718,7 +1761,11 @@ mod tests {
             .unwrap()
             .port();
         let addr = format!("127.0.0.1:{port}");
-        let bytes: Vec<u8> = (0..256 * 1024).map(|i| (i % 253) as u8).collect();
+        let large = std::env::var("P2P_LARGE_LAB").ok().as_deref() == Some("1");
+        let size: usize = if large { 128 * 1024 * 1024 } else { 256 * 1024 };
+        let prefix: usize = if large { 32 * 1024 * 1024 } else { 65536 };
+        let bytes: Vec<u8> = (0..size).map(|i| (i % 253) as u8).collect();
+        let lab_start = Instant::now();
         let version = "d".repeat(64);
         let digest = crate::integrity::sha256_hex(&Sha256::digest(&bytes).into());
         let task = tokio::spawn({
@@ -1738,7 +1785,7 @@ mod tests {
                     else {
                         panic!("unexpected request")
                     };
-                    assert_eq!(offset, if attempt == 0 { 0 } else { 65536 });
+                    assert_eq!(offset, if attempt == 0 { 0 } else { prefix as u64 });
                     assert_eq!(
                         requested,
                         if attempt == 0 {
@@ -1759,7 +1806,7 @@ mod tests {
                     .await
                     .unwrap();
                     if attempt == 0 {
-                        send.write_all(&bytes[..65536]).await.unwrap();
+                        send.write_all(&bytes[..prefix]).await.unwrap();
                         send.finish().unwrap();
                     } else {
                         send.write_all(&bytes[offset as usize..]).await.unwrap();
@@ -1792,13 +1839,27 @@ mod tests {
             .await
             .is_err());
         assert_eq!(std::fs::read(&dest).unwrap(), b"previous verified");
+        let mut observed = Vec::new();
         let receipt = session
-            .download_resumable_with_receipt("fixture-token", "a", &dest, &cache)
+            .download_resumable_with_progress("fixture-token", "a", &dest, &cache, |p| observed.push(p))
             .await
             .unwrap();
-        assert_eq!(receipt.resumed_bytes, 65536);
+        assert_eq!(observed.first().unwrap().written_bytes, prefix as u64);
+        assert_eq!(observed.last().unwrap().phase, DownloadPhase::Published);
+        assert!(observed.iter().all(|p| p.written_bytes<=p.total_bytes && p.resumed_bytes==prefix as u64));
+        assert!(observed.windows(2).all(|w| w[0].written_bytes<=w[1].written_bytes));
+        assert_eq!(observed.last().unwrap().written_bytes, bytes.len() as u64);
+        assert_eq!(receipt.resumed_bytes, prefix as u64);
         assert_eq!(receipt.sha256, digest);
         assert_eq!(std::fs::read(dest).unwrap(), bytes);
+        assert!(receipt.transport.observed_direct);
+        if large {
+            println!("LARGE_P2P_METRICS {}", serde_json::json!({
+                "scope":"isolated localhost direct QUIC, actual interrupted body and native cache",
+                "file_bytes": size, "prefix_bytes": prefix, "suffix_bytes": size-prefix,
+                "sha256_matched":true,"elapsed_ms":lab_start.elapsed().as_millis()
+            }));
+        }
         phone.close().await;
         pc.close().await;
         task.abort();
@@ -2653,7 +2714,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("share");
         std::fs::create_dir(&root).unwrap();
-        let fixture = vec![0x63_u8; 128 * 1024];
+        let large = std::env::var("P2P_LARGE_LAB").ok().as_deref() == Some("1");
+        let fixture = vec![0x63_u8; if large { 128 * 1024 * 1024 } else { 128 * 1024 }];
+        let relay_prefix: usize = if large { 32 * 1024 * 1024 } else { 32768 };
         std::fs::write(root.join("fixture.bin"), &fixture).unwrap();
         let owner = Arc::new(Mutex::new(
             OwnerDeviceState::open(temp.path().join("registry.json")).unwrap(),
@@ -2753,9 +2816,9 @@ mod tests {
             else {
                 panic!("relay resume header missing")
             };
-            let mut prefix = vec![0u8; 32768];
+            let mut prefix = vec![0u8; relay_prefix];
             recv.read_exact(&mut prefix).await.unwrap();
-            assert_eq!(prefix, fixture[..32768]);
+            assert_eq!(prefix, fixture[..relay_prefix]);
             drop(recv);
             let cache =
                 ResumeCache::open(&cache_root, &pc_id.to_string(), &token, "fixture.bin").unwrap();
@@ -2767,6 +2830,7 @@ mod tests {
         }
         // Stop the actual relay while both endpoints and their keys stay alive.
         // There must be no hidden public fallback or false successful response.
+        let large_resume_start = Instant::now();
         server.shutdown().await.unwrap();
         timeout(Duration::from_secs(12), async {
             loop {
@@ -2818,9 +2882,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resumed.size_bytes, fixture.len() as u64);
-        assert_eq!(resumed.resumed_bytes, 32768);
+        assert_eq!(resumed.resumed_bytes, relay_prefix as u64);
         assert!(resumed.transport.observed_relay);
         assert_eq!(std::fs::read(second).unwrap(), fixture);
+        if large {
+            println!("LARGE_P2P_METRICS {}", serde_json::json!({
+                "scope":"isolated forced private HTTPS relay, relay restart and native cache",
+                "file_bytes":fixture.len(),"prefix_bytes":relay_prefix,
+                "suffix_bytes":fixture.len()-relay_prefix,"sha256_matched":true,
+                "restart_resume_elapsed_ms":large_resume_start.elapsed().as_millis()
+            }));
+        }
         assert!(owner.lock().await.revoke(phone_id).unwrap());
         assert!(reconnected.list(&token).await.is_err());
         println!("PASS private relay outage, explicit network refresh and reconnect retain trusted identity");
