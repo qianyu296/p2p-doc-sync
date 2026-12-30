@@ -8,3 +8,6 @@
 
 /* First-run guide is a real-state card, not a persistent promotional hero. */
 .onboarding{border-color:var(--accent);margin-top:12px}.onboarding-head{margin:0 0 12px;align-items:start}.onboarding-head h2{font-size:17px}.onboarding-steps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));list-style:none;margin:12px 0 18px;padding:0;gap:8px}.onboarding-steps li{border-top:3px solid var(--line);padding-top:7px;color:var(--sub);font-size:12px;overflow-wrap:anywhere}.onboarding-steps li[aria-current=step]{color:var(--accent);border-top-color:var(--accent);font-weight:650}.onboarding-steps li.completed{border-top-color:var(--accent)}.onboarding p{margin:6px 0 12px}.path-draft{background:var(--inset);padding:12px;border-radius:7px;overflow-wrap:anywhere}.path-draft strong{display:block;margin-bottom:12px}.path-draft .row{margin-bottom:0}
+
+#diagnosticText{display:block;width:100%;max-width:100%;min-height:190px;resize:vertical;border:1px solid var(--line);border-radius:7px;background:var(--inset);color:var(--ink);padding:10px 12px;font:inherit;font-size:13px;line-height:1.6;margin:10px 0;overflow-wrap:anywhere}
+#diagnosticText:focus-visible{outline:3px solid var(--accent);outline-offset:2px}

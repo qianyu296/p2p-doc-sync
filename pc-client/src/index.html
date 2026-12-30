@@ -145,6 +145,13 @@
     <h3>启动与后台</h3>
     <label><input type="checkbox" id="autostartToggle" /> 开机自启（静默最小化到系统托盘）</label>
   </div>
+<div class="card">
+    <h3>连接诊断</h3>
+    <p class="muted">仅显示最近确认的状态和数量。诊断不含文件名、路径、地址、密钥、令牌或原始错误；可主动复制给维护人员。</p>
+    <textarea id="diagnosticText" aria-label="脱敏连接诊断" readonly rows="11"></textarea>
+    <div class="row"><button id="diagnosticRefresh" class="secondary">重新检查</button><button id="diagnosticCopy">复制脱敏诊断</button></div>
+    <p id="diagnosticStatus" class="status" role="status" aria-live="polite">状态以最近检查为准。</p>
+  </div>
 <details class="advanced"><summary>高级连接设置 <span class="muted">仅在需要服务器或异地互联时配置</span></summary>  <div class="card">
     <h3>存档服务</h3>
     <div class="row">

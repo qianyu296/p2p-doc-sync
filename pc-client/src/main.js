@@ -29,7 +29,7 @@ const serverFileCount = document.getElementById("serverFileCount");
 
 // The shell renders only confirmed backend state. Navigation never changes grants,
 // sync settings or connection policy.
-const workspaceView = { configured: false, sharedPath: null, localFiles: null, pairedCount: null, pendingCount: null, archive: "unknown", readOnly: false };
+const workspaceView = { configured: false, sharedPath: null, localFiles: null, pairedCount: null, pendingCount: null, archive: "unknown", readOnly: false, relay: "unknown", quota: "unknown", queue: "unknown", retrying: null, conflicts: null };
 const el = (id) => document.getElementById(id);
 let recentRendered, localListRequest=0, archiveListRequest=0, archiveConfigVersion=0, serverChanging=false;
 let wizardStarted=false,wizardDismissed=false,wizardDraft=null,pickerBusy=false,sharedChanging=false;
@@ -115,7 +115,49 @@ async function saveSharedFolder(path,wizard=false) {
     }catch(_){}
   }finally{sharedChanging=false;refreshOnboarding();}
 }
+// Intentionally format a fixed allowlist. Never serialize a config, backend
+// response, file row, error, identity or URL into the support clipboard.
+function diagnosticText() {
+  const v=workspaceView;
+  const labels={
+    archive:{unknown:"未验证",not_configured:"未配置",verified:"最近验证通过",unavailable:"最近验证失败"},
+    relay:{unknown:"未检查",restart:"已保存，等待重启",off:"关闭",connected:"最近检查已连通",disconnected:"已配置，最近检查未连通",unavailable:"状态不可用"},
+    quota:{unknown:"未验证",normal:"充足",warning:"接近上限",full:"已满"},
+    queue:{unknown:"未检查",unavailable:"不可用",active:"运行中",paused:"已暂停"},
+  };
+  const label=(kind,value)=>Object.hasOwn(labels[kind],value)?labels[kind][value]:"未知";
+  return [
+    "Doc Sync 连接诊断 v1 · Windows",
+    "配置："+(!v.configured?"未读取":v.readOnly?"已锁定":"可用"),
+    "共享："+(!v.configured?"未知":v.sharedPath?"已配置":"未配置"),
+    "文件读取："+(Array.isArray(v.localFiles)?"最近成功":"未确认"),
+    "可信设备："+safeCount(v.pairedCount),
+    "存档授权："+label("archive",v.archive),
+    "存档空间："+label("quota",v.archive==="verified"?v.quota:"unknown"),
+    "私有中继："+label("relay",v.relay),
+    "同步任务："+label("queue",v.queue),
+    "待同步："+safeCount(v.pendingCount)+"；待重试："+safeCount(v.retrying)+"；冲突："+safeCount(v.conflicts),
+  ].join("\n");
+}
+function updateDiagnostic() {
+  const box=el("diagnosticText"), value=diagnosticText();
+  if(box.value!==value) box.value=value;
+}
+let diagnosticRefreshing=false;
+async function refreshDiagnostic() {
+  if(!invoke||diagnosticRefreshing)return;
+  diagnosticRefreshing=true;el("diagnosticRefresh").disabled=true;
+  el("diagnosticStatus").textContent="正在重新检查已配置的服务…";
+  try {
+    const jobs=[refreshTrustedDevices(),refreshRelayState(),refreshSyncQueue()];
+    if(workspaceView.sharedPath)jobs.push(refreshFileList());
+    if(workspaceView.archive!=="not_configured"&&workspaceView.configured)jobs.push(refreshServerState());
+    await Promise.allSettled(jobs);
+    updateDiagnostic();el("diagnosticStatus").textContent="已更新检查结果；未验证不代表已连通。";
+  } finally {diagnosticRefreshing=false;el("diagnosticRefresh").disabled=false;}
+}
 function updateOverview() {
+  updateDiagnostic();
   refreshOnboarding();
   el("metricFiles").textContent = safeCount(workspaceView.localFiles?.length);
   el("metricDevices").textContent = safeCount(workspaceView.pairedCount);
@@ -226,6 +268,8 @@ function formatSize(bytes) {
 
 function renderQuota(quota) {
   if (!quota) return;
+  workspaceView.quota=quota.is_full===true?"full":quota.warning_reached===true?"warning":"normal";
+  updateDiagnostic();
   const pct = quota.limit_bytes > 0 ? Math.min(100, (quota.used_bytes / quota.limit_bytes) * 100) : 0;
   const label = `${formatSize(quota.used_bytes)} / ${formatSize(quota.limit_bytes)} (${pct.toFixed(1)}%)`;
   const suffix = quota.is_full ? " — 空间已满，已阻止上传" : quota.warning_reached ? " — 警告：超过 90%" : "";
@@ -272,7 +316,7 @@ async function refreshServerState() {
     workspaceView.archive="verified";updateOverview();
   } catch (err) {
     if(configVersion!==archiveConfigVersion||serverChanging)return;
-    workspaceView.archive=workspaceView.archive==="not_configured"?"not_configured":"unavailable";updateOverview();
+    workspaceView.archive=workspaceView.archive==="not_configured"?"not_configured":"unavailable";workspaceView.quota="unknown";updateOverview();
     quotaStatus.textContent = `获取空间状态失败: ${err}`;
     quotaStatus.className = "status";quotaBar.style.width="0%";
   }
@@ -520,7 +564,7 @@ document.getElementById("saveServerBtn").addEventListener("click", async () => {
     authTokenInput.placeholder = "管理员 Token 已安全保存（同地址可留空）";
     resetArchiveDevices();
     resetHistory();
-    workspaceView.archive="unknown";updateOverview();
+    workspaceView.archive="unknown";workspaceView.quota="unknown";updateOverview();
     syncLog.textContent = "服务器配置已安全保存";
     serverChanging=false;
     await refreshServerState();
@@ -786,15 +830,19 @@ async function refreshRelayState() {
   if (!invoke) return;
   try {
     const state = await invoke("get_relay_state");
-    if ((state.active_url || "") !== state.saved_url) {
+    if ((state.active_url || "") !== (state.saved_url || "")) {
+      workspaceView.relay="restart";
       relayStatus.textContent = "中继配置已保存；请从系统托盘退出并重新打开软件后生效";
     } else if (!state.active_url) {
+      workspaceView.relay="off";
       relayStatus.textContent = "中继已关闭，仅尝试直接连接与自有存档回退";
     } else {
+      workspaceView.relay=state.online===true?"connected":"disconnected";
       relayStatus.textContent = state.online ? "自建中继已连接" : "自建中继尚未连接，请检查服务器、证书与设备白名单";
     }
     document.getElementById("localNodeId").textContent = state.node_id ? `本机公钥 ID（中继白名单）: ${state.node_id}` : "正在初始化设备身份";
-  } catch (err) { relayStatus.textContent = `中继状态不可用：${err}`; }
+  } catch (err) { workspaceView.relay="unavailable";relayStatus.textContent = `中继状态不可用：${err}`; }
+  finally { updateDiagnostic(); }
 }
 document.getElementById("refreshRelayBtn").addEventListener("click", refreshRelayState);
 document.getElementById("saveRelayBtn").addEventListener("click", async (event) => {
@@ -812,7 +860,9 @@ async function refreshSyncQueue() {
   const place = document.getElementById("syncQueueStatus");
   try {
     const state = await invoke("sync_queue_status");
-    workspaceView.pendingCount=state.available?state.pending:null;updateOverview();
+    workspaceView.pendingCount=state.available===true?state.pending:null;
+    workspaceView.retrying=state.available===true?state.retrying:null;workspaceView.conflicts=state.available===true?state.conflicts:null;
+    workspaceView.queue=state.available===true?(state.paused===true?"paused":"active"):"unavailable";updateOverview();
     place.textContent = state.available
       ? `待同步 ${state.pending} · 待重试 ${state.retrying} · 冲突待处理 ${state.conflicts || 0} · 暂不上传 ${state.deferred || 0} · 已确认上传 ${state.completed} · ${state.message}`
       : state.message || "同步任务暂不可用";
@@ -893,7 +943,7 @@ async function refreshSyncQueue() {
       }
     }
     document.getElementById("pauseSyncBtn").textContent = state.paused ? "恢复同步" : "暂停同步";
-  } catch (_) {workspaceView.pendingCount=null;updateOverview();place.textContent = "同步任务正在初始化"; }
+  } catch (_) {workspaceView.pendingCount=null;workspaceView.retrying=null;workspaceView.conflicts=null;workspaceView.queue="unavailable";updateOverview();place.textContent = "同步任务正在初始化"; }
 }
 document.getElementById("pauseSyncBtn").addEventListener("click", async (event) => {
   if (!invoke) return;
@@ -920,3 +970,17 @@ init().then(() => {
 });
 setInterval(pollQueue, 3000);
 setInterval(pollDevices, 2000);
+
+el("diagnosticRefresh").addEventListener("click",refreshDiagnostic);
+el("diagnosticCopy").addEventListener("click",async()=>{
+  updateDiagnostic();
+  const value=el("diagnosticText").value;
+  try {
+    await navigator.clipboard.writeText(value);
+    el("diagnosticStatus").textContent="已复制脱敏诊断。";
+  } catch (_) {
+    const box=el("diagnosticText");box.focus();box.select();
+    el("diagnosticStatus").textContent="自动复制不可用，已选中诊断文字，请按 Ctrl+C 手动复制。";
+  }
+});
+updateDiagnostic();
