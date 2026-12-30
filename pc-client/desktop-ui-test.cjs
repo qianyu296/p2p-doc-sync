@@ -34,6 +34,12 @@ const http = require('node:http');
       const conflict={relative_path:'fixture-conflict.txt',action_id:'synthetic-review-action',copy_path:'fixture-conflict-copy.txt'};
       const fresh = new URLSearchParams(location.search).has("fresh");
       const readOnly = new URLSearchParams(location.search).has("readonly");
+      const ux33 = new URLSearchParams(location.search).has("ux33");
+      if(ux33)files.push(...[
+        ['a-image.png',400,'2026-12-28T10:00:00Z'],['z-archive.zip',1000,'2026-12-27T10:00:00Z'],
+        ['b-sheet.xlsx',200,'2026-12-26T10:00:00Z'],['c-audio.mp3',600,'2026-12-25T10:00:00Z'],['d-log.md',800,'2026-12-24T10:00:00Z'],
+      ].map(([relative_path,size_bytes,modified_at])=>({relative_path,size_bytes,modified_at})));
+      let delayList=false;
       let sharedPath=fresh?null:'D:/fixture/Documents', paired=!fresh, pickerCalls=0;
       let archiveSaved=!fresh&&!readOnly,cleanupEnabled=false,cleanupFail=false,pendingPairing=null,qrExpirySecs=120,deviceLabel='我的手机',includeArchiveFolder=false,downloadOutcome='cancel';
       const fixtureToken='synthetic-independent-device-token-not-a-real-secret';
@@ -57,7 +63,7 @@ const http = require('node:http');
         save_server_settings:()=>{if(readOnly)throw Error('locked');archiveSaved=true;},
         choose_shared_directory:()=>++pickerCalls===1?null:'D:/fixture/NewDocs',
         set_shared_directory:(args)=>{if(readOnly)throw Error('locked');sharedPath=args.path;return sharedPath;},
-        list_shared_files:()=>{if(listFailed)throw Error('fixture list failed');return sharedPath?files:[];},
+        list_shared_files:async()=>{if(delayList)await new Promise(resolve=>setTimeout(resolve,400));if(listFailed)throw Error('fixture list failed');return sharedPath?files:[];},
         list_server_files:()=>deleted?[]:[{relative_path:'archive.pdf',size_bytes:42,modified_at:'2026-12-30T10:00:00Z'},...(includeArchiveFolder?[{relative_path:'项目/嵌套报告.pdf',size_bytes:56,modified_at:'2026-12-30T10:00:00Z'}]:[])],
         locate_shared_file:()=>{},
         download_archive_to_local:({path})=>{if(downloadOutcome==='failure')throw Error('文件 SHA-256 完整性校验失败，未保存文件');return downloadOutcome==='cancel'?null:{path:'D:/fixture/Downloads/'+path,bytes:42};},
@@ -81,7 +87,7 @@ const http = require('node:http');
         issue_archive_device:()=>({token:fixtureToken,device:{id:'fixture-device'},qr_svg:'<svg viewBox="0 0 40 40"><rect width="40" height="40" fill="black"/></svg>',expires_at:Math.floor(Date.now()/1000)+qrExpirySecs}),
         delete_server_file:()=>{deleted=true;return quota;},
         cancel_history_restore:()=>{purgeNonce=null;},
-        list_archive_history:()=>({versions:historyPurged?[]:[archivedVersion],...historyQuota(),next_after:null}),
+        list_archive_history:({after,path})=>ux33?{...historyQuota(),total_records:3,versions:after?[{...archivedVersion,id:'second-old',reason:'restore'}]:[{...archivedVersion,reason:'delete'}, {...archivedVersion,id:'cleanup-old',reason:'cleanup'}],next_after:after?null:'fixture-next'}:({versions:historyPurged?[]:[archivedVersion],...historyQuota(),next_after:null}),
         preview_history_purge:({id})=>{
           if(historyPurged||id!==archivedVersion.id)throw Error('wrong history preview');
           purgeNonce='fixture-purge-'+(++previewSerial);
@@ -92,7 +98,7 @@ const http = require('node:http');
           purgeNonce=null;historyPurged=true;return historyQuota();
         },
       };
-      window.__fixture={calls, emit:(event,payload)=>listeners[event]?.({payload}), emitUpdate, failUpdate:()=>finishUpdate?.(),
+      window.__fixture={calls, delayList:()=>{delayList=true;}, emit:(event,payload)=>listeners[event]?.({payload}), emitUpdate, failUpdate:()=>finishUpdate?.(),
         fail:()=>{serverFailed=true;listFailed=true;relayOnline=false;}, relayConnected:()=>{relayOnline=true;}, approve:()=>{paired=true;}, reviewConflict:(busy)=>{showConflict=true;workerBusy=busy;},requestPair:()=>{paired=false;pendingPairing={request_id:'fixture-request',node_id:'fixture-public-id',label:'我的手机',approved:false};},claimPair:()=>{paired=true;pendingPairing=null;},shortQr:()=>{qrExpirySecs=2;},failCleanup:()=>{cleanupFail=true;},archiveFolders:(shown)=>{includeArchiveFolder=shown;},downloadOutcome:(value)=>{downloadOutcome=value;}};
       window.__TAURI__={core:{invoke:async(cmd,args)=>{calls.push({cmd,args});if(!(cmd in data))throw Error('unexpected fixture command: '+cmd);return data[cmd](args);}},
         event:{listen:async(event,fn)=>{listeners[event]=fn;return ()=>delete listeners[event];}}};
@@ -394,6 +400,103 @@ const http = require('node:http');
     assert.equal(await page.locator('#archiveIssuedToken').inputValue(),'');
     assert.equal(await page.locator('#archiveQrBox svg').count(),0);
     assert.deepEqual(errors,[]);
+    // #33 actual frontend, fresh fixture with all six visible semantic file types.
+    await page.setViewportSize({width:1100,height:800});
+    await page.goto(url+'/?ux33=1');
+    await page.locator('#metricFiles').filter({hasText:'7'}).waitFor();
+    await page.locator('#connectionCapsule').filter({hasText:'存档最近验证通过'}).waitFor();
+    await page.locator('#syncCapsule').filter({hasText:'待重试 1'}).waitFor();
+    await page.keyboard.press('Control+f');
+    assert.equal(await page.locator('#localFileSearch').evaluate(e=>e===document.activeElement),true);
+    await page.locator('#fileListBody td[data-type=image] .file-icon').waitFor();
+    for(const kind of ['document','sheet','image','zip','media','code','folder']){
+      assert.equal(await page.locator('#fileListBody .file-icon.'+kind).count(),1);
+    }
+    const rows=()=>page.locator('#fileListBody tr[data-file-row] .file-name>span:first-of-type').allTextContents();
+    await page.locator('#localFileSort').selectOption('name-asc');
+    assert.deepEqual((await rows()).slice(0,5),['a-image.png','b-sheet.xlsx','c-audio.mp3','d-log.md','z-archive.zip']);
+    await page.locator('#localFileSort').selectOption('size-asc');
+    assert.equal((await rows())[0],'b-sheet.xlsx');
+    await page.locator('#localFileSort').selectOption('size-desc');
+    assert.equal((await rows())[0],'产品路线图.pdf');
+    await page.locator('#localFileSort').selectOption('modified-asc');
+    assert.equal((await rows())[0],'d-log.md');
+    await page.locator('#localFileSort').selectOption('modified-desc');
+    assert.equal((await rows())[0],'产品路线图.pdf');
+    await page.locator('#localFileType').selectOption('image');
+    assert.deepEqual(await rows(),['a-image.png']);
+    await page.locator('#localFileSearch').fill('产品');
+    await page.locator('#fileListBody [data-filter-empty] button').click();
+    assert.equal(await page.locator('#localFileType').inputValue(),'all');
+    assert.equal(await page.locator('#localFileSearch').inputValue(),'');
+    await page.locator('#localFileType').selectOption('document');
+    assert.equal((await rows()).length,2);
+    await page.locator('#fileListBody tr[data-folder-row] button').click();
+    assert.deepEqual(await rows(),['会议纪要.docx']);
+    await page.locator('#localBreadcrumb button').filter({hasText:'共享根目录'}).click();
+    await page.locator('#localFileType').selectOption('all');
+    // F5 calls IPC on active page and shows real pending state; never reloads WebView.
+    await page.evaluate(()=>window.__fixture.delayList());
+    const beforeRefresh=await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='list_shared_files').length);
+    await page.keyboard.press('F5');
+    await page.locator('#fileListBody[aria-busy=true] .loading-state').waitFor();
+    await page.locator('#fileListBody td[data-type=image]').waitFor();
+    assert.ok(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='list_shared_files').length)>beforeRefresh);
+    await page.locator('#archiveFileSearch').focus();
+    await page.keyboard.press('Control+f');assert.equal(await page.locator('#archiveFileSearch').evaluate(e=>e===document.activeElement),true);
+    await page.locator('#archiveFileType').selectOption('image');
+    await page.locator('#serverFileListBody [data-filter-empty] button').click();
+    await page.locator('#serverFileListBody tr[data-file-row]').getByRole('button',{name:'查看历史',exact:true}).click();
+    await page.locator('#historyBody').filter({hasText:'回收站·手动删除'}).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='list_archive_history').at(-1).args),{after:null,path:'archive.pdf'});
+    await page.locator('#historyCategory').selectOption('old');
+    await page.locator('#historyBody').filter({hasText:'本页无匹配历史'}).waitFor();
+    assert.equal(await page.locator('#historyMore').isVisible(),true);
+    await page.locator('#historyMore').click();
+    await page.locator('#historyBody').filter({hasText:'恢复前版本'}).waitFor();
+    await page.locator('#historyCategory').selectOption('trash');
+    await page.locator('#historyBody').filter({hasText:'本页无匹配历史'}).waitFor();
+    await page.locator('#historyCategory').selectOption('all');
+    await page.locator('#historyRefresh').click();
+    await page.locator('#historyBody').filter({hasText:'回收站·手动删除'}).waitFor();
+    await page.locator('#historyBody button').filter({hasText:'预览永久删除'}).first().click();
+    await page.locator('#historyPreview').waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('#historyPreview').waitFor({state:'hidden'});
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='purge_history_version').length),0);
+    await page.evaluate(()=>window.__fixture.emit('sync-status',{state:'error',message:'fixture-private-error'}));
+    await page.locator('#toastStack').filter({hasText:'同步遇到错误'}).waitFor();
+    assert.doesNotMatch(await page.locator('#toastStack').textContent(),/fixture-private-error/);
+    await page.evaluate(()=>window.__fixture.emit('sync-status',{state:'synced',message:'fixture-private-file.pdf'}));
+    await page.locator('#toastStack').filter({hasText:'服务器已确认一次同步'}).waitFor();
+    assert.doesNotMatch(await page.locator('#toastStack').textContent(),/fixture-private-file/);
+    assert.equal(await page.locator('#syncCapsule').textContent(),'待重试 1'); // event ≠ queue drained
+    const fileNav=page.getByRole('navigation',{name:'应用导航'});
+    await fileNav.getByRole('button',{name:'概览',exact:true}).focus();
+    await page.keyboard.press('Tab');assert.equal(await fileNav.getByRole('button',{name:'文件',exact:true}).evaluate(e=>e===document.activeElement),true);
+    await page.keyboard.press('Enter');
+    await page.locator('#fileListBody td[data-type=image]').waitFor();
+    for(const theme of ['light','dark']){
+      await page.locator('#themeMode').selectOption(theme);
+      await page.setViewportSize({width:400,height:760});
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=400));
+      assert.equal(await page.locator('#localFileSort').getAttribute('aria-label'),'本地文件排序');
+      await page.locator('#localFileSearch').focus();
+      assert.ok(await page.locator('#localFileSearch').evaluate(e=>getComputedStyle(e).outlineStyle!=='none'));
+    }
+    // Keyboard focus is preserved through repeated real snapshot polls.
+    await fileNav.getByRole('button',{name:'设备',exact:true}).click();
+    const renameButton=page.locator('#trustedDeviceList').getByRole('button',{name:'修改备注',exact:true});
+    await renameButton.focus();
+    await page.waitForTimeout(2300);
+    assert.equal(await renameButton.evaluate(e=>e===document.activeElement),true);
+    await page.keyboard.press('Control+f');
+    await page.locator('#fileListBody td[data-type=image]').waitFor();
+    const enlarged=await page.addStyleTag({content:'body{font-size:21px} .card h3{font-size:24px} .status,.muted,.file-toolbar,th,table,.shortcut-hint{font-size:18px}'});
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=400));
+    await enlarged.evaluate(e=>e.remove());
+    assert.deepEqual(errors,[]);
+    console.log('PASS #33 file types, sort both directions, filter/search, loading, history page categories, file shortcut, toast redaction, status capsules, keyboard and narrow themes');
     console.log('PASS #32 P0 LAN-only mode and guided save, pairing claim, cleanup confirmation, independent QR display and expiry');
     console.log('PASS actual desktop first use: cancelled picker, preview without mutation, explicit saved path, no archive requirement, genuine paired receipt, finish and config lock');
     console.log('PASS real desktop entry: confirmed overview, navigation, file filtering, cancel/confirm deletion, history, queue, acknowledged bytes, hidden invite/config, themes, failure and 540px layout');
