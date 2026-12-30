@@ -47,6 +47,8 @@ jobs:
         run: cargo test --locked -p shared-core trusted_p2p::tests::real_desktop_stable_lan_port_and_collision_fallback -- --ignored --nocapture
       - name: Actual QUIC 6500-file listing across bounded pages
         run: cargo test --locked -p shared-core trusted_p2p::tests::real_large_directory_listing_multiple_frames -- --ignored --nocapture
+      - name: Actual QUIC resumable file suffix and version binding
+        run: cargo test --locked -p shared-core trusted_p2p::tests::real_p2p_resume_only_suffix_and_version_binding -- --ignored --nocapture
       - name: Verify fail-closed relay deployment preflight
         run: python3 relay_config_check.py --self-test
       - name: Actual archive roles, verified upload and version-bound resume checks
