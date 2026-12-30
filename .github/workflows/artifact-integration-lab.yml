@@ -245,7 +245,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $installer = Get-Item artifacts/installer/p2p-doc-sync-windows-x64-setup.exe
           $receipt = Get-Content artifacts/installer/signing-receipt.json -Raw | ConvertFrom-Json
-          if ($receipt.commit -ne $env:EXPECTED_SHA -or "$($receipt.run_id)" -ne $env:BUILD_RUN_ID -or "$($receipt.run_attempt)" -ne $env:BUILD_ATTEMPT) { throw 'Wrong installer receipt' }
+          # An earlier successful Windows job from the same build run is valid
+          # when only a failed Android job was rerun (same exact source SHA).
+          $receiptAttempt = [int]$receipt.run_attempt
+          if ($receipt.repository -ne $env:GITHUB_REPOSITORY -or $receipt.commit -ne $env:EXPECTED_SHA -or "$($receipt.run_id)" -ne $env:BUILD_RUN_ID -or $receiptAttempt -lt 1 -or $receiptAttempt -gt [int]$env:BUILD_ATTEMPT) { throw 'Wrong installer receipt' }
           if ((Get-FileHash $installer -Algorithm SHA256).Hash.ToLower() -ne $receipt.installer.sha256 -or $installer.Length -ne $receipt.installer.size) { throw 'Installer content mismatch' }
           $install = Join-Path $env:RUNNER_TEMP 'p2p-nsis-lab'
           $process = Start-Process -FilePath $installer.FullName -ArgumentList "/S /D=$install" -Wait -PassThru
