@@ -3,6 +3,8 @@
 mod archive_upload;
 mod autostart;
 mod config;
+#[cfg(windows)]
+mod folder_picker;
 mod history_client;
 mod identity;
 mod sync;
@@ -176,12 +178,39 @@ fn validate_share_boundary(sandbox: &SharedSandbox) -> Result<(), String> {
     Ok(())
 }
 
+// Selecting a folder does not configure or expose it. The user must explicitly
+// save the path through set_shared_directory, which performs the existing
+// sandbox checks and read-only-config enforcement.
+#[tauri::command]
+async fn choose_shared_directory(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        let owner = window.hwnd().map_err(|_| "无法获取当前窗口")?.0 as isize;
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let _picker_thread = std::thread::Builder::new()
+            .name("docsync-folder-picker".into())
+            .spawn(move || {
+                let _ = sender.send(folder_picker::choose(owner));
+            })
+            .map_err(|_| "无法启动文件夹选择器")?;
+        receiver.await.map_err(|_| "文件夹选择器已关闭")?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        Err("当前系统不支持原生文件夹选择，请手动输入目录".into())
+    }
+}
+
 #[tauri::command]
 async fn set_shared_directory(
     path: String,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<String, String> {
     let _directory_update = state.shared_root_update.lock().await;
+    if state.config.read().await.config_read_only {
+        return Err("配置不可读，已禁止修改共享文件夹".into());
+    }
     let sandbox = SharedSandbox::new(&path).map_err(|e| e.to_string())?;
     validate_share_boundary(&sandbox)?;
     let display = sandbox
@@ -199,9 +228,9 @@ async fn set_shared_directory(
     *state.sandbox.write().await = Some(sandbox.clone());
 
     if let Some(mgr) = state.sync_manager.read().await.as_ref() {
-        mgr.watch_directory(sandbox.root())
-            .await
-            .map_err(|e| e.to_string())?;
+        mgr.watch_directory(sandbox.root()).await.map_err(|_| {
+            "共享位置已保存，但实时监听未启动。可在传输页检查并同步，或重新选择目录。".to_string()
+        })?;
     }
     Ok(display)
 }
@@ -990,6 +1019,7 @@ fn main() {
             save_server_settings,
             get_relay_state,
             save_relay_settings,
+            choose_shared_directory,
             set_shared_directory,
             set_autostart_enabled,
             sync_now,
@@ -1024,3 +1054,4 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+
