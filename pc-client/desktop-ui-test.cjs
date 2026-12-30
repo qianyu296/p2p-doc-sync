@@ -27,7 +27,7 @@ const http = require('node:http');
     await page.route('**/*',route=>route.request().url().startsWith(url+'/')||route.request().url().startsWith('data:')?route.continue():route.abort());
     await page.addInitScript(()=>{
       const calls=[],listeners={},files=[{relative_path:'产品路线图.pdf',size_bytes:24680,modified_at:'2026-12-30T11:00:00Z'},{relative_path:'nested/会议纪要.docx',size_bytes:1024,modified_at:'2026-12-29T10:00:00Z'}];
-      let paused=false,deleted=false,serverFailed=false,listFailed=false;
+      let paused=false,deleted=false,serverFailed=false,listFailed=false,relayOnline=false;
       const fresh = new URLSearchParams(location.search).has("fresh");
       const readOnly = new URLSearchParams(location.search).has("readonly");
       let sharedPath=fresh?null:'D:/fixture/Documents', paired=!fresh, pickerCalls=0;
@@ -46,7 +46,7 @@ const http = require('node:http');
         retry_sync_pending:()=>{},
         pending_device_pairing:()=>null,
         trusted_devices:()=>paired?[{label:'我的手机',node_id:'fixture-public-id'}]:[],
-        get_relay_state:()=>({active_url:'',saved_url:'',node_id:'fixture-public-id',online:false}),
+        get_relay_state:()=>({active_url:fresh?'':'https://private-relay.invalid',saved_url:fresh?'':'https://private-relay.invalid',node_id:'fixture-public-id',online:relayOnline}),
         generate_lan_qr:()=>({svg:'<svg viewBox="0 0 40 40"><rect width="40" height="40" fill="black"/></svg>',payload:{fixture:'not-a-credential'}}),
         list_archive_devices:()=>[],
         delete_server_file:()=>{deleted=true;return quota;},
@@ -54,7 +54,7 @@ const http = require('node:http');
         list_archive_history:()=>({versions:[],total_records:0,history_used_bytes:0,history_limit_bytes:10737418240,next_after:null}),
       };
       window.__fixture={calls, emit:(event,payload)=>listeners[event]?.({payload}),
-        fail:()=>{serverFailed=true;listFailed=true;}, approve:()=>{paired=true;}};
+        fail:()=>{serverFailed=true;listFailed=true;relayOnline=false;}, relayConnected:()=>{relayOnline=true;}, approve:()=>{paired=true;}};
       window.__TAURI__={core:{invoke:async(cmd,args)=>{calls.push({cmd,args});if(!(cmd in data))throw Error('unexpected fixture command: '+cmd);return data[cmd](args);}},
         event:{listen:async(event,fn)=>{listeners[event]=fn;return ()=>delete listeners[event];}}};
     });
@@ -103,6 +103,29 @@ const http = require('node:http');
     assert.equal(await page.locator('#qrPayload').isVisible(),false);
     await page.getByRole('navigation',{name:'应用导航'}).getByRole('button',{name:'设置',exact:true}).click();
     assert.equal(await page.locator('#serverUrl').isVisible(),false);
+    const diagnostic=page.locator('#diagnosticText');
+    await page.locator('#diagnosticRefresh').click();
+    await page.waitForFunction(()=>document.getElementById('diagnosticText').value.includes('已配置，最近检查未连通'));
+    const firstDiagnostic=await diagnostic.inputValue();
+    assert.match(firstDiagnostic,/可信设备：1/);
+    assert.match(firstDiagnostic,/存档授权：最近验证通过/);
+    assert.match(firstDiagnostic,/同步任务：已暂停/);
+    for (const forbidden of ['D:/fixture','mock.invalid','private-relay.invalid','fixture-public-id','产品路线图','会议纪要','archive.pdf','fixture.zip','我的手机','测试队列','not-a-credential']) {
+      assert.equal(firstDiagnostic.includes(forbidden),false,forbidden);
+    }
+    // Simulate explicit clipboard permission failure; never claim copied.
+    await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{throw Error('denied')}}}));
+    await page.locator('#diagnosticCopy').click();
+    await page.locator('#diagnosticStatus').filter({hasText:'手动复制'}).waitFor();
+    assert.equal(await diagnostic.evaluate(e=>e.selectionEnd-e.selectionStart),firstDiagnostic.length);
+    // User-triggered successful copy contains only the safe snapshot.
+    await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{window.__copiedDiagnostic=text;}}}));
+    await page.locator('#diagnosticCopy').click();
+    await page.locator('#diagnosticStatus').filter({hasText:'已复制脱敏诊断'}).waitFor();
+    assert.equal(await page.evaluate(()=>window.__copiedDiagnostic),firstDiagnostic);
+    await page.evaluate(()=>window.__fixture.relayConnected());
+    await page.locator('#diagnosticRefresh').click();
+    await page.waitForFunction(()=>document.getElementById('diagnosticText').value.includes('最近检查已连通'));
     await page.locator('details.advanced > summary').click();
     await page.locator('#serverUrl').waitFor();
     assert.equal(await page.locator('#authToken').inputValue(),'');
@@ -111,6 +134,14 @@ const http = require('node:http');
     await page.locator('#overviewRefresh').click();
     await page.locator('#overviewConnection').filter({hasText:'存档暂不可用'}).waitFor();
     await page.locator('#metricFiles').filter({hasText:'—'}).waitFor();
+    await page.getByRole('navigation',{name:'应用导航'}).getByRole('button',{name:'设置',exact:true}).click();
+    await page.locator('#diagnosticRefresh').click();
+    await page.waitForFunction(()=>document.getElementById('diagnosticText').value.includes('存档授权：最近验证失败')&&document.getElementById('diagnosticText').value.includes('已配置，最近检查未连通'));
+    const failedDiagnostic=await diagnostic.inputValue();
+    assert.match(failedDiagnostic,/存档空间：未验证/);
+    assert.doesNotMatch(failedDiagnostic,/fixture offline|fixture list failed|invalid|fixture-public-id/);
+    console.log('PASS diagnostic allowlist, configured versus connected, failure invalidation, explicit clipboard and manual fallback');
+
     await page.setViewportSize({width:540,height:800});
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=540),true);
     const narrowNav=page.getByRole('navigation',{name:'应用导航'});
