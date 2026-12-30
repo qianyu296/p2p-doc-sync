@@ -45,7 +45,8 @@ enum _CameraFailure {
 }
 
 class QrScanPage extends StatefulWidget {
-  const QrScanPage({super.key});
+  final bool archiveConfiguration;
+  const QrScanPage({super.key, this.archiveConfiguration = false});
 
   @override
   State<QrScanPage> createState() => _QrScanPageState();
@@ -307,7 +308,7 @@ class _QrScanPageState extends State<QrScanPage> with WidgetsBindingObserver {
     try {
       final result = await showDialog<String>(
         context: context,
-        builder: (_) => const _PairPasteDialog(),
+        builder: (_) => _PairPasteDialog(archiveConfiguration: widget.archiveConfiguration),
       );
       if (result != null && result.isNotEmpty && mounted && !_handled) {
         _finish(result);
@@ -339,7 +340,7 @@ class _QrScanPageState extends State<QrScanPage> with WidgetsBindingObserver {
               const SizedBox(height: 8),
               TextButton(
                 onPressed: _showPasteDialog,
-                child: const Text('手动粘贴配对信息'),
+                child: Text(widget.archiveConfiguration ? '手动粘贴存档配置' : '手动粘贴配对信息'),
               ),
             ],
           ),
@@ -388,7 +389,7 @@ class _QrScanPageState extends State<QrScanPage> with WidgetsBindingObserver {
                 TextButton(
                   key: const ValueKey('scanner-paste-fallback'),
                   onPressed: _showPasteDialog,
-                  child: const Text('手动粘贴配对信息'),
+                  child: Text(widget.archiveConfiguration ? '手动粘贴存档配置' : '手动粘贴配对信息'),
                 ),
                 Text(
                   '相机错误：${failure.name}',
@@ -407,10 +408,10 @@ class _QrScanPageState extends State<QrScanPage> with WidgetsBindingObserver {
     final controller = _controller;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('扫描电脑局域网二维码'),
+        title: Text(widget.archiveConfiguration ? '扫描存档独立凭据二维码' : '扫描电脑局域网二维码'),
         actions: [
           IconButton(
-            tooltip: '粘贴配对信息',
+            tooltip: widget.archiveConfiguration ? '粘贴存档配置' : '粘贴配对信息',
             icon: const Icon(Icons.paste),
             onPressed: _showPasteDialog,
           ),
@@ -438,10 +439,11 @@ class _QrScanPageState extends State<QrScanPage> with WidgetsBindingObserver {
                 width: double.infinity,
                 color: Colors.black54,
                 padding: const EdgeInsets.all(16),
-                child: const Text(
-                  '将电脑端生成的局域网二维码置于取景框内。相机不可用时，可点右上角粘贴配对 JSON。',
+                child: Text(
+                  widget.archiveConfiguration ? '扫描电脑端生成的存档独立凭据二维码。有效期约两分钟。不要使用管理员 Token。' :
+                    '将电脑端生成的局域网二维码置于取景框内。相机不可用时，可点右上角粘贴配对 JSON。',
                   textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.white),
+                  style: const TextStyle(color: Colors.white),
                 ),
               ),
             ),
@@ -462,7 +464,8 @@ class _QrScanPageState extends State<QrScanPage> with WidgetsBindingObserver {
 }
 
 class _PairPasteDialog extends StatefulWidget {
-  const _PairPasteDialog();
+  final bool archiveConfiguration;
+  const _PairPasteDialog({required this.archiveConfiguration});
   @override
   State<_PairPasteDialog> createState() => _PairPasteDialogState();
 }
@@ -477,14 +480,15 @@ class _PairPasteDialogState extends State<_PairPasteDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: const Text('手动粘贴配对 JSON'),
+    title: Text(widget.archiveConfiguration ? '手动粘贴存档配置 JSON' : '手动粘贴配对 JSON'),
     content: TextField(
       controller: _controller,
       maxLines: 6,
-      decoration: const InputDecoration(
-        hintText:
+      decoration: InputDecoration(
+        hintText: widget.archiveConfiguration ?
+            '{"schema":"p2p-doc-sync/archive-config/v1","server_url":"https://...","device_token":"...","expires_at":0}' :
             '{"version":2,"device_name":"...","iroh_node_id":"...","lan_addrs":["192.168.1.6:..."],"token":"..."}',
-        border: OutlineInputBorder(),
+        border: const OutlineInputBorder(),
       ),
     ),
     actions: [

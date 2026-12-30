@@ -237,6 +237,7 @@ class ArchiveApiClient {
   Future<File> downloadFileWithProgress(
     String relativePath, String destPath, {
     void Function(DownloadProgress progress)? onProgress,
+    void Function(String digest)? onVerifiedDigest,
   }) async {
     void report(int bytes,int total,int resumed,DownloadPhase phase) {
       try { onProgress?.call(DownloadProgress(bytes,total,resumed,phase)); }
@@ -453,6 +454,9 @@ class ArchiveApiClient {
           }
           final published = await partial.rename(destination.path);
           report(expectedSize,expectedSize,offset,DownloadPhase.published);
+          // Publish an export receipt only after the server trailer matched
+          // the complete bytes and the private destination rename succeeded.
+          onVerifiedDigest?.call(digestResult.value!.toString());
           try {
             await manifest.delete();
           } on FileSystemException {

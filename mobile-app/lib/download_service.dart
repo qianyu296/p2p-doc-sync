@@ -130,6 +130,7 @@ class DownloadReceipt {
   final String route;
   final int sizeBytes;
   final int elapsedMs;
+  final String sha256Hex;
   final List<String> failedRoutes;
   final P2pTransferReceipt? p2p;
 
@@ -137,6 +138,7 @@ class DownloadReceipt {
     required this.route,
     required this.sizeBytes,
     required this.elapsedMs,
+    required this.sha256Hex,
     required this.failedRoutes,
     this.p2p,
   });
@@ -175,13 +177,12 @@ Future<DownloadReceipt> downloadWithFallback({
     }
     try {
       P2pTransferReceipt? transfer;
+      String? verifiedDigest;
       if (candidate.nodeId == null) {
         if (archive == null) throw StateError('存档尚未配置');
-        if(onProgress==null) {
-          await archive.downloadFile(file.relativePath, destPath);
-        }else{
-          await archive.downloadFileWithProgress(file.relativePath,destPath,onProgress:progress);
-        }
+        await archive.downloadFileWithProgress(file.relativePath,destPath,
+          onProgress:onProgress==null ? null : progress,
+          onVerifiedDigest:(digest) => verifiedDigest = digest);
       } else {
         if(onProgress!=null && p2pProgressTransfer!=null) {
           transfer = await p2pProgressTransfer(
@@ -206,12 +207,17 @@ Future<DownloadReceipt> downloadWithFallback({
           throw const TransferFailure(TransferFailureKind.integrity);
         }
       }
+      final digest = verifiedDigest ?? transfer?.sha256;
+      if (digest == null || !RegExp(r'^[0-9a-f]{64}$').hasMatch(digest)) {
+        throw const TransferFailure(TransferFailureKind.integrity);
+      }
       final size=await destination.length();
       if(transfer!=null) progress(DownloadProgress(size,size,transfer.resumedBytes,DownloadPhase.published));
       return DownloadReceipt(
         route: candidate.route,
         sizeBytes: size,
         elapsedMs: timer.elapsedMilliseconds,
+        sha256Hex: digest,
         failedRoutes: List.unmodifiable(failures),
         p2p: transfer,
       );

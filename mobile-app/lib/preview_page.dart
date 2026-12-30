@@ -5,16 +5,18 @@ import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:open_filex/open_filex.dart';
 
 import 'preview_text.dart';
+import 'document_actions.dart';
 
 class PreviewPage extends StatelessWidget {
   final String title;
-  final String localPath;
+  final VerifiedDocument document;
+  String get localPath => document.path;
   final String routeLabel;
 
   const PreviewPage({
     super.key,
     required this.title,
-    required this.localPath,
+    required this.document,
     required this.routeLabel,
   });
 
@@ -49,7 +51,7 @@ class PreviewPage extends StatelessWidget {
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(title, style: const TextStyle(fontSize: 16)),
+            Text(title, style: const TextStyle(fontSize: 16), maxLines: 1, overflow: TextOverflow.ellipsis),
             Text('传输链路: $routeLabel', style: const TextStyle(fontSize: 11)),
           ],
         ),
@@ -62,6 +64,24 @@ class PreviewPage extends StatelessWidget {
         ],
       ),
       body: _buildBody(context, file),
+      bottomNavigationBar: SafeArea(child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
+        child: Row(children: [
+          Expanded(child: FilledButton.icon(
+            key: const ValueKey('preview-save'),
+            icon: const Icon(Icons.download_outlined),
+            label: const Text('保存到手机'),
+            onPressed: () => presentDocumentAction(context, document, DocumentAction.save),
+          )),
+          const SizedBox(width: 10),
+          Expanded(child: OutlinedButton.icon(
+            key: const ValueKey('preview-share'),
+            icon: const Icon(Icons.share_outlined),
+            label: const Text('分享'),
+            onPressed: () => presentDocumentAction(context, document, DocumentAction.share),
+          )),
+        ]),
+      )),
     );
   }
 
