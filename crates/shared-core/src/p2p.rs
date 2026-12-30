@@ -251,7 +251,7 @@ impl P2pSession {
 /// Check the byte count declared in the P2P response, not the potentially
 /// stale archive listing. Incomplete streams must fail so the client can try
 /// its next route instead of opening a truncated file.
-async fn copy_download_body<R, W>(reader: &mut R, writer: &mut W, size_bytes: u64) -> Result<u64>
+pub(crate) async fn copy_download_body<R, W>(reader: &mut R, writer: &mut W, size_bytes: u64) -> Result<u64>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,

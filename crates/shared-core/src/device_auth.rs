@@ -335,6 +335,129 @@ impl PairingManager {
     }
 }
 
+/// Fail-closed persistent authorization boundary. A grant is not returned to
+/// the remote device until its digest/permissions are atomically committed.
+/// On any persistence failure the in-memory store stops authorizing requests.
+pub struct DeviceRegistryStore {
+    path: std::path::PathBuf,
+    registry: DeviceRegistry,
+    healthy: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("authorization registry I/O failed")]
+    Io(#[from] std::io::Error),
+    #[error("authorization registry has invalid data")]
+    InvalidData(#[from] serde_json::Error),
+    #[error("authorization registry exceeds its size limit")]
+    TooLarge,
+    #[error("authorization registry unavailable; repair storage before pairing")]
+    Unavailable,
+    #[error(transparent)]
+    Pair(#[from] PairError),
+}
+
+const MAX_REGISTRY_BYTES: u64 = 1024 * 1024;
+
+impl DeviceRegistryStore {
+    /// Missing store means no trusted devices. A malformed, unreadable, or
+    /// oversized store is an error and never falls back to permissive auth.
+    pub fn open(path: impl Into<std::path::PathBuf>) -> Result<Self, StoreError> {
+        use std::io::Read;
+        let path = path.into();
+        let registry = match std::fs::File::open(&path) {
+            Ok(file) => {
+                if !file.metadata()?.is_file() || file.metadata()?.len() > MAX_REGISTRY_BYTES {
+                    return Err(StoreError::TooLarge);
+                }
+                let mut bytes = Vec::new();
+                file.take(MAX_REGISTRY_BYTES + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_REGISTRY_BYTES {
+                    return Err(StoreError::TooLarge);
+                }
+                serde_json::from_slice::<DeviceRegistry>(&bytes)?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => DeviceRegistry::default(),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self {
+            path,
+            registry,
+            healthy: true,
+        })
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        self.healthy
+    }
+
+    pub fn devices(&self) -> Vec<DeviceInfo> {
+        self.registry.devices()
+    }
+
+    pub fn authorize(&self, node_id: NodeId, token: &str, op: FileOperation) -> bool {
+        self.healthy && self.registry.authorize(node_id, token, op)
+    }
+
+    pub fn claim(
+        &mut self,
+        manager: &mut PairingManager,
+        request_id: &str,
+        authenticated_node: NodeId,
+        now: Instant,
+    ) -> Result<DeviceGrant, StoreError> {
+        if !self.healthy {
+            return Err(StoreError::Unavailable);
+        }
+        let mut next = self.registry.clone();
+        let grant = manager.claim(request_id, authenticated_node, &mut next, now)?;
+        self.commit(next)?;
+        Ok(grant)
+    }
+
+    /// A successful revocation has been persisted before returning true.
+    pub fn revoke(&mut self, node_id: NodeId) -> Result<bool, StoreError> {
+        if !self.healthy {
+            return Err(StoreError::Unavailable);
+        }
+        let mut next = self.registry.clone();
+        if !next.revoke(node_id) {
+            return Ok(false);
+        }
+        self.commit(next)?;
+        Ok(true)
+    }
+
+    fn commit(&mut self, next: DeviceRegistry) -> Result<(), StoreError> {
+        if let Err(error) = persist_registry(&self.path, &next) {
+            self.healthy = false;
+            return Err(error);
+        }
+        self.registry = next;
+        Ok(())
+    }
+}
+
+fn persist_registry(path: &std::path::Path, registry: &DeviceRegistry) -> Result<(), StoreError> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    // A unique file in the same directory, private permissions on Unix,
+    // flush first, then atomic replacement; never truncate the old registry.
+    let mut stage = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(stage.as_file_mut(), registry)?;
+    stage.as_file_mut().flush()?;
+    stage.as_file().sync_all()?;
+    stage.persist(path).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 fn digest(value: &str) -> [u8; 32] {
     Sha256::digest(value.as_bytes()).into()
 }
@@ -527,6 +650,89 @@ mod tests {
             Err(PairError::DeviceLimit)
         ));
         assert_eq!(registry.devices().len(), MAX_DEVICES);
+    }
+
+    #[test]
+    fn persistent_store_grants_and_revokes_across_reopen() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("devices.json");
+        let mut store = DeviceRegistryStore::open(&path).unwrap();
+        let mut manager = PairingManager::default();
+        let now = Instant::now();
+        let invite = manager.issue(now).unwrap();
+        let request = manager
+            .request(&invite.code, peer(1), "Phone", now)
+            .unwrap();
+        manager
+            .approve(&request.request_id, DevicePermissions::READ_ONLY, now)
+            .unwrap();
+        let grant = store
+            .claim(&mut manager, &request.request_id, peer(1), now)
+            .unwrap();
+        assert!(store.authorize(peer(1), &grant.token, FileOperation::List));
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(&grant.token));
+        let mut reopened = DeviceRegistryStore::open(&path).unwrap();
+        assert!(reopened.authorize(peer(1), &grant.token, FileOperation::Download));
+        assert!(reopened.revoke(peer(1)).unwrap());
+        assert!(!DeviceRegistryStore::open(&path).unwrap().authorize(
+            peer(1),
+            &grant.token,
+            FileOperation::List
+        ));
+    }
+
+    #[test]
+    fn persistence_failure_does_not_release_credentials_or_keep_authorizing() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path().join("registry");
+        let path = dir.join("devices.json");
+        let mut store = DeviceRegistryStore::open(&path).unwrap();
+        let mut manager = PairingManager::default();
+        let now = Instant::now();
+        let invite = manager.issue(now).unwrap();
+        let request = manager
+            .request(&invite.code, peer(1), "Phone", now)
+            .unwrap();
+        manager
+            .approve(&request.request_id, DevicePermissions::READ_ONLY, now)
+            .unwrap();
+        let grant = store
+            .claim(&mut manager, &request.request_id, peer(1), now)
+            .unwrap();
+        std::fs::rename(&dir, folder.path().join("backup")).unwrap();
+        std::fs::write(&dir, b"not a directory").unwrap();
+        assert!(store.revoke(peer(1)).is_err());
+        assert!(!store.is_healthy());
+        assert!(!store.authorize(peer(1), &grant.token, FileOperation::List));
+        let invite = manager.issue(now).unwrap();
+        let request = manager
+            .request(&invite.code, peer(2), "New phone", now)
+            .unwrap();
+        manager
+            .approve(&request.request_id, DevicePermissions::READ_ONLY, now)
+            .unwrap();
+        assert!(matches!(
+            store.claim(&mut manager, &request.request_id, peer(2), now),
+            Err(StoreError::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn malformed_or_oversized_persistent_registries_fail_to_open() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("devices.json");
+        std::fs::write(&path, b"invalid json").unwrap();
+        assert!(DeviceRegistryStore::open(&path).is_err());
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_REGISTRY_BYTES + 1)
+            .unwrap();
+        assert!(matches!(
+            DeviceRegistryStore::open(&path),
+            Err(StoreError::TooLarge)
+        ));
     }
 
     #[test]

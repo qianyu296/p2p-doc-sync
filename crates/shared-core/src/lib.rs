@@ -7,3 +7,5 @@ pub use protocol::{
     DownloadRoute, FileEntry, LanQrPayload, PeerStatus, QuotaStatus, UploadTarget,
 };
 pub use sandbox::{SandboxError, SharedSandbox};
+
+pub mod trusted_p2p;

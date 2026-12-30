@@ -1,0 +1,781 @@
+//! Version-2 trusted read transport. No v1 shared-token fallback.
+//! Desktop/mobile UI and platform-protected node key adapters are separate
+//! M1-03 work. Upload deliberately remains unavailable pending safe writes.
+use crate::{
+    device_auth::{
+        DeviceInfo, DevicePermissions, DeviceRegistryStore, FileOperation, PairError, PairInvite,
+        PairRequest, PairingManager, StoreError,
+    },
+    protocol::FileEntry,
+    sandbox::SharedSandbox,
+};
+use anyhow::{anyhow, bail, Context, Result};
+use chrono::{DateTime, Utc};
+use iroh::{Endpoint, NodeAddr, NodeId, SecretKey};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{Mutex, RwLock, Semaphore},
+    time::timeout,
+};
+
+pub const TRUSTED_ALPN: &[u8] = b"p2p-doc-sync/2";
+const REQUEST_LIMIT: usize = 16 * 1024;
+const RESPONSE_LIMIT: usize = 1024 * 1024;
+const MAX_LIST_ENTRIES: usize = 10_000;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Pair {
+        invite: String,
+        label: String,
+    },
+    Claim {
+        request_id: String,
+    },
+    List {
+        token: String,
+    },
+    Download {
+        token: String,
+        relative_path: String,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Response {
+    Waiting { request_id: String },
+    ApprovalRequired,
+    Granted { token: String, device: DeviceInfo },
+    Files { entries: Vec<FileEntry> },
+    FileData { size_bytes: u64 },
+    Error { message: String },
+}
+
+/// Local owner UI only. These controls are never exposed in the wire protocol.
+pub struct OwnerDeviceState {
+    pairing: PairingManager,
+    registry: DeviceRegistryStore,
+}
+
+impl OwnerDeviceState {
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        Ok(Self {
+            pairing: PairingManager::default(),
+            registry: DeviceRegistryStore::open(path)?,
+        })
+    }
+    pub fn issue_invite(&mut self) -> Result<PairInvite, PairError> {
+        self.pairing.issue(Instant::now())
+    }
+    pub fn pending(&self) -> Option<PairRequest> {
+        self.pairing.pending(Instant::now())
+    }
+    pub fn approve(&mut self, id: &str, permissions: DevicePermissions) -> Result<(), PairError> {
+        self.pairing.approve(id, permissions, Instant::now())
+    }
+    pub fn deny(&mut self, id: &str) -> bool {
+        self.pairing.deny(id)
+    }
+    pub fn devices(&self) -> Vec<DeviceInfo> {
+        self.registry.devices()
+    }
+    pub fn revoke(&mut self, node_id: NodeId) -> Result<bool, StoreError> {
+        self.registry.revoke(node_id)
+    }
+}
+
+pub struct TrustedP2pNode {
+    endpoint: Endpoint,
+}
+
+impl TrustedP2pNode {
+    /// The secret must come from platform-protected, persistent storage.
+    pub async fn bind(secret_key: SecretKey) -> Result<Self> {
+        let endpoint = Endpoint::builder()
+            .secret_key(secret_key)
+            .alpns(vec![TRUSTED_ALPN.to_vec()])
+            .bind()
+            .await?;
+        Ok(Self { endpoint })
+    }
+
+    pub fn node_id(&self) -> NodeId {
+        self.endpoint.node_id()
+    }
+
+    pub async fn node_addr(&self) -> Result<NodeAddr> {
+        Ok(self.endpoint.node_addr().await?)
+    }
+
+    pub async fn close(&self) {
+        self.endpoint.close().await;
+    }
+
+    pub async fn connect(&self, addr: NodeAddr) -> Result<TrustedSession> {
+        let conn = timeout(
+            Duration::from_secs(15),
+            self.endpoint.connect(addr, TRUSTED_ALPN),
+        )
+        .await
+        .context("trusted connection timeout")??;
+        Ok(TrustedSession { conn })
+    }
+
+    pub async fn serve(
+        &self,
+        sandbox: Arc<RwLock<Option<SharedSandbox>>>,
+        owner: Arc<Mutex<OwnerDeviceState>>,
+    ) {
+        let connection_slots = Arc::new(Semaphore::new(64));
+        let stream_slots = Arc::new(Semaphore::new(128));
+        while let Some(incoming) = self.endpoint.accept().await {
+            let Ok(connection_slot) = connection_slots.clone().try_acquire_owned() else {
+                // Do not accumulate arbitrary pending handshakes.
+                drop(incoming);
+                continue;
+            };
+            let sandbox = sandbox.clone();
+            let owner = owner.clone();
+            let streams = stream_slots.clone();
+            tokio::spawn(async move {
+                let _connection_slot = connection_slot;
+                let Ok(Ok(conn)) = timeout(HEADER_TIMEOUT, incoming).await else {
+                    return;
+                };
+                // Identity comes from the authenticated QUIC transport.
+                let Ok(peer) = conn.remote_node_id() else {
+                    return;
+                };
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let Ok(slot) = streams.clone().try_acquire_owned() else {
+                        let _ = send.finish();
+                        continue;
+                    };
+                    let sandbox = sandbox.clone();
+                    let owner = owner.clone();
+                    tokio::spawn(async move {
+                        let _slot = slot;
+                        // No request bodies, paths, token or pairing code are logged.
+                        let _ = handle(&mut send, &mut recv, peer, &sandbox, &owner).await;
+                        let _ = send.finish();
+                    });
+                }
+            });
+        }
+    }
+}
+
+pub struct TrustedSession {
+    conn: iroh::endpoint::Connection,
+}
+
+pub enum ClaimResult {
+    Waiting,
+    Granted { token: String, device: DeviceInfo },
+}
+
+impl TrustedSession {
+    pub async fn request_pair(&self, invite: &str, label: &str) -> Result<String> {
+        match self
+            .exchange(Request::Pair {
+                invite: invite.to_owned(),
+                label: label.to_owned(),
+            })
+            .await?
+        {
+            Response::Waiting { request_id } => Ok(request_id),
+            Response::Error { message } => Err(anyhow!(message)),
+            _ => bail!("unexpected pairing response"),
+        }
+    }
+
+    pub async fn claim(&self, request_id: &str) -> Result<ClaimResult> {
+        match self
+            .exchange(Request::Claim {
+                request_id: request_id.to_owned(),
+            })
+            .await?
+        {
+            Response::ApprovalRequired => Ok(ClaimResult::Waiting),
+            Response::Granted { token, device } => Ok(ClaimResult::Granted { token, device }),
+            Response::Error { message } => Err(anyhow!(message)),
+            _ => bail!("unexpected claim response"),
+        }
+    }
+
+    pub async fn list(&self, token: &str) -> Result<Vec<FileEntry>> {
+        match self
+            .exchange(Request::List {
+                token: token.to_owned(),
+            })
+            .await?
+        {
+            Response::Files { entries } => Ok(entries),
+            Response::Error { message } => Err(anyhow!(message)),
+            _ => bail!("unexpected listing response"),
+        }
+    }
+
+    pub async fn download(
+        &self,
+        token: &str,
+        relative_path: &str,
+        destination: &Path,
+    ) -> Result<u64> {
+        let (mut send, mut recv) = self.conn.open_bi().await?;
+        write_frame(
+            &mut send,
+            &Request::Download {
+                token: token.to_owned(),
+                relative_path: relative_path.to_owned(),
+            },
+            REQUEST_LIMIT,
+        )
+        .await?;
+        send.finish()?;
+        let size = match read_frame::<Response>(&mut recv, RESPONSE_LIMIT).await? {
+            Response::FileData { size_bytes } => size_bytes,
+            Response::Error { message } => bail!(message),
+            _ => bail!("unexpected file response"),
+        };
+        let directory = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        tokio::fs::create_dir_all(directory).await?;
+        let stage = tempfile::NamedTempFile::new_in(directory)?;
+        let mut output = tokio::fs::File::from_std(stage.reopen()?);
+        let received = crate::p2p::copy_download_body(&mut recv, &mut output, size).await?;
+        output.sync_all().await?;
+        drop(output);
+        stage.persist(destination).map_err(|e| e.error)?;
+        Ok(received)
+    }
+
+    async fn exchange(&self, req: Request) -> Result<Response> {
+        let (mut send, mut recv) = self.conn.open_bi().await?;
+        write_frame(&mut send, &req, REQUEST_LIMIT).await?;
+        send.finish()?;
+        read_frame(&mut recv, RESPONSE_LIMIT).await
+    }
+}
+
+async fn handle<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
+    send: &mut S,
+    recv: &mut R,
+    peer: NodeId,
+    sandbox: &RwLock<Option<SharedSandbox>>,
+    owner: &Mutex<OwnerDeviceState>,
+) -> Result<()> {
+    let request: Request = read_frame(recv, REQUEST_LIMIT).await?;
+    let response = match request {
+        Request::Pair { invite, label } => {
+            let mut state = owner.lock().await;
+            if !state.registry.is_healthy() {
+                error("authorization unavailable")
+            } else {
+                match state.pairing.request(&invite, peer, &label, Instant::now()) {
+                    Ok(request) => Response::Waiting {
+                        request_id: request.request_id,
+                    },
+                    Err(_) => error("pairing invitation invalid or expired"),
+                }
+            }
+        }
+        Request::Claim { request_id } => {
+            let mut state = owner.lock().await;
+            // Persist the digest/permissions before returning the credential.
+            let OwnerDeviceState { pairing, registry } = &mut *state;
+            match registry.claim(pairing, &request_id, peer, Instant::now()) {
+                Ok(grant) => Response::Granted {
+                    token: grant.token,
+                    device: grant.device,
+                },
+                Err(StoreError::Pair(PairError::ApprovalRequired)) => Response::ApprovalRequired,
+                Err(_) => error("pairing claim rejected"),
+            }
+        }
+        Request::List { token } => {
+            if !owner
+                .lock()
+                .await
+                .registry
+                .authorize(peer, &token, FileOperation::List)
+            {
+                error("unauthorized device or operation")
+            } else if let Some(sb) = sandbox.read().await.as_ref().cloned() {
+                match tokio::task::spawn_blocking(move || list_safely(&sb)).await? {
+                    Ok(entries) => Response::Files { entries },
+                    Err(_) => error("cannot list shared directory"),
+                }
+            } else {
+                error("shared directory not configured")
+            }
+        }
+        Request::Download {
+            token,
+            relative_path,
+        } => {
+            if !owner
+                .lock()
+                .await
+                .registry
+                .authorize(peer, &token, FileOperation::Download)
+            {
+                error("unauthorized device or operation")
+            } else if let Some(sb) = sandbox.read().await.as_ref().cloned() {
+                let path = match sb.resolve_read(&relative_path) {
+                    Ok(path) => path,
+                    Err(_) => {
+                        return write_frame(
+                            send,
+                            &error("file not found or forbidden"),
+                            RESPONSE_LIMIT,
+                        )
+                        .await
+                    }
+                };
+                let file = match tokio::fs::File::open(path).await {
+                    Ok(file) => file,
+                    Err(_) => {
+                        return write_frame(
+                            send,
+                            &error("file not found or forbidden"),
+                            RESPONSE_LIMIT,
+                        )
+                        .await
+                    }
+                };
+                let metadata = file.metadata().await?;
+                if !metadata.is_file() {
+                    error("file not found or forbidden")
+                } else {
+                    let size = metadata.len();
+                    write_frame(
+                        send,
+                        &Response::FileData { size_bytes: size },
+                        RESPONSE_LIMIT,
+                    )
+                    .await?;
+                    let mut file = file.take(size);
+                    // Revocation must also end an active transfer. Recheck each
+                    // bounded chunk; never keep a registry lock across I/O.
+                    let mut remaining = size;
+                    let mut buffer = vec![0_u8; 64 * 1024];
+                    while remaining != 0 {
+                        if !owner.lock().await.registry.authorize(
+                            peer,
+                            &token,
+                            FileOperation::Download,
+                        ) {
+                            bail!("device authorization revoked");
+                        }
+                        let want = remaining.min(buffer.len() as u64) as usize;
+                        let n = timeout(Duration::from_secs(60), file.read(&mut buffer[..want]))
+                            .await??;
+                        if n == 0 {
+                            bail!("source file changed during transfer");
+                        }
+                        timeout(Duration::from_secs(60), send.write_all(&buffer[..n])).await??;
+                        remaining -= n as u64;
+                    }
+                    return Ok(());
+                }
+            } else {
+                error("shared directory not configured")
+            }
+        }
+    };
+    write_frame(send, &response, RESPONSE_LIMIT).await
+}
+
+fn error(message: &str) -> Response {
+    Response::Error {
+        message: message.to_owned(),
+    }
+}
+
+async fn read_frame<T: DeserializeOwned>(
+    reader: &mut (impl AsyncRead + Unpin),
+    limit: usize,
+) -> Result<T> {
+    timeout(HEADER_TIMEOUT, async {
+        let mut length = [0_u8; 4];
+        reader.read_exact(&mut length).await?;
+        let length = u32::from_be_bytes(length) as usize;
+        if length > limit {
+            bail!("frame exceeds limit");
+        }
+        let mut bytes = vec![0_u8; length];
+        reader.read_exact(&mut bytes).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    })
+    .await
+    .context("trusted request header timed out")?
+}
+
+async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &mut W,
+    value: &T,
+    limit: usize,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    if bytes.len() > limit {
+        bail!("frame exceeds limit");
+    }
+    timeout(HEADER_TIMEOUT, async {
+        writer
+            .write_all(&(bytes.len() as u32).to_be_bytes())
+            .await?;
+        writer.write_all(&bytes).await?;
+        writer.flush().await?;
+        Ok(())
+    })
+    .await
+    .context("trusted frame write timed out")?
+}
+
+fn list_safely(sb: &SharedSandbox) -> Result<Vec<FileEntry>> {
+    let mut stack = vec![sb.root().to_path_buf()];
+    let mut entries = Vec::new();
+    let mut seen = 0;
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            seen += 1;
+            if seen > MAX_LIST_ENTRIES {
+                bail!("shared directory listing limit reached");
+            }
+            let ty = entry.file_type()?;
+            // Do not follow symlink/junction targets or list outside the root.
+            if ty.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(sb.root())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let Ok(canonical) = sb.resolve_read(&relative) else {
+                continue;
+            };
+            if ty.is_dir() {
+                // A redirected directory (junction, alias) is not traversed.
+                if canonical == path {
+                    stack.push(path);
+                }
+            } else if ty.is_file() && canonical == path {
+                let meta = entry.metadata()?;
+                entries.push(FileEntry {
+                    relative_path: relative,
+                    size_bytes: meta.len(),
+                    modified_at: meta
+                        .modified()
+                        .map(DateTime::<Utc>::from)
+                        .unwrap_or_else(|_| Utc::now()),
+                    is_dir: false,
+                });
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::RelayMode;
+
+    async fn local_node(seed: u8) -> TrustedP2pNode {
+        let endpoint = Endpoint::builder()
+            .secret_key(SecretKey::from_bytes(&[seed; 32]))
+            .alpns(vec![TRUSTED_ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .bind_addr_v4("127.0.0.1:0".parse().unwrap())
+            .bind_addr_v6("[::1]:0".parse().unwrap())
+            .bind()
+            .await
+            .unwrap();
+        TrustedP2pNode { endpoint }
+    }
+
+    async fn exchange_in_memory(
+        request: Request,
+        authenticated_peer: NodeId,
+        sandbox: &RwLock<Option<SharedSandbox>>,
+        owner: &Mutex<OwnerDeviceState>,
+    ) -> (Response, Vec<u8>) {
+        let (mut client, server) = tokio::io::duplex(16 * 1024);
+        let (mut recv, mut send) = tokio::io::split(server);
+        write_frame(&mut client, &request, REQUEST_LIMIT)
+            .await
+            .unwrap();
+        handle(&mut send, &mut recv, authenticated_peer, sandbox, owner)
+            .await
+            .unwrap();
+        drop(send);
+        drop(recv);
+        let response = read_frame(&mut client, RESPONSE_LIMIT).await.unwrap();
+        let mut body = Vec::new();
+        client.read_to_end(&mut body).await.unwrap();
+        (response, body)
+    }
+
+    #[tokio::test]
+    async fn trusted_stream_dispatch_requires_pairing_and_persistent_authorization() {
+        let dir = tempfile::tempdir().unwrap();
+        let share = dir.path().join("share");
+        std::fs::create_dir(&share).unwrap();
+        std::fs::write(share.join("file.txt"), b"safe content").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path(), share.join("outside")).unwrap();
+        let registry_path = dir.path().join("devices.json");
+        let owner = Mutex::new(OwnerDeviceState::open(&registry_path).unwrap());
+        let sandbox = RwLock::new(Some(SharedSandbox::new(share).unwrap()));
+        let phone = SecretKey::from_bytes(&[21; 32]).public();
+        let stranger = SecretKey::from_bytes(&[22; 32]).public();
+        assert!(matches!(
+            exchange_in_memory(
+                Request::List {
+                    token: "bad".into()
+                },
+                phone,
+                &sandbox,
+                &owner
+            )
+            .await
+            .0,
+            Response::Error { .. }
+        ));
+        let invite = owner.lock().await.issue_invite().unwrap();
+        let (Response::Waiting { request_id }, _) = exchange_in_memory(
+            Request::Pair {
+                invite: invite.code.clone(),
+                label: "Phone".into(),
+            },
+            phone,
+            &sandbox,
+            &owner,
+        )
+        .await
+        else {
+            panic!("expected pending request")
+        };
+        assert!(matches!(
+            exchange_in_memory(
+                Request::Pair {
+                    invite: invite.code,
+                    label: "Replay".into()
+                },
+                stranger,
+                &sandbox,
+                &owner
+            )
+            .await
+            .0,
+            Response::Error { .. }
+        ));
+        assert!(matches!(
+            exchange_in_memory(
+                Request::Claim {
+                    request_id: request_id.clone()
+                },
+                phone,
+                &sandbox,
+                &owner
+            )
+            .await
+            .0,
+            Response::ApprovalRequired
+        ));
+        owner
+            .lock()
+            .await
+            .approve(&request_id, DevicePermissions::READ_ONLY)
+            .unwrap();
+        assert!(matches!(
+            exchange_in_memory(
+                Request::Claim {
+                    request_id: request_id.clone()
+                },
+                stranger,
+                &sandbox,
+                &owner
+            )
+            .await
+            .0,
+            Response::Error { .. }
+        ));
+        let (Response::Granted { token, .. }, _) =
+            exchange_in_memory(Request::Claim { request_id }, phone, &sandbox, &owner).await
+        else {
+            panic!("expected grant")
+        };
+        assert!(!std::fs::read_to_string(&registry_path)
+            .unwrap()
+            .contains(&token));
+        assert!(matches!(
+            exchange_in_memory(
+                Request::List {
+                    token: token.clone()
+                },
+                stranger,
+                &sandbox,
+                &owner
+            )
+            .await
+            .0,
+            Response::Error { .. }
+        ));
+        let (Response::Files { entries }, _) = exchange_in_memory(
+            Request::List {
+                token: token.clone(),
+            },
+            phone,
+            &sandbox,
+            &owner,
+        )
+        .await
+        else {
+            panic!("expected files")
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].relative_path, "file.txt");
+        let (Response::FileData { size_bytes }, body) = exchange_in_memory(
+            Request::Download {
+                token: token.clone(),
+                relative_path: "file.txt".into(),
+            },
+            phone,
+            &sandbox,
+            &owner,
+        )
+        .await
+        else {
+            panic!("expected file")
+        };
+        assert_eq!(size_bytes, 12);
+        assert_eq!(body, b"safe content");
+        assert!(matches!(
+            exchange_in_memory(
+                Request::Download {
+                    token: token.clone(),
+                    relative_path: "../devices.json".into()
+                },
+                phone,
+                &sandbox,
+                &owner
+            )
+            .await
+            .0,
+            Response::Error { .. }
+        ));
+        owner.lock().await.revoke(phone).unwrap();
+        assert!(matches!(
+            exchange_in_memory(Request::List { token }, phone, &sandbox, &owner)
+                .await
+                .0,
+            Response::Error { .. }
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires OS network-interface events; run in the protocol integration lab"]
+    async fn real_local_quic_pair_read_and_revoke() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("shared");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("hello.txt"), b"trusted fixture").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(directory.path(), root.join("escape")).unwrap();
+        let registry_path = directory.path().join("devices.json");
+        let owner = Arc::new(Mutex::new(OwnerDeviceState::open(&registry_path).unwrap()));
+        let sandbox = Arc::new(RwLock::new(Some(SharedSandbox::new(&root).unwrap())));
+        let pc = Arc::new(local_node(11).await);
+        let phone = local_node(12).await;
+        let attacker = local_node(13).await;
+        let direct = SocketAddr::new(
+            "127.0.0.1".parse().unwrap(),
+            pc.endpoint.bound_sockets().0.port(),
+        );
+        let addr = NodeAddr::from_parts(pc.node_id(), None, [direct]);
+        let serve = tokio::spawn({
+            let pc = pc.clone();
+            let owner = owner.clone();
+            let sandbox = sandbox.clone();
+            async move { pc.serve(sandbox, owner).await }
+        });
+        let phone_session = phone.connect(addr.clone()).await.unwrap();
+        let attacker_session = attacker.connect(addr).await.unwrap();
+        assert!(phone_session.list("change-me-token").await.is_err());
+        let invite = owner.lock().await.issue_invite().unwrap();
+        let request = phone_session
+            .request_pair(&invite.code, "Test phone")
+            .await
+            .unwrap();
+        assert!(attacker_session
+            .request_pair(&invite.code, "Other")
+            .await
+            .is_err());
+        assert!(matches!(
+            phone_session.claim(&request).await.unwrap(),
+            ClaimResult::Waiting
+        ));
+        assert!(attacker_session.claim(&request).await.is_err());
+        let pending = owner.lock().await.pending().unwrap();
+        assert_eq!(pending.node_id, phone.node_id());
+        owner
+            .lock()
+            .await
+            .approve(&request, DevicePermissions::READ_ONLY)
+            .unwrap();
+        assert!(attacker_session.claim(&request).await.is_err());
+        let ClaimResult::Granted { token, device } = phone_session.claim(&request).await.unwrap()
+        else {
+            panic!("approval required")
+        };
+        assert_eq!(device.node_id, phone.node_id());
+        assert!(phone_session.claim(&request).await.is_err());
+        assert!(attacker_session.list(&token).await.is_err());
+        let list = phone_session.list(&token).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].relative_path, "hello.txt");
+        let out = directory.path().join("received.txt");
+        assert_eq!(
+            phone_session
+                .download(&token, "hello.txt", &out)
+                .await
+                .unwrap(),
+            15
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b"trusted fixture");
+        assert!(phone_session
+            .download(&token, "../devices.json", &out)
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), b"trusted fixture");
+        owner.lock().await.revoke(phone.node_id()).unwrap();
+        assert!(phone_session.list(&token).await.is_err());
+        assert!(phone_session
+            .download(&token, "hello.txt", &out)
+            .await
+            .is_err());
+        let reopened = DeviceRegistryStore::open(registry_path).unwrap();
+        assert!(!reopened.authorize(phone.node_id(), &token, FileOperation::List));
+        phone.close().await;
+        attacker.close().await;
+        pc.close().await;
+        serve.abort();
+    }
+}
