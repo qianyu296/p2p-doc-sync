@@ -11,7 +11,7 @@ const http = require('node:http');
   const appRoot = path.resolve(__dirname,'src');
   const files = {'/':'index.html','/index.html':'index.html','/main.js':'main.js','/app.css':'app.css'};
   const server = http.createServer(async (req,res) => {
-    const file = files[req.url];
+    const file = files[new URL(req.url,"http://127.0.0.1").pathname];
     if (!file) { res.writeHead(404);res.end();return; }
     const type = file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':'text/html';
     res.writeHead(200,{'Content-Type':type+'; charset=utf-8'});
@@ -28,11 +28,16 @@ const http = require('node:http');
     await page.addInitScript(()=>{
       const calls=[],listeners={},files=[{relative_path:'产品路线图.pdf',size_bytes:24680,modified_at:'2026-12-30T11:00:00Z'},{relative_path:'nested/会议纪要.docx',size_bytes:1024,modified_at:'2026-12-29T10:00:00Z'}];
       let paused=false,deleted=false,serverFailed=false,listFailed=false;
+      const fresh = new URLSearchParams(location.search).has("fresh");
+      const readOnly = new URLSearchParams(location.search).has("readonly");
+      let sharedPath=fresh?null:'D:/fixture/Documents', paired=!fresh, pickerCalls=0;
       const quota={limit_bytes:10737418240,used_bytes:12345,warning_reached:false,is_full:false};
       const data={
         desktop_window_visible:()=>true,
-        get_config:()=>({shared_dir:'D:/fixture/Documents',server_url:'https://mock.invalid',has_archive_token:true,config_read_only:false,autostart_enabled:false,relay_url:''}),
-        list_shared_files:()=>{if(listFailed)throw Error('fixture list failed');return files;},
+        get_config:()=>({shared_dir:sharedPath,server_url:fresh?'':'https://mock.invalid',has_archive_token:!fresh,config_read_only:readOnly,autostart_enabled:false,relay_url:''}),
+        choose_shared_directory:()=>++pickerCalls===1?null:'D:/fixture/NewDocs',
+        set_shared_directory:(args)=>{if(readOnly)throw Error('locked');sharedPath=args.path;return sharedPath;},
+        list_shared_files:()=>{if(listFailed)throw Error('fixture list failed');return sharedPath?files:[];},
         list_server_files:()=>deleted?[]:[{relative_path:'archive.pdf',size_bytes:42,modified_at:'2026-12-30T10:00:00Z'}],
         fetch_server_quota:()=>{if(serverFailed)throw Error('fixture offline');return quota;},
         get_server_cleanup_settings:()=>({auto_cleanup_enabled:false}),
@@ -40,7 +45,7 @@ const http = require('node:http');
         toggle_sync_pause:()=>{paused=!paused;},
         retry_sync_pending:()=>{},
         pending_device_pairing:()=>null,
-        trusted_devices:()=>[{label:'我的手机',node_id:'fixture-public-id'}],
+        trusted_devices:()=>paired?[{label:'我的手机',node_id:'fixture-public-id'}]:[],
         get_relay_state:()=>({active_url:'',saved_url:'',node_id:'fixture-public-id',online:false}),
         generate_lan_qr:()=>({svg:'<svg viewBox="0 0 40 40"><rect width="40" height="40" fill="black"/></svg>',payload:{fixture:'not-a-credential'}}),
         list_archive_devices:()=>[],
@@ -49,7 +54,7 @@ const http = require('node:http');
         list_archive_history:()=>({versions:[],total_records:0,history_used_bytes:0,history_limit_bytes:10737418240,next_after:null}),
       };
       window.__fixture={calls, emit:(event,payload)=>listeners[event]?.({payload}),
-        fail:()=>{serverFailed=true;listFailed=true;}};
+        fail:()=>{serverFailed=true;listFailed=true;}, approve:()=>{paired=true;}};
       window.__TAURI__={core:{invoke:async(cmd,args)=>{calls.push({cmd,args});if(!(cmd in data))throw Error('unexpected fixture command: '+cmd);return data[cmd](args);}},
         event:{listen:async(event,fn)=>{listeners[event]=fn;return ()=>delete listeners[event];}}};
     });
@@ -113,6 +118,44 @@ const http = require('node:http');
     await page.keyboard.press('Enter');
     assert.equal(await narrowNav.getByRole('button',{name:'文件',exact:true}).getAttribute('aria-current'),'page');
     assert.deepEqual(errors,[]);
+    // Fresh first run: native chooser cancellation and selected path must
+    // never change the shared root until the user explicitly confirms.
+    await page.setViewportSize({width:900,height:700});
+    await page.goto(url+'/?fresh=1');
+    await page.locator('#onboarding').waitFor();
+    await page.locator('#stepFolder[aria-current=step]').waitFor();
+    await page.locator('#wizardBrowse').click();
+    await page.locator('#wizardMessage').filter({hasText:'已取消，未修改共享配置'}).waitFor();
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='set_shared_directory').length),0);
+    await page.locator('#wizardBrowse').click();
+    await page.locator('#wizardPath').filter({hasText:'D:/fixture/NewDocs'}).waitFor();
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='set_shared_directory').length),0);
+    await page.locator('#wizardCancel').click();
+    assert.equal(await page.locator('#wizardDraft').isVisible(),false);
+    await page.locator('#wizardBrowse').click();
+    await page.locator('#wizardDraft').waitFor();
+    await page.locator('#wizardSave').click();
+    await page.locator('#stepPair[aria-current=step]').waitFor();
+    assert.equal(await page.locator('#overviewPath').textContent(),'D:/fixture/NewDocs');
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='set_shared_directory').length),1);
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='fetch_server_quota').length),0);
+    await page.locator('#wizardPairBtn').click();
+    await page.locator('#qrDetails').waitFor();
+    assert.equal(await page.locator('#page-devices').isVisible(),true);
+    await page.evaluate(()=>window.__fixture.approve());
+    await page.getByRole('navigation',{name:'应用导航'}).getByRole('button',{name:'概览',exact:true}).click();
+    await page.locator('#stepDone[aria-current=step]').waitFor({timeout:10000});
+    await page.locator('#onboardingFinish').click();
+    assert.equal(await page.locator('#onboarding').isVisible(),false);
+    // A damaged/locked config may not even enter the pick-and-save UI.
+    await page.goto(url+'/?fresh=1&readonly=1');
+    await page.locator('#onboarding').waitFor();
+    await page.locator('#configReadOnlyNotice').waitFor();
+    assert.equal(await page.locator('#wizardBrowse').isEnabled(),false);
+    assert.equal(await page.locator('#wizardSave').isEnabled(),false);
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='set_shared_directory').length),0);
+    assert.deepEqual(errors,[]);
+    console.log('PASS actual desktop first use: cancelled picker, preview without mutation, explicit saved path, no archive requirement, genuine paired receipt, finish and config lock');
     console.log('PASS real desktop entry: confirmed overview, navigation, file filtering, cancel/confirm deletion, history, queue, acknowledged bytes, hidden invite/config, themes, failure and 540px layout');
   }finally{await browser.close();server.close();}
 })().catch(error=>{console.error(error);process.exit(1)});
