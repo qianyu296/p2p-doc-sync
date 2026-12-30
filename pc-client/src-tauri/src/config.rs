@@ -277,6 +277,23 @@ pub fn archive_client() -> Result<reqwest::Client, reqwest::Error> {
     Ok(CLIENT.get().cloned().unwrap_or(built))
 }
 
+/// Long final verification may read the full staged file from disk. Give
+/// the upload worker a separate pool with explicit per-request budgets
+/// instead of aborting a legitimate disk commit after 30 idle seconds.
+pub fn archive_upload_client() -> Result<reqwest::Client, reqwest::Error> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(4 * 3600))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let _ = CLIENT.set(built.clone());
+    Ok(CLIENT.get().cloned().unwrap_or(built))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

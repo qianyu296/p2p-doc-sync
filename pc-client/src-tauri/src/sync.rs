@@ -271,7 +271,7 @@ async fn run_sync_worker(
     retry_requested: Arc<AtomicBool>,
     status: Arc<RwLock<SyncQueueStatus>>,
 ) {
-    let client = match crate::config::archive_client() {
+    let client = match crate::config::archive_upload_client() {
         Ok(client) => client,
         Err(_) => {
             set_queue_status(&status, None, false, false, "同步客户端暂不可用").await;
@@ -615,21 +615,27 @@ async fn upload_single_file(
             minimum_delay: Duration::from_secs(5),
         })?;
 
-    let url = format!("{}/api/files/upload", cfg.server_url.trim_end_matches('/'));
-    let req = client
-        .post(&url)
-        .bearer_auth(&cfg.auth_token)
-        .query(&[("path", rel_path)])
-        .header("Content-Length", content_len)
-        .header("X-P2P-SHA256", digest.clone())
-        .timeout(Duration::from_secs(4 * 3600))
-        .body(reqwest::Body::from(file));
-
-    match req.send().await {
-        Ok(r) if r.status().is_success() => {
+    use crate::archive_upload::UploadTransferError;
+    let result = crate::archive_upload::upload(
+        client,
+        &cfg.server_url,
+        &cfg.auth_token,
+        &mut file,
+        rel_path,
+        content_len,
+        &digest,
+    )
+    .await;
+    match result {
+        Ok(outcome) => {
+            let resumed = outcome.resumed_bytes;
+            let r = outcome.response;
             // A successful upload must not be repeated merely because quota
             // metadata could not be decoded.
-            let quota = r.json::<QuotaStatus>().await.ok();
+            let quota = match r {
+                Some(response) => response.json::<QuotaStatus>().await.ok(),
+                None => None,
+            };
             let (state, message) = match quota.as_ref() {
                 Some(q) if q.is_full => ("full", format!("已同步 {rel_path}，服务器空间已满")),
                 Some(q) if q.warning_reached => (
@@ -637,6 +643,11 @@ async fn upload_single_file(
                     format!("已同步 {rel_path}（警告：服务器空间使用率已超 90%）"),
                 ),
                 _ => ("synced", format!("已静默同步: {rel_path}")),
+            };
+            let message = if resumed > 0 {
+                format!("{message}（续传 {} 字节）", resumed)
+            } else {
+                message
             };
             info!("{message}");
             let _ = app.emit(
@@ -649,30 +660,44 @@ async fn upload_single_file(
             );
             Ok(digest)
         }
-        Ok(r) if r.status().as_u16() == 507 => Err(UploadFailure {
+        Err(UploadTransferError::Http(507)) => Err(UploadFailure {
             state: "full",
             message: format!("上传被拒 ({rel_path})：服务器空间已满，请先清理旧文件"),
             minimum_delay: MAX_RETRY_DELAY,
         }),
-        Ok(r) => {
-            let status = r.status();
-            // Rejected requests may need configuration changes; avoid a tight
-            // retry loop while still retaining the file for eventual recovery.
-            let slow_retry =
-                status.is_client_error() && status.as_u16() != 408 && status.as_u16() != 429;
+        Err(UploadTransferError::Http(status)) => {
+            // No automatic rebase after a remote version conflict; retain the
+            // pending job and show the user why the safe commit was refused.
+            let message = match status {
+                409 => format!("同步冲突 ({rel_path})：目标版本或续传偏移已变更，请检查归档"),
+                401 | 403 => format!("同步授权失效 ({rel_path})"),
+                404 => format!("服务端不支持续传或会话已失效 ({rel_path})，请更新服务端后重试"),
+                422 => format!("上传完整性校验失败 ({rel_path})，待重新同步"),
+                _ => format!("同步失败 ({rel_path}): HTTP {status}"),
+            };
             Err(UploadFailure {
                 state: "error",
-                message: format!("同步失败 ({rel_path}): HTTP {status}"),
-                minimum_delay: if slow_retry {
+                message,
+                minimum_delay: if (400..500).contains(&status) && status != 408 && status != 429 {
                     Duration::from_secs(60)
                 } else {
                     Duration::ZERO
                 },
             })
         }
-        Err(err) => Err(UploadFailure {
+        Err(UploadTransferError::SourceChanged) => Err(UploadFailure {
+            state: "error",
+            message: format!("源文件正在修改 ({rel_path})，待重试"),
+            minimum_delay: Duration::from_secs(5),
+        }),
+        Err(UploadTransferError::Protocol) => Err(UploadFailure {
+            state: "error",
+            message: format!("服务器续传确认无效 ({rel_path})"),
+            minimum_delay: Duration::from_secs(60),
+        }),
+        Err(UploadTransferError::Network) => Err(UploadFailure {
             state: "offline",
-            message: format!("连接服务器失败 ({rel_path}): {err}"),
+            message: format!("连接服务器失败 ({rel_path})，保留续传任务"),
             minimum_delay: Duration::ZERO,
         }),
     }
