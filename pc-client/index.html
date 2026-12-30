@@ -103,10 +103,15 @@
   </div>
 
   <div class="card">
-    <h3>6. 局域网扫码连接（无网可用）</h3>
-    <button id="genQrBtn">生成局域网连接二维码</button>
+    <h3>6. 可信设备（局域网只读配对）</h3>
+    <p class="status">二维码仅有效 120 秒，限用一次。手机请求后请核对身份指纹并确认；不再通过二维码共享归档 Token。</p>
+    <button id="genQrBtn">生成一次性配对二维码</button>
     <div id="qrBox" style="margin-top: 12px;"></div>
     <pre id="qrPayload"></pre>
+    <p id="pairStatus" class="status">等待设备配对</p>
+    <div id="pendingPair"></div>
+    <h4>已授权设备（只读）</h4>
+    <div id="trustedDeviceList" class="status">尚无已配对设备</div>
   </div>
 
   <script type="module" src="/src/main.js"></script>
