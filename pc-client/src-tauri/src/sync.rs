@@ -650,6 +650,18 @@ async fn upload_single_file(
         content_len,
         &digest,
         base_sha256,
+        |progress| {
+            let _ = app.emit(
+                "upload-progress",
+                serde_json::json!({
+                    "relative_path":rel_path,
+                    "acknowledged_bytes":progress.acknowledged_bytes,
+                    "total_bytes":progress.total_bytes,
+                    "resumed_bytes":progress.resumed_bytes,
+                    "phase":progress.phase,
+                }),
+            );
+        },
     )
     .await;
     match result {

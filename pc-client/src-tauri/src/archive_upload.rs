@@ -32,6 +32,14 @@ impl Progress {
             && expected_offset.is_none_or(|offset| offset == self.offset)
     }
 }
+#[derive(Clone, Copy, serde::Serialize)]
+pub(crate) struct UploadProgress {
+    pub acknowledged_bytes: u64,
+    pub total_bytes: u64,
+    pub resumed_bytes: u64,
+    pub phase: &'static str,
+}
+
 pub(crate) struct Outcome {
     pub response: Option<reqwest::Response>,
     pub resumed_bytes: u64,
@@ -54,6 +62,7 @@ pub(crate) async fn upload(
     size: u64,
     digest: &str,
     base_sha256: Option<&str>,
+    mut report: impl FnMut(UploadProgress) + Send,
 ) -> Result<Outcome, UploadTransferError> {
     let root = format!("{}/api/files/upload-resume", base.trim_end_matches('/'));
     let start = client
@@ -86,6 +95,12 @@ pub(crate) async fn upload(
         if current_size != size || current_digest != digest {
             return Err(UploadTransferError::SourceChanged);
         }
+        report(UploadProgress {
+            acknowledged_bytes: size,
+            total_bytes: size,
+            resumed_bytes: size,
+            phase: "complete",
+        });
         return Ok(Outcome {
             response: None,
             resumed_bytes: size,
@@ -94,6 +109,12 @@ pub(crate) async fn upload(
     let id = progress.id;
     let resumed_bytes = progress.offset;
     let mut offset = resumed_bytes;
+    report(UploadProgress {
+        acknowledged_bytes: offset,
+        total_bytes: size,
+        resumed_bytes,
+        phase: "uploading",
+    });
     file.seek(std::io::SeekFrom::Start(offset))
         .await
         .map_err(|_| UploadTransferError::SourceChanged)?;
@@ -128,6 +149,12 @@ pub(crate) async fn upload(
             return Err(UploadTransferError::Protocol);
         }
         offset = next.offset;
+        report(UploadProgress {
+            acknowledged_bytes: offset,
+            total_bytes: size,
+            resumed_bytes,
+            phase: "uploading",
+        });
     }
     // Check the same opened source handle; final server hash still detects
     // same-sized edits or altered bytes mid-upload.
@@ -140,6 +167,12 @@ pub(crate) async fn upload(
     {
         return Err(UploadTransferError::SourceChanged);
     }
+    report(UploadProgress {
+        acknowledged_bytes: size,
+        total_bytes: size,
+        resumed_bytes,
+        phase: "verifying",
+    });
     let response = client
         .post(format!("{root}/finish/{id}"))
         .bearer_auth(token)
@@ -150,8 +183,15 @@ pub(crate) async fn upload(
     if response.status().as_u16() == 409 {
         return Err(UploadTransferError::Conflict);
     }
+    let response = checked(response).await?;
+    report(UploadProgress {
+        acknowledged_bytes: size,
+        total_bytes: size,
+        resumed_bytes,
+        phase: "complete",
+    });
     Ok(Outcome {
-        response: Some(checked(response).await?),
+        response: Some(response),
         resumed_bytes,
     })
 }
