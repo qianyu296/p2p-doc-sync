@@ -222,15 +222,107 @@ autostartToggle.addEventListener("change", async () => {
   }
 });
 
+const pairStatus = document.getElementById("pairStatus");
+const pendingPair = document.getElementById("pendingPair");
+const trustedDeviceList = document.getElementById("trustedDeviceList");
+let qrTimer;
+let refreshingDevices = false;
+
+function clearInvitation() {
+  clearTimeout(qrTimer);
+  qrBox.replaceChildren();
+  qrPayload.textContent = "";
+}
+
+function makeButton(label, action) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      await action();
+    } catch (error) {
+      pairStatus.textContent = String(error);
+    } finally {
+      button.disabled = false;
+      refreshTrustedDevices();
+    }
+  });
+  return button;
+}
+
+async function refreshTrustedDevices() {
+  if (!invoke || refreshingDevices) return;
+  refreshingDevices = true;
+  try {
+    const [pending, devices] = await Promise.all([
+      invoke("pending_device_pairing"),
+      invoke("trusted_devices"),
+    ]);
+    pendingPair.replaceChildren();
+    if (pairStatus.textContent.startsWith("可信设备状态暂不可用")) {
+      pairStatus.textContent = "等待设备配对";
+    }
+    if (pending) {
+      clearInvitation();
+      pairStatus.textContent = pending.approved ? "等待手机领取授权" : "有设备申请配对，请核对指纹";
+      const description = document.createElement("p");
+      description.textContent = `申请设备：${pending.label}，公钥：${pending.node_id}`;
+      pendingPair.append(description);
+      if (pending.approved) {
+        const waiting = document.createElement("p");
+        waiting.textContent = "已批准只读访问，等待手机领取凭据";
+        pendingPair.append(waiting);
+      } else {
+        pendingPair.append(
+          makeButton("批准只读访问", () => invoke("approve_device_pairing", { requestId: pending.request_id })),
+          makeButton("拒绝", () => invoke("deny_device_pairing", { requestId: pending.request_id })),
+        );
+      }
+    }
+    trustedDeviceList.replaceChildren();
+    if (devices.length === 0) {
+      trustedDeviceList.textContent = "尚无已配对设备";
+    }
+    for (const device of devices) {
+      const row = document.createElement("div");
+      row.className = "row";
+      const text = document.createElement("span");
+      text.textContent = `${device.label} · ${device.node_id} · 只读`;
+      row.append(text, makeButton("撤销访问", async () => {
+        if (!window.confirm(`确认撤销 ${device.label} 的文件访问权限？`)) return;
+        await invoke("revoke_trusted_device", { nodeId: device.node_id });
+        pairStatus.textContent = "设备已撤销";
+      }));
+      trustedDeviceList.append(row);
+    }
+  } catch (error) {
+    pairStatus.textContent = `可信设备状态暂不可用：${error}`;
+    pendingPair.replaceChildren();
+    trustedDeviceList.replaceChildren();
+  } finally {
+    refreshingDevices = false;
+  }
+}
+
 document.getElementById("genQrBtn").addEventListener("click", async () => {
   if (!invoke) return;
+  clearInvitation();
   try {
     const result = await invoke("generate_lan_qr");
     qrBox.innerHTML = result.svg;
     qrPayload.textContent = JSON.stringify(result.payload, null, 2);
+    pairStatus.textContent = "邀请已创建，120 秒内有效";
+    qrTimer = setTimeout(() => {
+      clearInvitation();
+      pairStatus.textContent = "邀请已过期，需重新生成";
+    }, 120_000);
   } catch (err) {
-    qrPayload.textContent = `生成失败: ${err}`;
+    pairStatus.textContent = `生成失败: ${err}`;
   }
 });
 
 init();
+refreshTrustedDevices();
+setInterval(refreshTrustedDevices, 2000);
