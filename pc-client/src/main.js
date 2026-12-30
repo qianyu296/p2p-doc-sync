@@ -612,31 +612,38 @@ async function refreshSyncQueue() {
         row.className="row";
         const caption=document.createElement("span");
         caption.textContent=item.relative_path;
-        const button=document.createElement("button");
-        button.className="secondary";
-        button.textContent="保留远端，暂不上传";
-        const cancel=document.createElement("button");
-        cancel.className="secondary"; cancel.textContent="取消"; cancel.hidden=true;
-        cancel.addEventListener("click",()=>{button.dataset.confirm="";button.textContent="保留远端，暂不上传";cancel.hidden=true;});
-        button.addEventListener("click", async () => {
-          // A second click is required so keeping the remote is a deliberate choice.
-          if (button.dataset.confirm!=="yes") {
-            button.dataset.confirm="yes"; cancel.hidden=false;
-            button.textContent="确认（本地文件保持原样）";
-            return;
+        const keep=document.createElement("button"),copy=document.createElement("button"),cancel=document.createElement("button"),detail=document.createElement("span");
+        keep.className="secondary";copy.className="secondary";cancel.className="secondary";
+        keep.textContent="保留远端，暂不上传";copy.textContent="另存服务器副本";cancel.textContent="取消";cancel.hidden=true;
+        detail.className="status";detail.hidden=true;copy.hidden=!item.copy_path;
+        let choice=null;
+        function resetChoice(){
+          choice=null;keep.textContent="保留远端，暂不上传";copy.textContent="另存服务器副本";
+          detail.hidden=true;cancel.hidden=true;keep.disabled=false;copy.disabled=false;cancel.disabled=false;
+        }
+        function choose(which){
+          choice=which;cancel.hidden=false;detail.hidden=false;
+          if(which==="copy"){
+            keep.disabled=true;copy.textContent="确认另存副本";detail.textContent="远端原文件与本地原文件不变，将上传到："+item.copy_path;
+          }else{
+            copy.disabled=true;keep.textContent="确认保留远端";detail.textContent="原本地文件不变，暂不上传此版本";
           }
-          button.disabled=true; cancel.disabled=true;
-          try {
-            await invoke("keep_remote_revision",{path:item.relative_path,actionId:item.action_id});
+        }
+        async function processChoice(which){
+          if(choice!==which){choose(which);return;}
+          keep.disabled=true;copy.disabled=true;cancel.disabled=true;
+          if(which==="copy")copy.textContent="正在另存副本...";
+          try{
+            const result=await invoke(which==="copy"?"copy_conflict_revision":"keep_remote_revision",{path:item.relative_path,actionId:item.action_id});
+            if(which==="copy"){syncLog.textContent="副本已保存："+result;await refreshServerFiles();}
             actions.dataset.key="";
             await refreshSyncQueue();
-          } catch (err) {
-            syncLog.textContent="未能处理冲突："+err;
-            button.dataset.confirm=""; cancel.hidden=true;
-            button.textContent="保留远端，暂不上传";
-          } finally {button.disabled=false;cancel.disabled=false;}
-        });
-        row.append(caption,button,cancel);
+          }catch(err){syncLog.textContent="未能处理冲突："+err;resetChoice();}
+        }
+        keep.addEventListener("click",()=>processChoice("keep"));
+        copy.addEventListener("click",()=>processChoice("copy"));
+        cancel.addEventListener("click",resetChoice);
+        row.append(caption,keep,copy,cancel,detail);
         actions.append(row);
       }
     }
