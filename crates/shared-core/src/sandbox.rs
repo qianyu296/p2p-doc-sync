@@ -5,6 +5,15 @@ use thiserror::Error;
 /// Fixed subdirectory name inside the shared root for mobile LAN uploads.
 pub const MOBILE_UPLOAD_DIR: &str = "MobileUploads";
 pub const STAGE_PREFIX: &str = ".p2p-stage-";
+const ARCHIVE_INSTANCE_NAME: &str = ".p2p-stage-instance.lock";
+
+/// The archive service must hold this advisory lock for its entire lifetime.
+/// Keeping the file inside the reserved, unaddressable namespace ties it to
+/// the actual archive root even if a second service specifies another state dir.
+pub struct ArchiveInstanceLock {
+    root: PathBuf,
+    _file: File,
+}
 
 #[derive(Debug, Error)]
 pub enum SandboxError {
@@ -214,6 +223,115 @@ impl SharedSandbox {
         self.resolve_write(&format!("{MOBILE_UPLOAD_DIR}/{file_only}"))
     }
 
+    pub fn acquire_archive_instance(&self) -> Result<ArchiveInstanceLock, SandboxError> {
+        self.verify_root()?;
+        let path = self.root.join(ARCHIVE_INSTANCE_NAME);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !is_regular_file(&meta) => {
+                return Err(SandboxError::PathEscape(ARCHIVE_INSTANCE_NAME.into()))
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x00200000);
+        }
+        let file = options.open(&path)?;
+        if !internal_handle_matches(&file, &path)? {
+            return Err(SandboxError::PathEscape(ARCHIVE_INSTANCE_NAME.into()));
+        }
+        file.try_lock()
+            .map_err(|_| std::io::Error::other("archive root already active in another service"))?;
+        Ok(ArchiveInstanceLock {
+            root: self.root.clone(),
+            _file: file,
+        })
+    }
+
+    /// Remove only abandoned tempfile-style staging names; never delete a
+    /// directory, symbolic link, reparse point, hardlink, or arbitrary file.
+    /// Call on startup before accepting requests while the instance lock is held.
+    pub fn reap_archive_stages(&self, lock: &ArchiveInstanceLock) -> Result<usize, SandboxError> {
+        self.verify_root()?;
+        if lock.root != self.root {
+            return Err(SandboxError::InvalidRoot(self.root.clone()));
+        }
+        let mut stack = vec![self.root.clone()];
+        let mut removed = 0usize;
+        let mut seen = 0usize;
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                seen += 1;
+                if seen > 100_000 {
+                    return Err(std::io::Error::other("archive recovery entry cap reached").into());
+                }
+                let path = entry.path();
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let meta = fs::symlink_metadata(&path)?;
+                if is_redirected(&meta) {
+                    continue;
+                }
+                if meta.is_dir() && safe_segment(&name) {
+                    let relative = path
+                        .strip_prefix(&self.root)
+                        .map_err(|_| SandboxError::PathEscape(name.clone()))?
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if self.resolve_read(&relative).is_ok() {
+                        stack.push(path);
+                    }
+                } else if is_regular_file(&meta)
+                    && name.strip_prefix(STAGE_PREFIX).is_some_and(|suffix| {
+                        (suffix.len() == 6 || suffix.len() == 12)
+                            && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+                    })
+                {
+                    let mut opts = fs::OpenOptions::new();
+                    opts.read(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.custom_flags(
+                            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits()
+                                as i32,
+                        );
+                    }
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        opts.custom_flags(0x00200000);
+                    }
+                    let file = opts.open(&path)?;
+                    if !internal_handle_matches(&file, &path)? {
+                        continue;
+                    }
+                    drop(file); // Windows does not permit replacement/removal while open.
+                    if !is_regular_file(&fs::symlink_metadata(&path)?) {
+                        continue;
+                    }
+                    fs::remove_file(&path)?;
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     /// A bounded directory walk that never deliberately traverses redirects or
     /// publishes special files, nonportable aliases or private staging names.
     pub fn walk_files(&self, max_entries: usize) -> Result<Vec<PathBuf>, SandboxError> {
@@ -377,6 +495,46 @@ fn is_redirected(meta: &Metadata) -> bool {
     }
 }
 
+fn internal_handle_matches(file: &File, path: &Path) -> Result<bool, SandboxError> {
+    if !is_regular_file(&file.metadata()?)
+        || !is_regular_file(&fs::symlink_metadata(path)?)
+        || fs::canonicalize(path)? != path
+    {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = file.metadata()?;
+        let named = fs::symlink_metadata(path)?;
+        Ok(opened.dev() == named.dev() && opened.ino() == named.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
+        };
+        let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 || info.nNumberOfLinks != 1
+        {
+            return Ok(false);
+        }
+        let mut buffer = vec![0u16; 32768];
+        let length = unsafe {
+            GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), buffer.len() as u32, 0)
+        } as usize;
+        Ok(length != 0
+            && length < buffer.len()
+            && PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length])) == path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok(true)
+    }
+}
+
 fn is_regular_file(meta: &Metadata) -> bool {
     if !meta.is_file() || is_redirected(meta) {
         return false;
@@ -513,6 +671,47 @@ mod tests {
         assert!(sb.open_read("hardlink.txt").is_err());
         assert!(!outside.join("new").exists());
         fs::remove_dir(root.join("junction")).unwrap();
+    }
+
+    #[test]
+    fn archive_instance_exclusive_and_recovery_only_removes_owned_regular_stages() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("outside"), b"outside").unwrap();
+        fs::write(root.path().join("real.txt"), b"real").unwrap();
+        fs::write(root.path().join(".p2p-stage-aB123z"), b"orphan").unwrap();
+        fs::create_dir(root.path().join("nested")).unwrap();
+        fs::write(
+            root.path().join("nested/.p2p-stage-A1B2C3D4E5F6"),
+            b"orphan",
+        )
+        .unwrap();
+        fs::write(root.path().join(".p2p-stage-not-a-tempfile"), b"keep").unwrap();
+        fs::hard_link(
+            outside.path().join("outside"),
+            root.path().join(".p2p-stage-AbCd12"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            outside.path().join("outside"),
+            root.path().join(".p2p-stage-xy1234"),
+        )
+        .unwrap();
+        let sb = SharedSandbox::new(root.path()).unwrap();
+        let lock = sb.acquire_archive_instance().unwrap();
+        assert!(sb.acquire_archive_instance().is_err());
+        assert_eq!(sb.reap_archive_stages(&lock).unwrap(), 2);
+        assert!(root.path().join(".p2p-stage-not-a-tempfile").exists());
+        assert!(root.path().join(".p2p-stage-AbCd12").exists());
+        assert_eq!(
+            fs::read(outside.path().join("outside")).unwrap(),
+            b"outside"
+        );
+        assert_eq!(fs::read(root.path().join("real.txt")).unwrap(), b"real");
+        assert!(sb.open_read(ARCHIVE_INSTANCE_NAME).is_err());
+        drop(lock);
+        assert!(sb.acquire_archive_instance().is_ok());
     }
 
     #[test]
