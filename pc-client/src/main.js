@@ -135,6 +135,11 @@ async function init() {
     authTokenInput.placeholder = cfg.has_archive_token ? "管理员 Token 已安全保存（同地址可留空）" : "管理员 Token（不要发给手机）";
     sharedDirInput.value = cfg.shared_dir || "";
     autostartToggle.checked = !!cfg.autostart_enabled;
+    const readOnlyNotice=document.getElementById("configReadOnlyNotice");
+    readOnlyNotice.hidden=!cfg.config_read_only;
+    if (cfg.config_read_only) {
+      readOnlyNotice.textContent="配置文件损坏或不可读，已锁定保存操作以保留原文件。请备份并修复 config.json 后重启。";
+    }
     if (cfg.shared_dir) {
       dirStatus.textContent = `已启用沙箱隔离目录: ${cfg.shared_dir}`;
       await refreshFileList();
