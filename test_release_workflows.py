@@ -24,7 +24,11 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(v["required"], "true")
             self.assertNotIn("default", v)
         self.assertNotIn("52674215062", self.lab_text)
-        self.assertIn('test "$EXPECTED_SHA" = "$GITHUB_SHA"', self.lab_text)
+        self.assertIn('git merge-base --is-ancestor "$EXPECTED_SHA" "$GITHUB_SHA"', self.lab_text)
+        self.assertIn('git diff --exit-code --no-ext-diff --no-renames "$EXPECTED_SHA" "$GITHUB_SHA"', self.lab_text)
+        self.assertIn("':(exclude).github/workflows/artifact-integration-lab.yml'", self.lab_text)
+        self.assertIn("':(exclude)test_release_workflows.py'", self.lab_text)
+        self.assertEqual(self.lab["jobs"]["verify-candidate"]["steps"][0]["with"]["fetch-depth"], "0")
         self.assertIn("artifact_manifest.py verify-run", self.lab_text)
 
     def test_every_artifact_job_depends_on_preflight_and_checks_bytes(self):
@@ -40,6 +44,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertTrue(checks and checks[0][0] > max(downloads))
             self.assertEqual(sum(v.count("artifact_manifest.py verify ") for _,v in checks), count)
             self.assertEqual(steps[0]["uses"],"actions/checkout@v4")
+            self.assertEqual(steps[0]["with"]["ref"], "${{ inputs.expected_sha }}")
 
     def test_build_inventory_before_upload_and_no_feature_autobuild(self):
         self.assertEqual(self.build["on"]["push"]["branches"], ["main","master"])
@@ -79,6 +84,9 @@ class WorkflowTests(unittest.TestCase):
                         count+=1
         self.assertEqual(count,5)
         self.assertIn("text_is('服务器存档')",self.lab_text)
+        self.assertIn("text_is('连接存档服务')",self.lab_text)
+        self.assertNotIn("text_contains('连接存档服务')",self.lab_text)
+        self.assertIn("text_is('已配对设备')",self.lab_text)
         self.assertIn("text_is('我的')",self.lab_text)
         self.assertIn("设备授权无效或已撤销",self.lab_text)
         self.assertNotIn("text_is('文档库')",self.lab_text)
