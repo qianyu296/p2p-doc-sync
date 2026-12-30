@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt},
     sync::{Mutex, RwLock, Semaphore},
     time::timeout,
 };
@@ -581,6 +581,7 @@ impl PathObservation {
 #[derive(Debug, Clone, Serialize)]
 pub struct TransferReceipt {
     pub size_bytes: u64,
+    pub resumed_bytes: u64,
     pub sha256: String,
     pub elapsed_ms: u64,
     pub transport: PathObservation,
@@ -711,10 +712,148 @@ impl TrustedSession {
         transport.sample(&self.conn);
         Ok(TransferReceipt {
             size_bytes: received,
+            resumed_bytes: 0,
             sha256: digest,
             elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
             transport,
         })
+    }
+
+    /// Download with an Android app-private persistent partial cache.
+    /// Do not fall back to a different source or unverified protocol here.
+    pub async fn download_resumable_with_receipt(
+        &self,
+        token: &str,
+        relative_path: &str,
+        destination: &Path,
+        private_cache: &Path,
+    ) -> Result<TransferReceipt> {
+        use crate::resume_cache::{ResumeCache, ResumeManifest};
+        let started = Instant::now();
+        let mut transport = PathObservation::new();
+        transport.sample(&self.conn);
+        let root = private_cache.to_path_buf();
+        let node = self.conn.remote_id().to_string();
+        let credential = token.to_owned();
+        let path = relative_path.to_owned();
+        let mut cache = tokio::task::spawn_blocking(move || {
+            ResumeCache::open(&root, &node, &credential, &path)
+        })
+        .await??;
+        let directory = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        tokio::fs::create_dir_all(directory).await?;
+        for attempt in 0..2 {
+            let (loaded, offset, previous) = tokio::task::spawn_blocking(move || {
+                let (offset, previous) = cache.load()?;
+                Ok::<_, anyhow::Error>((cache, offset, previous))
+            })
+            .await??;
+            cache = loaded;
+            let (mut send, mut recv) = self.conn.open_bi().await?;
+            write_frame(
+                &mut send,
+                &Request::ResumeDownload {
+                    token: token.to_owned(),
+                    relative_path: relative_path.to_owned(),
+                    offset,
+                    version: if offset > 0 {
+                        previous.as_ref().map(|m| m.version.clone())
+                    } else {
+                        None
+                    },
+                },
+                REQUEST_LIMIT,
+            )
+            .await?;
+            send.finish()?;
+            let response = read_frame::<Response>(&mut recv, RESPONSE_LIMIT).await?;
+            let (size, version) = match response {
+                Response::ResumeFileData {
+                    size_bytes,
+                    offset: returned,
+                    version,
+                } if returned == offset && size_bytes >= offset => (size_bytes, version),
+                Response::ResumeRejected if offset > 0 && attempt == 0 => {
+                    drop(recv);
+                    cache = tokio::task::spawn_blocking(move || {
+                        cache.clear()?;
+                        Ok::<_, anyhow::Error>(cache)
+                    })
+                    .await??;
+                    continue;
+                }
+                Response::Error { message } => {
+                    let _ = tokio::task::spawn_blocking(move || cache.clear()).await?;
+                    bail!(message);
+                }
+                _ => {
+                    let _ = tokio::task::spawn_blocking(move || cache.clear()).await?;
+                    bail!("unexpected resumable file response");
+                }
+            };
+            if !crate::integrity::is_valid_sha256(&version) {
+                let _ = tokio::task::spawn_blocking(move || cache.clear()).await?;
+                bail!("invalid peer snapshot version");
+            }
+            let manifest = ResumeManifest::new(version, size)?;
+            if offset > 0 && previous.as_ref() != Some(&manifest) {
+                drop(recv);
+                cache = tokio::task::spawn_blocking(move || {
+                    cache.clear()?;
+                    Ok::<_, anyhow::Error>(cache)
+                })
+                .await??;
+                continue;
+            }
+            let (prepared, handle) = tokio::task::spawn_blocking(move || {
+                let handle = cache.prepare(&manifest, offset)?;
+                Ok::<_, anyhow::Error>((cache, handle))
+            })
+            .await??;
+            cache = prepared;
+            let mut output = tokio::fs::File::from_std(handle);
+            let verified = receive_resume_body(&mut recv, &mut output, size, offset, || {
+                transport.sample(&self.conn)
+            })
+            .await;
+            match verified {
+                Err(error) => {
+                    // Preserve the actual bytes already received, not a claimed count.
+                    let _ = output.flush().await;
+                    return Err(error);
+                }
+                Ok(None) => {
+                    drop(output);
+                    cache = tokio::task::spawn_blocking(move || {
+                        cache.clear()?;
+                        Ok::<_, anyhow::Error>(cache)
+                    })
+                    .await??;
+                    if offset > 0 && attempt == 0 {
+                        continue;
+                    }
+                    bail!("peer file SHA-256 or completion check failed");
+                }
+                Ok(Some(digest)) => {
+                    output.sync_all().await?;
+                    drop(output);
+                    let dest = destination.to_path_buf();
+                    tokio::task::spawn_blocking(move || cache.publish(&dest)).await??;
+                    transport.sample(&self.conn);
+                    return Ok(TransferReceipt {
+                        size_bytes: size,
+                        resumed_bytes: offset,
+                        sha256: digest,
+                        elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                        transport,
+                    });
+                }
+            }
+        }
+        bail!("peer snapshot changed; retry download")
     }
 
     async fn exchange(&self, req: Request) -> Result<Response> {
@@ -746,6 +885,68 @@ async fn receive_verified_file<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         bail!("unexpected bytes after file completion");
     }
     Ok((received, expected))
+}
+
+/// None means definite integrity failure (clear cached data). Transport
+/// interruption returns Err so a bounded valid partial can be resumed.
+async fn receive_resume_body<
+    R: AsyncRead + Unpin,
+    F: AsyncRead + AsyncWrite + AsyncSeek + Unpin,
+>(
+    recv: &mut R,
+    output: &mut F,
+    size: u64,
+    offset: u64,
+    mut sample: impl FnMut(),
+) -> Result<Option<String>> {
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut prefix = offset;
+    while prefix > 0 {
+        let want = prefix.min(buffer.len() as u64) as usize;
+        output.read_exact(&mut buffer[..want]).await?;
+        hash.update(&buffer[..want]);
+        prefix -= want as u64;
+    }
+    // Tokio File may buffer read-ahead; explicitly place the write cursor.
+    output.seek(std::io::SeekFrom::Start(offset)).await?;
+    let mut remaining = size - offset;
+    let mut first = true;
+    while remaining > 0 {
+        let want = remaining.min(buffer.len() as u64) as usize;
+        // Sender must hash the skipped prefix before its first suffix byte.
+        let wait = if first && offset > 0 {
+            Duration::from_secs(300)
+        } else {
+            Duration::from_secs(60)
+        };
+        let count = timeout(wait, recv.read(&mut buffer[..want])).await??;
+        if count == 0 {
+            bail!("resumable transfer interrupted");
+        }
+        first = false;
+        hash.update(&buffer[..count]);
+        output.write_all(&buffer[..count]).await?;
+        remaining -= count as u64;
+        sample();
+    }
+    output.flush().await?;
+    let expected = crate::integrity::sha256_hex(&hash.finalize().into());
+    let wait = if offset > 0 && size == offset {
+        Duration::from_secs(300)
+    } else {
+        HEADER_TIMEOUT
+    };
+    let complete = read_frame_with_timeout::<Response>(recv, RESPONSE_LIMIT, wait).await?;
+    if !matches!(complete,Response::FileComplete{sha256} if crate::integrity::is_valid_sha256(&sha256) && sha256==expected)
+    {
+        return Ok(None);
+    }
+    let mut extra = [0u8; 1];
+    if timeout(HEADER_TIMEOUT, recv.read(&mut extra)).await?? != 0 {
+        return Ok(None);
+    }
+    Ok(Some(expected))
 }
 
 async fn check_file_auth(
@@ -1029,7 +1230,15 @@ async fn read_frame<T: DeserializeOwned>(
     reader: &mut (impl AsyncRead + Unpin),
     limit: usize,
 ) -> Result<T> {
-    timeout(HEADER_TIMEOUT, async {
+    read_frame_with_timeout(reader, limit, HEADER_TIMEOUT).await
+}
+
+async fn read_frame_with_timeout<T: DeserializeOwned>(
+    reader: &mut (impl AsyncRead + Unpin),
+    limit: usize,
+    wait: Duration,
+) -> Result<T> {
+    timeout(wait, async {
         let mut length = [0_u8; 4];
         reader.read_exact(&mut length).await?;
         let length = u32::from_be_bytes(length) as usize;
@@ -1439,6 +1648,104 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "actual interrupted native P2P cache lab"]
+    async fn real_interrupted_native_resume_persists_partial_and_retries() {
+        let pc = Arc::new(TrustedP2pNode::bind_from_bytes(&[203u8; 32]).await.unwrap());
+        let port = pc
+            .endpoint
+            .bound_sockets()
+            .iter()
+            .find(|a| a.is_ipv4())
+            .unwrap()
+            .port();
+        let addr = format!("127.0.0.1:{port}");
+        let bytes: Vec<u8> = (0..256 * 1024).map(|i| (i % 253) as u8).collect();
+        let version = "d".repeat(64);
+        let digest = crate::integrity::sha256_hex(&Sha256::digest(&bytes).into());
+        let task = tokio::spawn({
+            let pc = pc.clone();
+            let bytes = bytes.clone();
+            let version = version.clone();
+            let digest = digest.clone();
+            async move {
+                let conn = pc.endpoint.accept().await.unwrap().await.unwrap();
+                for attempt in 0..2 {
+                    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                    let Request::ResumeDownload {
+                        offset,
+                        version: requested,
+                        ..
+                    } = read_frame(&mut recv, REQUEST_LIMIT).await.unwrap()
+                    else {
+                        panic!("unexpected request")
+                    };
+                    assert_eq!(offset, if attempt == 0 { 0 } else { 65536 });
+                    assert_eq!(
+                        requested,
+                        if attempt == 0 {
+                            None
+                        } else {
+                            Some(version.clone())
+                        }
+                    );
+                    write_frame(
+                        &mut send,
+                        &Response::ResumeFileData {
+                            size_bytes: bytes.len() as u64,
+                            offset,
+                            version: version.clone(),
+                        },
+                        RESPONSE_LIMIT,
+                    )
+                    .await
+                    .unwrap();
+                    if attempt == 0 {
+                        send.write_all(&bytes[..65536]).await.unwrap();
+                        send.finish().unwrap();
+                    } else {
+                        send.write_all(&bytes[offset as usize..]).await.unwrap();
+                        write_frame(
+                            &mut send,
+                            &Response::FileComplete {
+                                sha256: digest.clone(),
+                            },
+                            RESPONSE_LIMIT,
+                        )
+                        .await
+                        .unwrap();
+                        send.finish().unwrap();
+                    }
+                }
+                let _ = conn.closed().await;
+            }
+        });
+        let phone = TrustedP2pNode::bind_from_bytes(&[204u8; 32]).await.unwrap();
+        let session = phone
+            .connect_by_id(&pc.node_id().to_string(), &[addr])
+            .await
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let dest = root.path().join("destination");
+        std::fs::write(&dest, b"previous verified").unwrap();
+        assert!(session
+            .download_resumable_with_receipt("fixture-token", "a", &dest, &cache)
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"previous verified");
+        let receipt = session
+            .download_resumable_with_receipt("fixture-token", "a", &dest, &cache)
+            .await
+            .unwrap();
+        assert_eq!(receipt.resumed_bytes, 65536);
+        assert_eq!(receipt.sha256, digest);
+        assert_eq!(std::fs::read(dest).unwrap(), bytes);
+        phone.close().await;
+        pc.close().await;
+        task.abort();
+    }
+
+    #[tokio::test]
     #[ignore = "actual QUIC resume wire protocol lab"]
     async fn real_p2p_resume_only_suffix_and_version_binding() {
         let temp = tempfile::tempdir().unwrap();
@@ -1603,9 +1910,47 @@ mod tests {
                 .unwrap(),
             Response::FileComplete { .. }
         ));
+        use crate::resume_cache::{ResumeCache, ResumeManifest};
+        use std::io::Write as _;
+        let cache_root = temp.path().join("native-cache");
+        let seed = |corrupt: bool| {
+            let cache =
+                ResumeCache::open(&cache_root, &pc.node_id().to_string(), &token, "file.bin")
+                    .unwrap();
+            let manifest = ResumeManifest::new(version.clone(), size_bytes).unwrap();
+            let mut file = cache.prepare(&manifest, 0).unwrap();
+            if corrupt {
+                file.write_all(&vec![255u8; 65536]).unwrap();
+            } else {
+                file.write_all(&fixture[..65536]).unwrap();
+            }
+            file.sync_all().unwrap();
+        };
+        seed(false);
+        let dest = temp.path().join("native-resume.bin");
+        let receipt = session
+            .download_resumable_with_receipt(&token, "file.bin", &dest, &cache_root)
+            .await
+            .unwrap();
+        assert_eq!(receipt.resumed_bytes, 65536);
+        assert_eq!(std::fs::read(&dest).unwrap(), fixture);
+        seed(true);
+        let receipt = session
+            .download_resumable_with_receipt(&token, "file.bin", &dest, &cache_root)
+            .await
+            .unwrap();
+        assert_eq!(receipt.resumed_bytes, 0);
+        assert_eq!(std::fs::read(&dest).unwrap(), fixture);
+        seed(false);
         let stage = tempfile::NamedTempFile::new_in(&root).unwrap();
         std::fs::write(stage.path(), vec![2u8; fixture.len()]).unwrap();
         stage.persist(root.join("file.bin")).unwrap();
+        let receipt = session
+            .download_resumable_with_receipt(&token, "file.bin", &dest, &cache_root)
+            .await
+            .unwrap();
+        assert_eq!(receipt.resumed_bytes, 0);
+        assert_eq!(std::fs::read(&dest).unwrap(), vec![2u8; fixture.len()]);
         assert!(matches!(
             request_resume(&session, &token, "file.bin", 65536, Some(version))
                 .await
@@ -2281,6 +2626,46 @@ mod tests {
             temp.path(),
         )
         .await;
+        // Persist an actual prefix delivered over the forced private relay.
+        // The native client must resume it after the relay restarts.
+        let cache_root = temp.path().join("relay-resume-cache");
+        {
+            use crate::resume_cache::{ResumeCache, ResumeManifest};
+            use std::io::Write as _;
+            let (mut send, mut recv) = session.conn.open_bi().await.unwrap();
+            write_frame(
+                &mut send,
+                &Request::ResumeDownload {
+                    token: token.clone(),
+                    relative_path: "fixture.bin".into(),
+                    offset: 0,
+                    version: None,
+                },
+                REQUEST_LIMIT,
+            )
+            .await
+            .unwrap();
+            send.finish().unwrap();
+            let Response::ResumeFileData {
+                size_bytes,
+                version,
+                ..
+            } = read_frame(&mut recv, RESPONSE_LIMIT).await.unwrap()
+            else {
+                panic!("relay resume header missing")
+            };
+            let mut prefix = vec![0u8; 32768];
+            recv.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(prefix, fixture[..32768]);
+            drop(recv);
+            let cache =
+                ResumeCache::open(&cache_root, &pc_id.to_string(), &token, "fixture.bin").unwrap();
+            let mut partial = cache
+                .prepare(&ResumeManifest::new(version, size_bytes).unwrap(), 0)
+                .unwrap();
+            partial.write_all(&prefix).unwrap();
+            partial.sync_all().unwrap();
+        }
         // Stop the actual relay while both endpoints and their keys stay alive.
         // There must be no hidden public fallback or false successful response.
         server.shutdown().await.unwrap();
@@ -2330,10 +2715,11 @@ mod tests {
             .unwrap();
         let second = temp.path().join("after-restart.bin");
         let resumed = reconnected
-            .download_with_receipt(&token, "fixture.bin", &second)
+            .download_resumable_with_receipt(&token, "fixture.bin", &second, &cache_root)
             .await
             .unwrap();
         assert_eq!(resumed.size_bytes, fixture.len() as u64);
+        assert_eq!(resumed.resumed_bytes, 32768);
         assert!(resumed.transport.observed_relay);
         assert_eq!(std::fs::read(second).unwrap(), fixture);
         assert!(owner.lock().await.revoke(phone_id).unwrap());

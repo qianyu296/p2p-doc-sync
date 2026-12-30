@@ -3,6 +3,7 @@ pub mod failure_budget;
 pub mod integrity;
 pub mod p2p;
 pub mod protocol;
+mod resume_cache;
 pub mod sandbox;
 pub mod sync_journal;
 
