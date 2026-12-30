@@ -598,16 +598,26 @@ def verify(executable: pathlib.Path) -> None:
 
             # Revoke while a same-path chunk is actively reading its body.
             # A read-only preview probe shows when that lease is in force.
-            inflight=http.client.HTTPConnection("127.0.0.1",port,timeout=4)
-            inflight.putrequest("POST",f"/api/files/upload-resume/chunk/{revoked_id}?offset=3")
-            inflight.putheader("Authorization","Bearer "+revoked_upload["token"])
-            inflight.putheader("Content-Length","3")
-            inflight.putheader("X-P2P-SHA256",hashlib.sha256(b"def").hexdigest())
-            inflight.endheaders()
-            inflight.send(b"d")
+            for attempt in range(5):
+                inflight=http.client.HTTPConnection("127.0.0.1",port,timeout=4)
+                inflight.putrequest("POST",f"/api/files/upload-resume/chunk/{revoked_id}?offset=3")
+                inflight.putheader("Authorization","Bearer "+revoked_upload["token"])
+                inflight.putheader("Content-Length","3")
+                inflight.putheader("X-P2P-SHA256",hashlib.sha256(b"def").hexdigest())
+                inflight.endheaders()
+                inflight.send(b"d")
+                # The probe also briefly takes this lease. Let the chunk
+                # enter first; if the probe wins admission, close and retry
+                # the unchanged, incomplete chunk rather than race forever.
+                time.sleep(.1)
+                if req("POST",preview_path,master,{"path":"revoked-resume.bin"})[0]==503:
+                    break
+                inflight.close()
+                wait_for(lambda: req("POST",preview_path,master,{"path":"revoked-resume.bin"})[0]==200,
+                         "previous incomplete chunk lease did not drain")
+            else:
+                raise AssertionError("resume chunk did not acquire path lease")
             try:
-                wait_for(lambda: req("POST",preview_path,master,{"path":"revoked-resume.bin"})[0]==503,
-                         "resume chunk did not acquire path lease")
                 assert upload_cancel(master,revoked_id)[0]==503
                 assert req("DELETE","/api/admin/devices/"+revoked_upload["device"]["id"],master)[0]==204
                 assert all(not resume_part(i).exists() and not resume_meta(i).exists() for i in idle_ids)
