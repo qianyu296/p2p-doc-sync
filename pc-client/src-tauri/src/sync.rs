@@ -68,10 +68,13 @@ impl SyncManager {
 
         // Background debounced streaming upload worker
         tauri::async_runtime::spawn(async move {
-            let client = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new());
+            let client = match crate::config::archive_client() {
+                Ok(client) => client,
+                Err(_) => {
+                    warn!("archive client initialization failed");
+                    return;
+                }
+            };
             let mut pending: HashMap<PathBuf, PendingUpload> = HashMap::new();
             let mut flush_tick = tokio::time::interval(Duration::from_millis(250));
 
@@ -148,11 +151,20 @@ impl SyncManager {
         // Background heartbeat loop so the server knows PC is online for WAN P2P
         let config_hb = config;
         tauri::async_runtime::spawn(async move {
-            let client = reqwest::Client::new();
+            let client = match crate::config::archive_client() {
+                Ok(client) => client,
+                Err(_) => {
+                    warn!("archive heartbeat client initialization failed");
+                    return;
+                }
+            };
             let mut ticker = tokio::time::interval(Duration::from_secs(20));
             loop {
                 ticker.tick().await;
                 let cfg = config_hb.read().await.clone();
+                if crate::config::validate_archive_settings(&cfg.server_url, &cfg.auth_token).is_err() {
+                    continue;
+                }
                 let url = format!("{}/api/peers/heartbeat", cfg.server_url.trim_end_matches('/'));
                 let body = serde_json::json!({
                     "device_id": cfg.device_id,
@@ -258,6 +270,12 @@ async fn upload_single_file(
     abs_path: &Path,
     rel_path: &str,
 ) -> Result<(), UploadFailure> {
+    crate::config::validate_archive_settings(&cfg.server_url, &cfg.auth_token)
+        .map_err(|message| UploadFailure {
+            state: "error",
+            message,
+            minimum_delay: MAX_RETRY_DELAY,
+        })?;
     let file = tokio::fs::File::open(abs_path).await.map_err(|e| UploadFailure {
         state: "error",
         message: format!("打开文件失败 ({rel_path}): {e}"),

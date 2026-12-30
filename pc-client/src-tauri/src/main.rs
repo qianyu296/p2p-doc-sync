@@ -4,7 +4,7 @@ mod autostart;
 mod config;
 mod sync;
 
-use config::{load_config, save_config, PcConfig};
+use config::{archive_client, load_config, save_config, validate_archive_settings, PcConfig};
 use qrcode::{render::svg, QrCode};
 use serde::{Deserialize, Serialize};
 use shared_core::{
@@ -53,11 +53,14 @@ async fn save_server_settings(
     auth_token: String,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<(), String> {
+    validate_archive_settings(&server_url, &auth_token)?;
     {
         let mut cfg = state.config.write().await;
-        cfg.server_url = server_url;
-        cfg.auth_token = auth_token.clone();
-        save_config(&cfg).map_err(|e| e.to_string())?;
+        let mut next = cfg.clone();
+        next.server_url = server_url;
+        next.auth_token = auth_token.clone();
+        save_config(&next).map_err(|e| e.to_string())?;
+        *cfg = next;
     }
     *state.p2p_token.write().await = auth_token;
     Ok(())
@@ -127,7 +130,8 @@ async fn list_shared_files(state: tauri::State<'_, Arc<PcState>>) -> Result<Vec<
 async fn fetch_server_quota(state: tauri::State<'_, Arc<PcState>>) -> Result<QuotaStatus, String> {
     let cfg = state.config.read().await.clone();
     let url = format!("{}/api/quota", cfg.server_url.trim_end_matches('/'));
-    let resp = reqwest::Client::new()
+    validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+    let resp = archive_client().map_err(|e| e.to_string())?
         .get(&url)
         .bearer_auth(&cfg.auth_token)
         .send()
@@ -143,7 +147,8 @@ async fn fetch_server_quota(state: tauri::State<'_, Arc<PcState>>) -> Result<Quo
 async fn list_server_files(state: tauri::State<'_, Arc<PcState>>) -> Result<Vec<FileEntry>, String> {
     let cfg = state.config.read().await.clone();
     let url = format!("{}/api/files", cfg.server_url.trim_end_matches('/'));
-    let resp = reqwest::Client::new()
+    validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+    let resp = archive_client().map_err(|e| e.to_string())?
         .get(&url)
         .bearer_auth(&cfg.auth_token)
         .send()
@@ -165,7 +170,8 @@ async fn delete_server_file(
     let cfg = state.config.read().await.clone();
     let clean = path.trim_start_matches('/');
     let url = format!("{}/api/files/{clean}", cfg.server_url.trim_end_matches('/'));
-    let resp = reqwest::Client::new()
+    validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+    let resp = archive_client().map_err(|e| e.to_string())?
         .delete(&url)
         .bearer_auth(&cfg.auth_token)
         .send()
@@ -186,7 +192,8 @@ async fn get_server_cleanup_settings(
         "{}/api/settings/cleanup",
         cfg.server_url.trim_end_matches('/')
     );
-    let resp = reqwest::Client::new()
+    validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+    let resp = archive_client().map_err(|e| e.to_string())?
         .get(&url)
         .bearer_auth(&cfg.auth_token)
         .send()
@@ -211,7 +218,8 @@ async fn set_server_cleanup_settings(
         "{}/api/settings/cleanup",
         cfg.server_url.trim_end_matches('/')
     );
-    let resp = reqwest::Client::new()
+    validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+    let resp = archive_client().map_err(|e| e.to_string())?
         .post(&url)
         .bearer_auth(&cfg.auth_token)
         .json(&CleanupSettings {
@@ -239,6 +247,9 @@ async fn generate_lan_qr(state: tauri::State<'_, Arc<PcState>>) -> Result<QrResp
         .ok_or_else(|| "P2P 节点正在初始化，请稍后再试".to_string())?;
     let cfg = state.config.read().await.clone();
     let token = state.p2p_token.read().await.clone();
+    if !shared_core::protocol::is_valid_access_token(&token) {
+        return Err("请先设置安全 Token，再生成配对二维码".to_string());
+    }
 
     let payload = LanQrPayload {
         version: 1,
