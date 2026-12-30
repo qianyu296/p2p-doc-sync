@@ -225,14 +225,14 @@ async fn reconcile_current(
     let mut files = Vec::new();
     let mut changed = Vec::new();
     let scan_sb = sb.clone();
-    let paths = tokio::task::spawn_blocking(move || scan_sb.walk_files(10_000)).await??;
+    let paths = tokio::task::spawn_blocking(move || scan_sb.walk_desktop_files(10_000)).await??;
     for path in paths {
-        if should_ignore_file(&path) {
-            continue;
-        }
         let Some(relative) = relative_watch_path(sb.root(), &path) else {
             continue;
         };
+        if !shared_core::sandbox::desktop_share_eligible(&relative) {
+            continue;
+        }
         let file = match sb.open_read(&relative) {
             Ok(file) => file,
             Err(shared_core::SandboxError::PathEscape(_)) => continue,
@@ -393,12 +393,12 @@ async fn run_sync_worker(
         }
         let mut changes = Vec::new();
         for path in pending_edits.drain() {
-            if should_ignore_file(&path) {
-                continue;
-            }
             let Some(relative) = relative_watch_path(sb.root(), &path) else {
                 continue;
             };
+            if !shared_core::sandbox::desktop_share_eligible(&relative) {
+                continue;
+            }
             match sb.open_read(&relative) {
                 Ok(file) => {
                     if let Ok(stamp) = file
@@ -581,17 +581,6 @@ fn relative_watch_path(root: &Path, path: &Path) -> Option<String> {
     None
 }
 
-fn should_ignore_file(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return true;
-    };
-    // Ignore Office lock/temp files, hidden dotfiles, and in-progress upload files.
-    name.starts_with("~$")
-        || name.ends_with(".tmp")
-        || name.ends_with(".uploading")
-        || name.starts_with('.')
-}
-
 async fn upload_single_file(
     app: &AppHandle,
     client: &reqwest::Client,
@@ -713,6 +702,8 @@ mod tests {
             Some("doc.txt")
         );
         assert!(relative_watch_path(Path::new("root"), Path::new("other/doc.txt")).is_none());
-        assert!(should_ignore_file(Path::new("root/~$temp.docx")));
+        assert!(!shared_core::sandbox::desktop_share_eligible(
+            "root/~$temp.docx"
+        ));
     }
 }
