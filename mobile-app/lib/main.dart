@@ -28,6 +28,10 @@ import 'preview_page.dart';
 import 'qr_scan_page.dart';
 import 'rust_bridge.dart';
 import 'secure_credentials.dart';
+import 'archive_upload_service.dart';
+import 'archive_upload_queue.dart';
+import 'archive_upload_page.dart';
+import 'inbound_documents.dart';
 
 void main() {
   runApp(const P2pDocSyncApp());
@@ -282,10 +286,55 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   List<FileEntry> _lanFiles = const [];
   String? _pcListPath;
 
+  final _inboundDocuments = AndroidInboundDocuments();
+  int _inboundCount = 0;
+  bool _uploadPageOpen = false;
+
+  Future<void> _refreshInbound() async {
+    if (!Platform.isAndroid || _uploadPageOpen) return;
+    try {
+      final queue = await _inboundDocuments.listBatches();
+      if (mounted && !_uploadPageOpen) setState(() => _inboundCount = queue.batches.length);
+    } catch (_) { /* Queue screen presents bounded errors. */ }
+  }
+
+  Future<void> _openUploadQueue() async {
+    if (!Platform.isAndroid || _uploadPageOpen) return;
+    _uploadPageOpen = true;
+    final api = _verifiedArchive;
+    final allowed = api != null && archiveUploadAllowed(_archiveSession);
+    var published = false;
+    try {
+      final dir = await getApplicationSupportDirectory();
+      if (!mounted) return;
+      final service = allowed ? ArchiveUploadService(baseUrl: api.baseUrl, authToken: api.authToken) : null;
+      await Navigator.push<void>(context, MaterialPageRoute(builder: (_) => ArchiveUploadPage(
+        documents: _inboundDocuments,
+        journal: UploadQueueJournal(Directory('${dir.path}/archive-upload-journal')),
+        service: service, target: allowed ? api.baseUrl : null,
+        initialFolder: _fileSource == 1 ? _folders[1] : '',
+        isCurrent: () => mounted && allowed && identical(_configuredArchive, api),
+        onPublished: () => published = true,
+      )));
+    } catch (_) { _showSnack('无法打开存档上传，请检查应用私有存储。'); }
+    finally {
+      _uploadPageOpen = false;
+      if (mounted) {
+        _inboundDocuments.setOnChanged(() => unawaited(_refreshInbound()));
+        unawaited(_refreshInbound());
+        if (published) unawaited(_refreshCloud());
+      }
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (Platform.isAndroid) {
+      _inboundDocuments.setOnChanged(() => unawaited(_refreshInbound()));
+      unawaited(_refreshInbound());
+    }
     _updateService = widget.updateService ?? AndroidUpdateService();
     unawaited(_checkAppUpdate());
     unawaited(_loadTransferHistory());
@@ -296,6 +345,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      unawaited(_refreshInbound());
       unawaited(_loadTransferHistory());
       unawaited(_checkAppUpdate());
       unawaited(_pruneDownloadCaches());
@@ -1475,6 +1525,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _pairPoller.stop();
+    if (Platform.isAndroid) _inboundDocuments.setOnChanged(null);
     _history.dispose();
     for (final epoch in _galleryEpochs) { epoch.dispose(); }
     _serverUrlController.dispose();
@@ -1492,6 +1543,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       appBar: AppBar(
         title: Text(titles[_tabIndex]),
         actions: [
+          if (Platform.isAndroid && (_tabIndex == 0 || _tabIndex == 1))
+            IconButton(icon: const Icon(Icons.upload_file), tooltip: "存档上传与分享接收", onPressed: _openUploadQueue),
           if (_tabIndex == 0)
             IconButton(
               icon: const Icon(Icons.refresh), tooltip: '刷新文件',
@@ -1502,6 +1555,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ],
       ),
       body: Column(children: [
+        if (Platform.isAndroid && _inboundCount > 0)
+          ListTile(leading: const Icon(Icons.inbox), title: Text("有 $_inboundCount 批文件待处理"),
+            subtitle: const Text("需手动确认存档上传"), onTap: _openUploadQueue),
         if (_tabIndex != 1 && (_transferViews.isNotEmpty || _lastTransferError != null))
           Material(color: scheme.primaryContainer, child: ListTile(
             dense: true,
