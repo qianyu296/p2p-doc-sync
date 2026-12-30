@@ -1,0 +1,57 @@
+name: Security Platform Tests
+
+on:
+  push:
+    branches: [ feat/m1-security-bootstrap ]
+    paths: [ '.github/workflows/security-platform-tests.yml' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-dpapi:
+    name: Windows protected identity runtime tests (no desktop package)
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run the exact desktop identity module in an isolated crate
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "identity-dpapi-tests"
+          New-Item -ItemType Directory -Path (Join-Path $dir "src") -Force | Out-Null
+          Copy-Item "pc-client/src-tauri/src/identity.rs" (Join-Path $dir "src/lib.rs")
+          @'
+          [package]
+          name = "desktop-identity-tests"
+          version = "0.0.0"
+          edition = "2021"
+          [dependencies]
+          anyhow = "=1.0.105"
+          rand = "=0.8.8"
+          tempfile = "=3.27.0"
+          windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+          '@ | Set-Content (Join-Path $dir "Cargo.toml")
+          cargo test --manifest-path (Join-Path $dir "Cargo.toml")
+
+  mobile-analysis:
+    name: Flutter analysis and secure-storage mocks (no APK build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.4'
+          cache: true
+      - name: Flutter dependencies
+        working-directory: mobile-app
+        run: flutter pub get
+      - name: Analyze application library
+        working-directory: mobile-app
+        run: flutter analyze lib --no-fatal-infos --no-fatal-warnings
+      - name: Run targeted Flutter security and download tests
+        working-directory: mobile-app
+        run: flutter test test/download_service_test.dart test/archive_security_test.dart test/identity_vault_test.dart test/secure_credentials_test.dart

@@ -133,6 +133,11 @@ jobs:
               txt = txt.replace("<application", "\n".join(perms) + "\n    <application", 1)
           if 'usesCleartextTraffic' not in txt:
               txt = txt.replace("<application", '<application\n        android:usesCleartextTraffic="true"', 1)
+          # The KeyStore-wrapped identity must not be copied to another device.
+          if 'android:allowBackup=' not in txt:
+              txt = txt.replace("<application", '<application\n        android:allowBackup="false"', 1)
+          else:
+              txt = re.sub(r'android:allowBackup="[^"]*"', 'android:allowBackup="false"', txt)
           manifest.write_text(txt, encoding="utf-8")
 
           for gname in ("android/app/build.gradle", "android/app/build.gradle.kts"):
