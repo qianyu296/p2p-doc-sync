@@ -1,5 +1,9 @@
 # P2P Doc Sync
 
+安装与应用内更新见 [PRODUCT_RELEASE.md](PRODUCT_RELEASE.md)，服务端源码部署见 [SERVER_SOURCE_DEPLOYMENT.md](SERVER_SOURCE_DEPLOYMENT.md)。
+
+服务端无需下载二进制发布包：请从对应 Git tag 按 [归档服务源码部署指南](SERVER_SOURCE_DEPLOYMENT.md) 构建运行，支持 Nginx 域名 HTTPS 或可信 IP 证书 HTTPS 端口。局域网扫码不依赖服务器。
+
 个人私有文档双通道同步与访问工具（Windows Tauri + Flutter/Rust Core + 10GB Archive Server）。
 
 ## 目录结构

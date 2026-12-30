@@ -37,7 +37,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(job["needs"], "verify-candidate")
             steps = job["steps"]
             downloads = [i for i,s in enumerate(steps) if s.get("uses","").startswith("actions/download-artifact@")]
-            self.assertEqual(len(downloads), count)
+            self.assertEqual(len(downloads),count + (1 if name == "windows-client-smoke" else 0))
             for i in downloads:
                 self.assertEqual(steps[i]["with"]["run-id"], "${{ env.BUILD_RUN_ID }}")
             checks = [(i,s["run"]) for i,s in enumerate(steps) if "artifact_manifest.py verify " in s.get("run","")]
@@ -52,12 +52,14 @@ class WorkflowTests(unittest.TestCase):
             steps = self.build["jobs"][name]["steps"]
             uploads = [i for i,s in enumerate(steps) if s.get("uses","").startswith("actions/upload-artifact@")]
             manifest = [i for i,s in enumerate(steps) if "artifact_manifest.py create " in s.get("run","")]
-            self.assertEqual(len(uploads),count)
+            self.assertEqual(len(uploads),count + (1 if name in ("windows-build","android-apk") else 0))
             self.assertTrue(manifest and max(manifest)<min(uploads))
             for i in uploads:
                 self.assertEqual(steps[i]["with"]["if-no-files-found"],"error")
                 self.assertTrue(steps[i]["with"]["path"].startswith("dist/"))
         self.assertIn("cargo build --locked",self.build_text)
+        self.assertIn('scripts/build-windows-installer.ps1',self.build_text)
+        self.assertIn('scripts/sign-android-apks.sh',self.build_text)
         self.assertIn("mobile-app/pubspec.lock",self.build_text)
         self.assertIn("flutter pub get --enforce-lockfile",self.build_text)
         self.assertIn("flutter create --no-pub",self.build_text)
@@ -73,6 +75,24 @@ class WorkflowTests(unittest.TestCase):
         locked = next(i for i,s in enumerate(steps) if "flutter pub get --enforce-lockfile" in s.get("run",""))
         native = next(i for i,s in enumerate(steps) if "cargo ndk -t" in s.get("run",""))
         self.assertLess(locked, native)
+
+    def test_product_release_only_after_protected_signing(self):
+        publish=(ROOT/"publish-candidate.yml").read_text()
+        flow=yaml.load(publish,Loader=yaml.BaseLoader)
+        self.assertEqual(set(flow["on"]),{"workflow_dispatch"})
+        self.assertEqual(flow["jobs"]["publish"]["environment"],"release-signing")
+        self.assertIn('product_release.py assemble',publish)
+        self.assertIn('--mode release',publish)
+        self.assertNotIn('server-linux-x64.tar.gz',publish)
+        self.assertNotIn('windows-x64.zip',publish)
+        self.assertIn('actual_nsis_installer',publish)
+        self.assertIn('same_signature_reinstall',publish)
+        self.assertIn('gh release edit "$RELEASE_TAG" --draft=false --latest',publish)
+        self.assertIn('isDraft',publish)
+        self.assertIn('sign_for_release',self.build["on"]["workflow_dispatch"]["inputs"])
+        self.assertIn('release-signing',self.build["jobs"]["windows-build"]["environment"])
+        self.assertIn('release-signing',self.build["jobs"]["android-apk"]["environment"])
+        self.assertNotIn('contents: write',self.build_text)
 
     def test_inline_python_syntax_and_current_android_navigation(self):
         count=0
