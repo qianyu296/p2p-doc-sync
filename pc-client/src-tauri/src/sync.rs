@@ -301,18 +301,23 @@ async fn upload_single_file(
             minimum_delay: MAX_RETRY_DELAY,
         },
     )?;
-    let file = tokio::fs::File::from_std(opened);
-    let content_len = file.metadata().await.ok().map(|m| m.len());
+    let mut file = tokio::fs::File::from_std(opened);
+    let (content_len, digest) = shared_core::integrity::hash_open_file_and_rewind(&mut file)
+        .await
+        .map_err(|_| UploadFailure {
+            state: "error",
+            message: format!("源文件正在变化，稍后重新计算完整性 ({rel_path})"),
+            minimum_delay: Duration::from_secs(5),
+        })?;
 
     let url = format!("{}/api/files/upload", cfg.server_url.trim_end_matches('/'));
-    let mut req = client
+    let req = client
         .post(&url)
         .bearer_auth(&cfg.auth_token)
         .query(&[("path", rel_path)])
+        .header("Content-Length", content_len)
+        .header("X-P2P-SHA256", digest)
         .body(reqwest::Body::from(file));
-    if let Some(len) = content_len {
-        req = req.header("Content-Length", len);
-    }
 
     match req.send().await {
         Ok(r) if r.status().is_success() => {
