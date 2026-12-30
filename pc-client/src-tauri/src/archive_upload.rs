@@ -12,6 +12,7 @@ pub(crate) enum UploadTransferError {
     Network,
     Protocol,
     SourceChanged,
+    Conflict,
 }
 
 #[derive(Deserialize)]
@@ -52,16 +53,20 @@ pub(crate) async fn upload(
     path: &str,
     size: u64,
     digest: &str,
+    base_sha256: Option<&str>,
 ) -> Result<Outcome, UploadTransferError> {
     let root = format!("{}/api/files/upload-resume", base.trim_end_matches('/'));
     let start = client
         .post(format!("{root}/start"))
         .bearer_auth(token)
-        .json(&serde_json::json!({"path":path,"size_bytes":size,"sha256":digest}))
+        .json(&serde_json::json!({"path":path,"size_bytes":size,"sha256":digest,"guarded":true,"base_sha256":base_sha256}))
         .timeout(Duration::from_secs(4 * 3600))
         .send()
         .await
         .map_err(|_| UploadTransferError::Network)?;
+    if start.status().as_u16() == 409 {
+        return Err(UploadTransferError::Conflict);
+    }
     let progress = checked(start)
         .await?
         .json::<Progress>()
@@ -142,6 +147,9 @@ pub(crate) async fn upload(
         .send()
         .await
         .map_err(|_| UploadTransferError::Network)?;
+    if response.status().as_u16() == 409 {
+        return Err(UploadTransferError::Conflict);
+    }
     Ok(Outcome {
         response: Some(checked(response).await?),
         resumed_bytes,

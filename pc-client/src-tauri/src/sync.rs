@@ -21,6 +21,8 @@ pub struct SyncQueueStatus {
     pub pending: usize,
     pub retrying: usize,
     pub completed: usize,
+    pub conflicts: usize,
+    pub conflict_paths: Vec<String>,
     pub paused: bool,
     pub available: bool,
     pub message: String,
@@ -36,6 +38,8 @@ impl SyncQueueStatus {
             pending: summary.pending,
             retrying: summary.retrying,
             completed: summary.completed,
+            conflicts: summary.conflicts,
+            conflict_paths: Vec::new(),
             paused,
             available,
             message: message.into(),
@@ -193,12 +197,16 @@ async fn set_queue_status(
     available: bool,
     message: impl Into<String>,
 ) {
-    *status.write().await = SyncQueueStatus::from_summary(
+    let mut view = SyncQueueStatus::from_summary(
         journal.map(SyncJournal::summary).unwrap_or_default(),
         paused,
         available,
         message,
     );
+    if let Some(journal) = journal {
+        view.conflict_paths = journal.conflict_paths(5);
+    }
+    *status.write().await = view;
 }
 
 fn journal_directory(sb: &SharedSandbox) -> anyhow::Result<PathBuf> {
@@ -439,6 +447,8 @@ async fn run_sync_worker(
                 "已暂停"
             } else if !configured {
                 "等待管理员凭据"
+            } else if j.summary().conflicts > 0 {
+                "有远端冲突等待处理，不会自动覆盖"
             } else {
                 "任务已安全保存"
             },
@@ -490,7 +500,19 @@ async fn run_sync_worker(
                 continue;
             }
         }
-        match upload_single_file(&app, &client, &cfg, opened, &task.relative_path).await {
+        let baseline = j
+            .last_confirmed_digest(&task.relative_path)
+            .map(str::to_owned);
+        match upload_single_file(
+            &app,
+            &client,
+            &cfg,
+            opened,
+            &task.relative_path,
+            baseline.as_deref(),
+        )
+        .await
+        {
             Ok(digest) => {
                 let current = sb
                     .open_read(&task.relative_path)
@@ -499,9 +521,9 @@ async fn run_sync_worker(
                     .and_then(|m| FileStamp::from_metadata(&m).ok());
                 let result = match current {
                     Some(stamp) if stamp == task.stamp => j.complete(&task, digest).map(|_| ()),
-                    Some(stamp) => {
-                        j.observe_edits(vec![(task.relative_path.clone(), stamp)], unix_ms())
-                    }
+                    Some(stamp) => j
+                        .observe_after_commit(&task, stamp, digest, unix_ms())
+                        .map(|_| ()),
                     None => {
                         scan_requested.store(true, Ordering::Release);
                         Ok(())
@@ -519,6 +541,19 @@ async fn run_sync_worker(
                 }
             }
             Err(failure) => {
+                if failure.state == "conflict" {
+                    if j.mark_conflict(&task).is_ok() {
+                        let _ = app.emit(
+                            "sync-status",
+                            SyncStatusEvent {
+                                state: "conflict".into(),
+                                message: failure.message,
+                                quota: None,
+                            },
+                        );
+                    }
+                    continue;
+                }
                 match j.retry(
                     &task,
                     unix_ms(),
@@ -587,6 +622,7 @@ async fn upload_single_file(
     cfg: &PcConfig,
     opened: std::fs::File,
     rel_path: &str,
+    base_sha256: Option<&str>,
 ) -> Result<String, UploadFailure> {
     crate::config::validate_archive_settings(&cfg.server_url, &cfg.auth_token).map_err(
         |message| UploadFailure {
@@ -613,6 +649,7 @@ async fn upload_single_file(
         rel_path,
         content_len,
         &digest,
+        base_sha256,
     )
     .await;
     match result {
@@ -658,7 +695,7 @@ async fn upload_single_file(
             // No automatic rebase after a remote version conflict; retain the
             // pending job and show the user why the safe commit was refused.
             let message = match status {
-                409 => format!("同步冲突 ({rel_path})：目标版本或续传偏移已变更，请检查归档"),
+                409 => format!("同步冲突 ({rel_path})：续传偏移已变更，稍后重新查询"),
                 401 | 403 => format!("同步授权失效 ({rel_path})"),
                 404 => format!("服务端不支持续传或会话已失效 ({rel_path})，请更新服务端后重试"),
                 422 => format!("上传完整性校验失败 ({rel_path})，待重新同步"),
@@ -674,6 +711,13 @@ async fn upload_single_file(
                 },
             })
         }
+        Err(UploadTransferError::Conflict) => Err(UploadFailure {
+            state: "conflict",
+            message: format!(
+                "同步冲突 ({rel_path})：远端内容已修改/删除或首次文件不同，已停止覆盖"
+            ),
+            minimum_delay: MAX_RETRY_DELAY,
+        }),
         Err(UploadTransferError::SourceChanged) => Err(UploadFailure {
             state: "error",
             message: format!("源文件正在修改 ({rel_path})，待重试"),
