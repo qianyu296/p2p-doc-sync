@@ -27,12 +27,13 @@ pub fn quota_status(sb: &SharedSandbox, limit_bytes: u64) -> Result<QuotaStatus>
     ))
 }
 
-/// Caller holds the mutation commit guard. Do not remove an active upload's
-/// old version; unpublished stages are excluded by the sandbox itself.
+/// Acquire an individual path lease before backup, then the short mutation
+/// guard only for final publication. Skip actively uploaded destinations.
 pub fn cleanup_expired_files(
     sb: &SharedSandbox,
+    history: &crate::history::HistoryStore,
     retention_days: i64,
-    active: impl Fn(&str) -> bool,
+    writes: &std::sync::Arc<crate::writes::ArchiveWrites>,
 ) -> Result<usize> {
     let cutoff = Utc::now() - Duration::days(retention_days);
     let mut removed = 0usize;
@@ -44,12 +45,41 @@ pub fn cleanup_expired_files(
         let Ok(modified) = meta.modified() else {
             continue;
         };
-        if DateTime::<Utc>::from(modified) < cutoff
-            && !active(&relative)
-            && sb.resolve_read(&relative).is_ok()
-        {
+        if DateTime::<Utc>::from(modified) < cutoff && sb.resolve_read(&relative).is_ok() {
+            let Ok(lease) = writes.acquire(&relative) else {
+                continue;
+            };
+            let file = match sb.open_read(&relative) {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            if DateTime::<Utc>::from(file.metadata()?.modified()?) >= cutoff {
+                continue;
+            }
+            let version = shared_core::integrity::file_snapshot_version(&relative, &file)?;
+            drop(file);
+            history.capture(sb, &relative, &version, "cleanup")?;
+            let _commit = writes.commit.clone().blocking_lock_owned();
+            let current = match sb.open_read(&relative) {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            if shared_core::integrity::file_snapshot_version(&relative, &current)? != version {
+                continue;
+            }
+            drop(current);
+            let path = sb.resolve_read(&relative)?;
             match std::fs::remove_file(&path) {
-                Ok(()) => removed += 1,
+                Ok(()) => {
+                    lease.release();
+                    #[cfg(unix)]
+                    std::fs::File::open(
+                        path.parent()
+                            .ok_or_else(|| anyhow::anyhow!("invalid cleanup path"))?,
+                    )?
+                    .sync_all()?;
+                    removed += 1;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
             }
@@ -80,20 +110,51 @@ mod tests {
 
     #[test]
     fn periodic_cleanup_skips_active_upload_destinations() {
-        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("archive");
+        let private = root.path().join("state");
+        std::fs::create_dir(&archive).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let history =
+            crate::history::HistoryStore::open(private.join("history"), &archive, 1024).unwrap();
         let old = SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600);
         for name in ["active.txt", "expire.txt"] {
-            let f = std::fs::File::create(dir.path().join(name)).unwrap();
+            let f = std::fs::File::create(archive.join(name)).unwrap();
             f.set_times(std::fs::FileTimes::new().set_modified(old))
                 .unwrap();
         }
-        let sb = SharedSandbox::new(dir.path()).unwrap();
-        assert_eq!(
-            cleanup_expired_files(&sb, 3, |path| path == "active.txt").unwrap(),
-            1
-        );
-        assert!(dir.path().join("active.txt").exists());
-        assert!(!dir.path().join("expire.txt").exists());
+        let sb = SharedSandbox::new(&archive).unwrap();
+        let writes = std::sync::Arc::new(crate::writes::ArchiveWrites::default());
+        let _active = writes.acquire("active.txt").unwrap();
+        assert_eq!(cleanup_expired_files(&sb, &history, 3, &writes).unwrap(), 1);
+        assert!(archive.join("active.txt").exists());
+        assert!(!archive.join("expire.txt").exists());
+    }
+
+    #[test]
+    fn cleanup_history_full_keeps_expired_file() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("archive");
+        let private = root.path().join("state");
+        std::fs::create_dir(&archive).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let p = archive.join("expired.txt");
+        std::fs::write(&p, b"old data").unwrap();
+        let f = std::fs::File::open(&p).unwrap();
+        f.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(SystemTime::now() - std::time::Duration::from_secs(7 * 86400)),
+        )
+        .unwrap();
+        drop(f);
+        let sb = SharedSandbox::new(&archive).unwrap();
+        let history =
+            crate::history::HistoryStore::open(private.join("history"), sb.root(), 1).unwrap();
+        let writes = std::sync::Arc::new(crate::writes::ArchiveWrites::default());
+        assert!(cleanup_expired_files(&sb, &history, 3, &writes)
+            .unwrap_err()
+            .is::<crate::history::HistoryFull>());
+        assert_eq!(std::fs::read(p).unwrap(), b"old data");
     }
 
     #[test]
@@ -108,8 +169,17 @@ mod tests {
         std::fs::write(dir.join("b.bin"), vec![0u8; 2048]).unwrap();
 
         assert_eq!(compute_used_bytes(&dir).unwrap(), 3072);
+        let private = tempfile::tempdir().unwrap();
+        let history =
+            crate::history::HistoryStore::open(private.path().join("history"), &dir, 4096).unwrap();
         assert_eq!(
-            cleanup_expired_files(&SharedSandbox::new(&dir).unwrap(), 3, |_| false).unwrap(),
+            cleanup_expired_files(
+                &SharedSandbox::new(&dir).unwrap(),
+                &history,
+                3,
+                &std::sync::Arc::new(crate::writes::ArchiveWrites::default())
+            )
+            .unwrap(),
             0
         );
 

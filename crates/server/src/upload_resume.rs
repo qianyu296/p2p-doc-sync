@@ -692,6 +692,8 @@ pub async fn finish(
     let manifest = m.clone();
     let path = target.clone();
     let store = state.resume_store.clone();
+    let sb = state.sandbox.clone();
+    let history = state.history_store.clone();
     let stage = tokio::task::spawn_blocking(move || {
         let _lease = hold;
         let mut input = File::open(store.part(&manifest.id)).map_err(storage_error)?;
@@ -733,6 +735,11 @@ pub async fn finish(
         }
         stage.as_file_mut().flush().map_err(storage_error)?;
         stage.as_file().sync_all().map_err(storage_error)?;
+        if let Some(version) = manifest.base_version.as_deref() {
+            history
+                .capture(&sb, &manifest.path, version, "replace")
+                .map_err(crate::routes::history_error)?;
+        }
         Ok::<_, UploadError>(stage)
     })
     .await

@@ -1,5 +1,6 @@
 mod auth;
 mod config;
+mod history;
 mod quota;
 mod routes;
 mod upload_resume;
@@ -34,6 +35,16 @@ async fn main() -> anyhow::Result<()> {
         auth_store.state_directory().join("upload-resume"),
         config.quota_bytes,
     )?);
+    let history_limit = match std::env::var("ARCHIVE_HISTORY_BYTES") {
+        Ok(v) => v.parse::<u64>()?,
+        Err(std::env::VarError::NotPresent) => config.quota_bytes,
+        Err(e) => return Err(e.into()),
+    };
+    let history_store = Arc::new(history::HistoryStore::open(
+        auth_store.state_directory().join("archive-history"),
+        sandbox.root(),
+        history_limit,
+    )?);
     if let Some(policy) = config::load_cleanup_settings(&cleanup_config_path)? {
         config.auto_cleanup_enabled = policy.auto_cleanup_enabled;
         config.retention_days = policy.retention_days;
@@ -48,6 +59,7 @@ async fn main() -> anyhow::Result<()> {
         config: shared_config.clone(),
         cleanup_config_path,
         resume_store,
+        history_store,
         sandbox: sandbox.clone(),
         peers: Arc::new(RwLock::new(HashMap::new())),
         archive_auth,
@@ -66,6 +78,7 @@ async fn main() -> anyhow::Result<()> {
 
     let writes = state.writes.clone();
     let resume_store = state.resume_store.clone();
+    let history_store = state.history_store.clone();
     // Background task: periodically clean up files with mtime > 3 days when enabled.
     tokio::spawn(async move {
         let mut ticker = interval(Duration::from_secs(3600));
@@ -82,15 +95,12 @@ async fn main() -> anyhow::Result<()> {
             }
             let cfg = shared_config.read().await;
             if cfg.auto_cleanup_enabled {
-                let Ok(guard) = writes.commit.clone().try_lock_owned() else {
-                    continue;
-                };
                 let sb = sandbox.clone();
                 let retention = cfg.retention_days;
                 let manager = writes.clone();
+                let history = history_store.clone();
                 match tokio::task::spawn_blocking(move || {
-                    let _guard = guard;
-                    cleanup_expired_files(&sb, retention, |path| manager.path_active(path))
+                    cleanup_expired_files(&sb, &history, retention, &manager)
                 })
                 .await
                 {

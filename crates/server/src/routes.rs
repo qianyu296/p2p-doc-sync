@@ -40,6 +40,7 @@ pub struct AppState {
     pub config: Arc<RwLock<ServerConfig>>,
     pub cleanup_config_path: std::path::PathBuf,
     pub resume_store: Arc<crate::upload_resume::ResumeStore>,
+    pub history_store: Arc<crate::history::HistoryStore>,
     pub sandbox: Arc<SharedSandbox>,
     pub peers: Arc<RwLock<HashMap<String, PeerRecord>>>,
     pub archive_auth: Arc<RwLock<ArchiveAuthStore>>,
@@ -327,6 +328,24 @@ async fn list_files(State(state): State<AppState>) -> Result<Json<Vec<FileEntry>
 
 pub(crate) type UploadError = (StatusCode, String);
 
+pub(crate) fn history_error(error: anyhow::Error) -> UploadError {
+    if error.is::<crate::history::HistoryFull>() {
+        (
+            StatusCode::INSUFFICIENT_STORAGE,
+            "archive history capacity exhausted; existing file retained".into(),
+        )
+    } else if error.is::<crate::history::HistoryChanged>() {
+        (
+            StatusCode::CONFLICT,
+            "destination version changed before history preservation".into(),
+        )
+    } else {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "archive history unavailable; existing file retained".into(),
+        )
+    }
+}
 pub(crate) fn storage_error(_: impl std::fmt::Display) -> UploadError {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -495,6 +514,30 @@ async fn upload_file(
     tmp.flush().await.map_err(storage_error)?;
     tmp.sync_all().await.map_err(storage_error)?;
     drop(tmp);
+    // Preserve the old content under its path lease, without blocking other
+    // paths or revocation during a potentially lengthy copy.
+    if let Some(version) = previous.clone() {
+        if !state
+            .archive_auth
+            .read()
+            .await
+            .session_allows(&session, Access::Upload)
+        {
+            return Err((StatusCode::FORBIDDEN, "upload authorization revoked".into()));
+        }
+        let sb = state.sandbox.clone();
+        let history = state.history_store.clone();
+        let relative = query.path.clone();
+        let hold = lease.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lease = hold;
+            history
+                .capture(&sb, &relative, &version, "replace")
+                .map_err(history_error)
+        })
+        .await
+        .map_err(storage_error)??;
+    }
 
     let commit = state.writes.commit.clone().lock_owned().await;
     let auth = state.archive_auth.clone().read_owned().await;
@@ -813,6 +856,33 @@ async fn delete_file(
     AxumPath(path): AxumPath<String>,
 ) -> Result<Json<QuotaStatus>, StatusCode> {
     let lease = state.writes.acquire(&path).map_err(|e| lease_error(e).0)?;
+    if !state
+        .archive_auth
+        .read()
+        .await
+        .session_allows(&session, Access::Delete)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let sb = state.sandbox.clone();
+    let history = state.history_store.clone();
+    let copy_path = path.clone();
+    let hold = lease.clone();
+    let version = tokio::task::spawn_blocking(move || {
+        let _lease = hold;
+        let file = sb
+            .open_read(&copy_path)
+            .map_err(|_| StatusCode::NOT_FOUND)?;
+        let version = file_snapshot_version(&copy_path, &file)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        drop(file);
+        history
+            .capture(&sb, &copy_path, &version, "delete")
+            .map_err(|e| history_error(e).0)?;
+        Ok::<_, StatusCode>(version)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
     let commit = state.writes.commit.clone().lock_owned().await;
     let auth = state.archive_auth.clone().read_owned().await;
     if !auth.session_allows(&session, Access::Delete) {
@@ -824,7 +894,12 @@ async fn delete_file(
         let _commit = commit;
         let _auth = auth;
         let file = sb.open_read(&path).map_err(|_| StatusCode::NOT_FOUND)?;
+        let current =
+            file_snapshot_version(&path, &file).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         drop(file);
+        if current != version {
+            return Err(StatusCode::CONFLICT);
+        }
         let resolved = sb.resolve_read(&path).map_err(|_| StatusCode::NOT_FOUND)?;
         std::fs::remove_file(&resolved).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
