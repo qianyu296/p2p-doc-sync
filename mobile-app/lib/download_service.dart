@@ -142,8 +142,9 @@ Future<DownloadReceipt> downloadWithFallback({
           destPath: destPath,
         );
         if (transfer.sizeBytes < 0 ||
+            !RegExp(r'^[0-9a-f]{64}$').hasMatch(transfer.sha256) ||
             await destination.length() != transfer.sizeBytes) {
-          throw const FileSystemException('P2P 下载大小校验失败');
+          throw const FileSystemException('P2P 文件完整性校验失败');
         }
       }
       return DownloadReceipt(

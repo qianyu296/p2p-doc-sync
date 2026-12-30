@@ -229,24 +229,32 @@ class P2pPathObservation {
 
 class P2pTransferReceipt {
   final int sizeBytes;
+  final String sha256;
   final int elapsedMs;
   final int connectMs;
   final P2pPathObservation transport;
   const P2pTransferReceipt({
     required this.sizeBytes,
+    required this.sha256,
     this.elapsedMs = 0,
     this.connectMs = 0,
     this.transport = const P2pPathObservation(),
   });
-  factory P2pTransferReceipt.fromJson(Map<String, dynamic> json) =>
-      P2pTransferReceipt(
-        sizeBytes: (json['size_bytes'] as num).toInt(),
-        elapsedMs: json['elapsed_ms'] as int? ?? 0,
-        connectMs: json['connect_ms'] as int? ?? 0,
-        transport: P2pPathObservation.fromJson(
-          json['transport'] as Map<String, dynamic>?,
-        ),
-      );
+  factory P2pTransferReceipt.fromJson(Map<String, dynamic> json) {
+    final digest = json['sha256'];
+    if (digest is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(digest)) {
+      throw const FormatException('P2P 文件完整性证明缺失');
+    }
+    return P2pTransferReceipt(
+      sizeBytes: (json['size_bytes'] as num).toInt(),
+      sha256: digest,
+      elapsedMs: json['elapsed_ms'] as int? ?? 0,
+      connectMs: json['connect_ms'] as int? ?? 0,
+      transport: P2pPathObservation.fromJson(
+        json['transport'] as Map<String, dynamic>?,
+      ),
+    );
+  }
 }
 
 class PcListingReceipt {
