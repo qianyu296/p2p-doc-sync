@@ -6,6 +6,7 @@ use crate::{
         DeviceInfo, DevicePermissions, DeviceRegistryStore, FileOperation, PairError, PairInvite,
         PairRequest, PairingManager, StoreError,
     },
+    failure_budget::FailureBudget,
     protocol::FileEntry,
     sandbox::SharedSandbox,
 };
@@ -14,6 +15,7 @@ use chrono::{DateTime, Utc};
 use iroh::{Endpoint, NodeAddr, NodeId, SecretKey};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -64,6 +66,8 @@ enum Response {
 pub struct OwnerDeviceState {
     pairing: PairingManager,
     registry: DeviceRegistryStore,
+    pairing_failures: FailureBudget<NodeId>,
+    auth_failures: FailureBudget<NodeId>,
 }
 
 impl OwnerDeviceState {
@@ -71,13 +75,18 @@ impl OwnerDeviceState {
         Ok(Self {
             pairing: PairingManager::default(),
             registry: DeviceRegistryStore::open(path)?,
+            pairing_failures: FailureBudget::new(256, 8, 128, Duration::from_secs(60)),
+            auth_failures: FailureBudget::new(256, 8, 128, Duration::from_secs(60)),
         })
     }
     pub fn issue_invite(&mut self) -> Result<PairInvite, StoreError> {
         if !self.registry.is_healthy() {
             return Err(StoreError::Unavailable);
         }
-        Ok(self.pairing.issue(Instant::now())?)
+        let invite = self.pairing.issue(Instant::now())?;
+        // Explicit local owner action starts a fresh short-lived enrollment window.
+        self.pairing_failures = FailureBudget::new(256, 8, 128, Duration::from_secs(60));
+        Ok(invite)
     }
     pub fn pending(&self) -> Option<PairRequest> {
         self.pairing.pending(Instant::now())
@@ -96,6 +105,40 @@ impl OwnerDeviceState {
     }
     pub fn revoke(&mut self, node_id: NodeId) -> Result<bool, StoreError> {
         self.registry.revoke(node_id)
+    }
+}
+
+// One authenticated identity may occupy at most four of the global
+// connection slots. The table only contains live connections.
+type PeerSlots = Arc<std::sync::Mutex<HashMap<NodeId, usize>>>;
+struct PeerSlot {
+    slots: PeerSlots,
+    peer: NodeId,
+}
+impl PeerSlot {
+    fn acquire(slots: &PeerSlots, peer: NodeId) -> Option<Self> {
+        let mut active = slots.lock().ok()?;
+        let count = active.entry(peer).or_default();
+        if *count >= 4 {
+            return None;
+        }
+        *count += 1;
+        Some(Self {
+            slots: slots.clone(),
+            peer,
+        })
+    }
+}
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.slots.lock() {
+            if let Some(count) = active.get_mut(&self.peer) {
+                *count -= 1;
+                if *count == 0 {
+                    active.remove(&self.peer);
+                }
+            }
+        }
     }
 }
 
@@ -173,6 +216,7 @@ impl TrustedP2pNode {
     ) {
         let connection_slots = Arc::new(Semaphore::new(64));
         let stream_slots = Arc::new(Semaphore::new(128));
+        let peer_slots: PeerSlots = Arc::new(std::sync::Mutex::new(HashMap::new()));
         while let Some(incoming) = self.endpoint.accept().await {
             let Ok(connection_slot) = connection_slots.clone().try_acquire_owned() else {
                 // Do not accumulate arbitrary pending handshakes.
@@ -182,6 +226,7 @@ impl TrustedP2pNode {
             let sandbox = sandbox.clone();
             let owner = owner.clone();
             let streams = stream_slots.clone();
+            let peer_slots = peer_slots.clone();
             tokio::spawn(async move {
                 let _connection_slot = connection_slot;
                 let Ok(Ok(conn)) = timeout(HEADER_TIMEOUT, incoming).await else {
@@ -191,7 +236,27 @@ impl TrustedP2pNode {
                 let Ok(peer) = conn.remote_node_id() else {
                     return;
                 };
-                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                let Some(_peer_slot) = PeerSlot::acquire(&peer_slots, peer) else {
+                    conn.close(0u32.into(), b"too many connections for peer");
+                    return;
+                };
+                let connection_streams = Arc::new(Semaphore::new(8));
+                loop {
+                    let (mut send, mut recv) =
+                        match timeout(Duration::from_secs(60), conn.accept_bi()).await {
+                            Ok(Ok(pair)) => pair,
+                            Ok(Err(_)) => break,
+                            Err(_) if connection_streams.available_permits() == 8 => {
+                                conn.close(0u32.into(), b"idle timeout");
+                                break;
+                            }
+                            Err(_) => continue,
+                        };
+                    let Ok(per_connection_slot) = connection_streams.clone().try_acquire_owned()
+                    else {
+                        let _ = send.finish();
+                        continue;
+                    };
                     let Ok(slot) = streams.clone().try_acquire_owned() else {
                         let _ = send.finish();
                         continue;
@@ -200,6 +265,7 @@ impl TrustedP2pNode {
                     let owner = owner.clone();
                     tokio::spawn(async move {
                         let _slot = slot;
+                        let _per_connection_slot = per_connection_slot;
                         // No request bodies, paths, token or pairing code are logged.
                         let _ = handle(&mut send, &mut recv, peer, &sandbox, &owner).await;
                         let _ = send.finish();
@@ -305,6 +371,34 @@ impl TrustedSession {
     }
 }
 
+async fn check_file_auth(
+    owner: &Mutex<OwnerDeviceState>,
+    peer: NodeId,
+    token: &str,
+    op: FileOperation,
+) -> Result<(), Response> {
+    let mut state = owner.lock().await;
+    if state.registry.authorize(peer, token, op) {
+        return Ok(());
+    }
+    let limited = state.auth_failures.record_failure(peer, Instant::now());
+    let count = state.auth_failures.window_failures();
+    drop(state);
+    if count >= 8 && count.is_power_of_two() {
+        tracing::warn!(
+            failed_requests = count,
+            "P2P authorization failures in current window"
+        );
+    }
+    if limited {
+        // Stream slots bound outstanding delays; never sleep holding owner lock.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Err(error("too many failed authorization attempts; retry later"))
+    } else {
+        Err(error("unauthorized device or operation"))
+    }
+}
+
 async fn handle<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
     send: &mut S,
     recv: &mut R,
@@ -316,38 +410,54 @@ async fn handle<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
     let response = match request {
         Request::Pair { invite, label } => {
             let mut state = owner.lock().await;
-            if !state.registry.is_healthy() {
+            if state.pairing_failures.limited(&peer, Instant::now()) {
+                error("too many pairing attempts; retry later")
+            } else if !state.registry.is_healthy() {
                 error("authorization unavailable")
             } else {
                 match state.pairing.request(&invite, peer, &label, Instant::now()) {
                     Ok(request) => Response::Waiting {
                         request_id: request.request_id,
                     },
-                    Err(_) => error("pairing invitation invalid or expired"),
+                    Err(_) => {
+                        state.pairing_failures.record_failure(peer, Instant::now());
+                        error("pairing invitation invalid or expired")
+                    }
                 }
             }
         }
         Request::Claim { request_id } => {
             let mut state = owner.lock().await;
-            // Persist the digest/permissions before returning the credential.
-            let OwnerDeviceState { pairing, registry } = &mut *state;
-            match registry.claim(pairing, &request_id, peer, Instant::now()) {
-                Ok(grant) => Response::Granted {
-                    token: grant.token,
-                    device: grant.device,
-                },
-                Err(StoreError::Pair(PairError::ApprovalRequired)) => Response::ApprovalRequired,
-                Err(_) => error("pairing claim rejected"),
+            let matching_pending = state
+                .pairing
+                .pending(Instant::now())
+                .is_some_and(|p| p.node_id == peer && p.request_id == request_id);
+            if !matching_pending && state.pairing_failures.limited(&peer, Instant::now()) {
+                error("too many pairing attempts; retry later")
+            } else {
+                // Persist the digest/permissions before returning the credential.
+                let OwnerDeviceState {
+                    pairing, registry, ..
+                } = &mut *state;
+                match registry.claim(pairing, &request_id, peer, Instant::now()) {
+                    Ok(grant) => Response::Granted {
+                        token: grant.token,
+                        device: grant.device,
+                    },
+                    Err(StoreError::Pair(PairError::ApprovalRequired)) => {
+                        Response::ApprovalRequired
+                    }
+                    Err(_) => {
+                        state.pairing_failures.record_failure(peer, Instant::now());
+                        error("pairing claim rejected")
+                    }
+                }
             }
         }
+
         Request::List { token } => {
-            if !owner
-                .lock()
-                .await
-                .registry
-                .authorize(peer, &token, FileOperation::List)
-            {
-                error("unauthorized device or operation")
+            if let Err(response) = check_file_auth(owner, peer, &token, FileOperation::List).await {
+                response
             } else if let Some(sb) = sandbox.read().await.as_ref().cloned() {
                 match tokio::task::spawn_blocking(move || list_safely(&sb)).await? {
                     Ok(entries) => Response::Files { entries },
@@ -361,13 +471,10 @@ async fn handle<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
             token,
             relative_path,
         } => {
-            if !owner
-                .lock()
-                .await
-                .registry
-                .authorize(peer, &token, FileOperation::Download)
+            if let Err(response) =
+                check_file_auth(owner, peer, &token, FileOperation::Download).await
             {
-                error("unauthorized device or operation")
+                response
             } else if let Some(sb) = sandbox.read().await.as_ref().cloned() {
                 let path = match sb.resolve_read(&relative_path) {
                     Ok(path) => path,
@@ -724,6 +831,116 @@ mod tests {
                 .0,
             Response::Error { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn repeated_wrong_pair_requests_and_file_guesses_are_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("share");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("x.txt"), b"fixture").unwrap();
+        let owner = Mutex::new(OwnerDeviceState::open(temp.path().join("registry.json")).unwrap());
+        let sandbox = RwLock::new(Some(SharedSandbox::new(root).unwrap()));
+        let bad = SecretKey::from_bytes(&[31; 32]).public();
+        let good = SecretKey::from_bytes(&[32; 32]).public();
+        let invite = owner.lock().await.issue_invite().unwrap();
+        let (Response::Waiting { request_id }, _) = exchange_in_memory(
+            Request::Pair {
+                invite: invite.code,
+                label: "Good".into(),
+            },
+            good,
+            &sandbox,
+            &owner,
+        )
+        .await
+        else {
+            panic!("valid pairing failed")
+        };
+        owner
+            .lock()
+            .await
+            .approve(&request_id, DevicePermissions::READ_ONLY)
+            .unwrap();
+        for _ in 0..8 {
+            assert!(matches!(
+                exchange_in_memory(
+                    Request::Pair {
+                        invite: "wrong".into(),
+                        label: "Bad".into()
+                    },
+                    bad,
+                    &sandbox,
+                    &owner
+                )
+                .await
+                .0,
+                Response::Error { .. }
+            ));
+        }
+        let (Response::Error { message }, _) = exchange_in_memory(
+            Request::Pair {
+                invite: "wrong".into(),
+                label: "Bad".into(),
+            },
+            bad,
+            &sandbox,
+            &owner,
+        )
+        .await
+        else {
+            panic!("expected blocked")
+        };
+        assert!(message.contains("too many"));
+        let (Response::Granted { token, .. }, _) =
+            exchange_in_memory(Request::Claim { request_id }, good, &sandbox, &owner).await
+        else {
+            panic!("rightful pending device was blocked")
+        };
+        for _ in 0..8 {
+            assert!(matches!(
+                exchange_in_memory(
+                    Request::List {
+                        token: "wrong".into()
+                    },
+                    bad,
+                    &sandbox,
+                    &owner
+                )
+                .await
+                .0,
+                Response::Error { .. }
+            ));
+        }
+        let (Response::Error { message }, _) = exchange_in_memory(
+            Request::List {
+                token: "wrong".into(),
+            },
+            bad,
+            &sandbox,
+            &owner,
+        )
+        .await
+        else {
+            panic!("expected rate limited")
+        };
+        assert!(message.contains("too many"));
+        assert!(matches!(
+            exchange_in_memory(Request::List { token }, good, &sandbox, &owner)
+                .await
+                .0,
+            Response::Files { .. }
+        ));
+        let slots: PeerSlots = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let mut held = (0..4)
+            .map(|_| PeerSlot::acquire(&slots, bad).unwrap())
+            .collect::<Vec<_>>();
+        assert!(PeerSlot::acquire(&slots, bad).is_none());
+        assert!(PeerSlot::acquire(&slots, good).is_some());
+        held.pop();
+        assert!(PeerSlot::acquire(&slots, bad).is_some());
+        drop(held);
+        assert!(slots.lock().unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
