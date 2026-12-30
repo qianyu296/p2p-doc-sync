@@ -1123,6 +1123,189 @@ mod tests {
         assert!(slots.lock().unwrap().is_empty());
     }
 
+    /// Real local HTTPS relay. No public services, no direct UDP transports,
+    /// no disabled certificate validation, no user files. The relay itself
+    /// enforces an identity allowlist, independently from application grants.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "isolated real HTTPS relay integration lab"]
+    async fn real_self_hosted_relay_only_transfer_and_allowlist() {
+        use iroh::tls::CaTlsConfig;
+        use iroh_relay::server::{
+            testing::self_signed_tls_certs_and_config, Access, AccessControl, CertConfig,
+            ClientRequest, RelayConfig as ServerRelayConfig, RelayUrls, Server, ServerConfig,
+            TlsConfig,
+        };
+        use std::net::{Ipv4Addr, TcpListener};
+
+        #[derive(Debug)]
+        struct AllowList(Vec<NodeId>);
+        impl AccessControl for AllowList {
+            async fn on_connect(&self, request: &ClientRequest) -> Access {
+                if self.0.contains(&request.endpoint_id()) {
+                    Access::Allow
+                } else {
+                    Access::Deny {
+                        reason: Some("not on test relay allowlist".into()),
+                    }
+                }
+            }
+        }
+
+        let (certificates, tls_server) = self_signed_tls_certs_and_config();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let relay_url: RelayUrl = format!("https://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let tls = TlsConfig::from_https_listener(
+            listener,
+            CertConfig::Manual {
+                server_config: tls_server,
+            },
+        )
+        .unwrap();
+        let pc_id = SecretKey::from_bytes(&[41; 32]).public();
+        let phone_id = SecretKey::from_bytes(&[42; 32]).public();
+        let outsider_id = SecretKey::from_bytes(&[43; 32]).public();
+        let mut relay_cfg = ServerRelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+        relay_cfg.tls = Some(tls);
+        relay_cfg.key_cache_capacity = Some(1024);
+        relay_cfg.access = Arc::new(AllowList(vec![pc_id, phone_id, outsider_id]));
+        relay_cfg.relay_urls = Some(RelayUrls::new([relay_url.clone()]).unwrap());
+        relay_cfg.min_protocol_version = iroh::RelayProtocolVersion::V3;
+        let mut server_cfg = ServerConfig::default();
+        server_cfg.relay = Some(relay_cfg);
+        let server = Server::spawn(server_cfg).await.unwrap();
+        let map: RelayMap = iroh::RelayConfig::new(relay_url.clone(), None).into();
+        let roots = CaTlsConfig::custom_roots(certificates);
+        let make_node = |seed| {
+            let map = map.clone();
+            let relay = relay_url.clone();
+            let roots = roots.clone();
+            async move {
+                let endpoint = Endpoint::builder(presets::Minimal)
+                    .secret_key(SecretKey::from_bytes(&[seed; 32]))
+                    .alpns(vec![TRUSTED_ALPN.to_vec()])
+                    .relay_mode(RelayMode::Custom(map))
+                    .ca_tls_config(roots)
+                    .clear_ip_transports()
+                    .bind()
+                    .await
+                    .unwrap();
+                TrustedP2pNode {
+                    endpoint,
+                    allowed_relay: Some(relay),
+                }
+            }
+        };
+        let pc = Arc::new(make_node(41).await);
+        let phone = make_node(42).await;
+        let outsider = make_node(43).await;
+        let blocked = make_node(44).await;
+        timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                pc.endpoint.online(),
+                phone.endpoint.online(),
+                outsider.endpoint.online()
+            );
+        })
+        .await
+        .expect("allowlisted endpoints should reach local TLS relay");
+        timeout(Duration::from_secs(15), async {
+            loop {
+                let statuses = blocked.endpoint.home_relay_status().get();
+                if statuses
+                    .iter()
+                    .any(|status| status.auth_denied_reason().is_some())
+                {
+                    assert!(!statuses.iter().any(|status| status.is_connected()));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("unlisted endpoint rejected by relay itself");
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("share");
+        std::fs::create_dir(&root).unwrap();
+        let fixture = vec![0x63_u8; 128 * 1024];
+        std::fs::write(root.join("fixture.bin"), &fixture).unwrap();
+        let owner = Arc::new(Mutex::new(
+            OwnerDeviceState::open(temp.path().join("registry.json")).unwrap(),
+        ));
+        let sandbox = Arc::new(RwLock::new(Some(SharedSandbox::new(root).unwrap())));
+        let serve = tokio::spawn({
+            let pc = pc.clone();
+            let owner = owner.clone();
+            async move { pc.serve(sandbox, owner).await }
+        });
+        let hints = pc.reachability();
+        assert_eq!(hints.relay_url, Some(relay_url.to_string()));
+        assert!(
+            hints.direct_addrs.is_empty(),
+            "fixture must not permit a direct IP path"
+        );
+        let session = phone
+            .connect_by_reachability(&pc_id.to_string(), &hints)
+            .await
+            .unwrap();
+        let stranger = outsider
+            .connect_by_reachability(&pc_id.to_string(), &hints)
+            .await
+            .unwrap();
+        assert!(stranger.list("invalid").await.is_err());
+        let invite = owner.lock().await.issue_invite().unwrap();
+        let request = session.request_pair(&invite.code, "phone").await.unwrap();
+        owner
+            .lock()
+            .await
+            .approve(&request, DevicePermissions::READ_ONLY)
+            .unwrap();
+        assert!(stranger.claim(&request).await.is_err());
+        let ClaimResult::Granted { token, .. } = session.claim(&request).await.unwrap() else {
+            panic!("approved device did not obtain grant")
+        };
+        assert!(stranger.list(&token).await.is_err());
+        assert_eq!(
+            session.list(&token).await.unwrap()[0].relative_path,
+            "fixture.bin"
+        );
+        let destination = temp.path().join("download.bin");
+        assert_eq!(
+            session
+                .download(&token, "fixture.bin", &destination)
+                .await
+                .unwrap(),
+            fixture.len() as u64
+        );
+        assert_eq!(std::fs::read(destination).unwrap(), fixture);
+        assert!(session
+            .conn
+            .paths()
+            .iter()
+            .any(|path| path.is_selected() && path.is_relay()));
+        assert!(!session.conn.paths().iter().any(|path| path.is_ip()));
+        assert!(owner.lock().await.revoke(phone_id).unwrap());
+        assert!(session.list(&token).await.is_err());
+        // A peer-supplied relay different from local configuration is never dialed.
+        let forged = PeerReachability {
+            relay_url: Some("https://other.example.test/".into()),
+            ..hints
+        };
+        assert!(phone
+            .connect_by_reachability(&pc_id.to_string(), &forged)
+            .await
+            .is_err());
+        pc.close().await;
+        phone.close().await;
+        outsider.close().await;
+        blocked.close().await;
+        serve.abort();
+        server.shutdown().await.unwrap();
+        println!("PASS actual private TLS relay: forced relay path, allowlist denial, exact bytes, app authorization and revoke");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires OS network-interface events; run in the protocol integration lab"]
     async fn real_local_quic_pair_read_and_revoke() {
