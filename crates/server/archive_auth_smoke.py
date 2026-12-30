@@ -190,6 +190,7 @@ def verify(executable: pathlib.Path) -> None:
                 raise AssertionError(message)
 
             def start_partial(token, path, total=100):
+                before=set(stages())
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
                 conn.putrequest("POST", "/api/files/upload?" + urllib.parse.urlencode({"path":path}))
                 conn.putheader("Authorization", "Bearer " + token)
@@ -198,19 +199,22 @@ def verify(executable: pathlib.Path) -> None:
                 conn.putheader("X-P2P-SHA256", hashlib.sha256(expected).hexdigest())
                 conn.endheaders()
                 conn.send(b"abc")
-                wait_for(lambda: bool(stages()), "no in-progress stage")
+                wait_for(lambda: bool(set(stages()) - before), "no new in-progress stage")
                 return conn
 
             active = start_partial(writer["token"], "private.txt")
             stage = stages()[0]
-            assert req("POST", "/api/files/upload?path=other.txt", writer["token"], b"x")[0] == 503
+            assert req("POST", "/api/files/upload?path=private.txt", writer["token"], b"x")[0] == 503
             assert req("DELETE", "/api/files/private.txt", master)[0] == 503
+            # Distinct path upload and deletion are not blocked by slow network I/O.
+            assert req("POST", "/api/files/upload?path=other.txt", writer["token"], b"x")[0] == 200
+            assert req("DELETE", "/api/files/other.txt", master)[0] == 200
             assert req("GET", "/api/files/download/" + stage.name, reader["token"])[0] == 404
             assert stage.name.encode() not in req("GET", "/api/files", reader["token"])[1]
             active.close()
             wait_for(lambda: not stages(), "orphan stage after disconnect")
             assert (archive / "private.txt").read_bytes() == fixture
-            print("PASS conflicting writes rejected, stage hidden, disconnect preserves old file")
+            print("PASS same-path conflicts blocked; other upload/delete succeed during slow upload; stage hidden and disconnect preserves old file")
 
             revoked = issue("temporary uploader", role_writer)
             active = start_partial(revoked["token"], "revoked.txt", total=6)
@@ -221,6 +225,70 @@ def verify(executable: pathlib.Path) -> None:
             wait_for(lambda: not stages(), "orphan after revoke")
             assert not (archive / "revoked.txt").exists()
             print("PASS revoked in-flight upload cannot commit")
+            first=start_partial(writer["token"],"first.txt",total=6)
+            second=start_partial(writer["token"],"second.txt",total=6)
+            assert len(stages())==2
+            second.send(b"def")
+            assert second.getresponse().status==200
+            second.close()
+            first.send(b"def")
+            assert first.getresponse().status==200
+            first.close()
+            for name in ("first.txt","second.txt"):
+                assert (archive/name).read_bytes()==b"abcdef"
+                assert req("DELETE","/api/files/"+name,master)[0]==200
+            print("PASS two independent streaming uploads complete in reverse order")
+
+            # Unknown-length streams must not bypass reservations.
+            conn=http.client.HTTPConnection("127.0.0.1",port,timeout=4)
+            conn.putrequest("POST","/api/files/upload?path=unknown.bin")
+            conn.putheader("Authorization","Bearer "+writer["token"])
+            conn.putheader("X-P2P-SHA256",hashlib.sha256(b"abc").hexdigest())
+            conn.putheader("Transfer-Encoding","chunked")
+            conn.endheaders()
+            conn.send(b"3\r\nabc\r\n0\r\n\r\n")
+            assert conn.getresponse().status==411
+            conn.close()
+            assert not (archive/"unknown.bin").exists()
+
+            # A source outside the service changed a destination while the
+            # network upload was in flight; fail closed rather than overwrite.
+            assert req("POST","/api/files/upload?path=race.txt",writer["token"],b"oldold")[0]==200
+            race=start_partial(writer["token"],"race.txt",total=6)
+            (archive/"external.tmp").write_bytes(b"newnew")
+            os.replace(archive/"external.tmp",archive/"race.txt")
+            race.send(b"def")
+            assert race.getresponse().status==409
+            race.close()
+            assert (archive/"race.txt").read_bytes()==b"newnew"
+            assert req("DELETE","/api/files/race.txt",master)[0]==200
+            print("PASS unknown length rejected; changed destination cannot be overwritten")
+
+
+            # Pretend the archive is almost full without allocating gigabytes.
+            reserved_fill=archive/"reserved-fill.bin"
+            with reserved_fill.open("wb") as sparse:
+                sparse.truncate(10*1024**3-len(fixture)-10)
+            try:
+                first=start_partial(writer["token"],"reserve-a.txt",total=6)
+                assert req("POST","/api/files/upload?path=reserve-b.txt",writer["token"],b"12345")[0]==507
+                assert req("POST","/api/files/upload?path=reserve-b.txt",writer["token"],b"1234")[0]==200
+                first.send(b"def")
+                assert first.getresponse().status==200
+                first.close()
+                quota=json.loads(req("GET","/api/quota",master)[1])
+                assert quota["used_bytes"]==10*1024**3
+                for name in ("reserve-a.txt","reserve-b.txt"):
+                    assert req("DELETE","/api/files/"+name,master)[0]==200
+                interrupted=start_partial(writer["token"],"interrupted.txt",total=6)
+                assert req("POST","/api/files/upload?path=reserved.txt",writer["token"],b"12345")[0]==507
+                interrupted.close()
+                wait_for(lambda:not stages(),"abandoned reservation stage not cleared")
+                assert req("POST","/api/files/upload?path=reserved.txt",writer["token"],b"0123456789")[0]==200
+                assert req("DELETE","/api/files/reserved.txt",master)[0]==200
+            finally:
+                reserved_fill.unlink()
+            print("PASS concurrent quota reservations never overcommit and cancel releases capacity")
 
             # Sparse file simulates the 10 GiB quota without allocating gigabytes.
             filler = archive / "filler.bin"
