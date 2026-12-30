@@ -56,7 +56,10 @@ class FakeArchive extends ArchiveApiClient {
   int calls = 0;
   bool fail = false;
   @override
-  Future<File> downloadFile(String relativePath, String destPath) async {
+  Future<File> downloadFileWithProgress(String relativePath, String destPath, {
+    void Function(DownloadProgress progress)? onProgress,
+    void Function(String digest)? onVerifiedDigest,
+  }) async {
     calls++;
     final f = File(destPath);
     expect(
@@ -65,7 +68,9 @@ class FakeArchive extends ArchiveApiClient {
       reason: 'partial attempt must be deleted',
     );
     if (fail) throw StateError('offline');
-    return f.writeAsString('from archive');
+    await f.writeAsString('from archive');
+    onVerifiedDigest?.call((await sha256.bind(f.openRead()).first).toString());
+    return f;
   }
 }
 
@@ -351,7 +356,7 @@ void main() {
             await f.writeAsString('from WAN');
             return P2pTransferReceipt(
               sizeBytes: await f.length(),
-              sha256: paired.token,
+              sha256: (await sha256.bind(f.openRead()).first).toString(),
               transport: const P2pPathObservation(
                 first: "private_relay",
                 last: "private_relay",
@@ -365,6 +370,7 @@ void main() {
     expect(route.route, 'LanDirect');
     expect(route.displayLabel, '自建中继 P2P');
     expect(route.failedRoutes, ['WanP2p']);
+    expect(route.sha256Hex, (await sha256.bind(dest.openRead()).first).toString());
     expect(await dest.readAsString(), 'from WAN');
     expect(archive.calls, 0);
   });
@@ -401,6 +407,7 @@ void main() {
           },
     );
     expect(route.route, 'ServerArchive');
+    expect(route.sha256Hex, (await sha256.bind(dest.openRead()).first).toString());
     expect(route.displayLabel, '服务器 10GB 存档');
     expect(attempts, ['WanP2p', 'LanDirect', 'ServerArchive']);
     expect(await dest.readAsString(), 'from archive');
@@ -505,10 +512,13 @@ void main() {
         authToken:
             'a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3',
       );
-      final downloaded = await api.downloadFile(
+      String? verified;
+      final downloaded = await api.downloadFileWithProgress(
         'folder/中文 空格.bin',
         '${root.path}/done.bin',
+        onVerifiedDigest: (digest) => verified = digest,
       );
+      expect(verified, sha256.convert(expected).toString());
       expect(await downloaded.readAsBytes(), expected);
       expect(await root.list().map((entry) => entry.path).toList(), [
         downloaded.path,
@@ -578,11 +588,14 @@ void main() {
     );
     final destination = File('${root.path}/previous');
     await destination.writeAsString('old verified bytes');
+    var receiptCalls = 0;
     for (final name in ['corrupt', 'legacy']) {
       await expectLater(
-        api.downloadFile(name, destination.path),
+        api.downloadFileWithProgress(name, destination.path,
+          onVerifiedDigest: (_) {receiptCalls++;}),
         throwsFormatException,
       );
+      expect(receiptCalls, 0);
       expect(await destination.readAsString(), 'old verified bytes');
     }
     final empty = await api.downloadFile('empty', '${root.path}/empty');
