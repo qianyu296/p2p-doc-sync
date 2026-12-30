@@ -16,8 +16,17 @@ async fn main() {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
+    let mut events = Vec::new();
     let result = archive_upload::upload(
-        &client, &args[1], &args[2], &mut file, &args[4], size, &digest, None,
+        &client,
+        &args[1],
+        &args[2],
+        &mut file,
+        &args[4],
+        size,
+        &digest,
+        None,
+        |event| events.push(event),
     )
     .await;
     let result = match result {
@@ -25,6 +34,15 @@ async fn main() {
         Err(archive_upload::UploadTransferError::Http(code)) => panic!("fixture HTTP {code}"),
         Err(_) => panic!("fixture upload failed"),
     };
+    assert!(!events.is_empty());
+    assert_eq!(events[0].acknowledged_bytes, result.resumed_bytes);
+    assert_eq!(events.last().unwrap().acknowledged_bytes, size);
+    assert_eq!(events.last().unwrap().phase, "complete");
+    assert!(events.iter().all(|e| e.total_bytes == size && e.resumed_bytes == result.resumed_bytes && e.acknowledged_bytes <= size));
+    assert!(events.windows(2).all(|pair| pair[0].acknowledged_bytes <= pair[1].acknowledged_bytes));
+    if result.response.is_some() {
+        assert_eq!(events[events.len()-2].phase, "verifying");
+    }
     println!(
         "resumed_bytes={} status={}",
         result.resumed_bytes,
