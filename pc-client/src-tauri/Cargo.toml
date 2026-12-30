@@ -24,6 +24,16 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 
 
 [target.'cfg(windows)'.dependencies]
+# Signed updater, version-bound signatures (no downgrade via forged metadata).
+# The signed installer is an EXE, so the optional ZIP unpacker is unnecessary.
+tauri-plugin-updater = { version = "=2.14.1", default-features = false, features = ["rustls-tls", "system-proxy"] }
+# Reuse the reqwest version already in the workspace lock; used only for
+# constraining HTTPS redirects on the updater plugin's manifest requests.
+updater-http = { package = "reqwest", version = "0.13", default-features = false }
+semver = "1"
 # Reuse the Windows crate version already resolved by Tauri. Folder selection
 # uses the native Common Item Dialog; no shell command or filesystem grant.
 windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
