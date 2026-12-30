@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Verify overlay generation is scoped, non-exported and preserves app identity."""
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+APP = Path(__file__).resolve().parent
+NS = "{http://schemas.android.com/apk/res/android}"
+
+
+class UpdateOverlayTest(unittest.TestCase):
+    def test_overlay_preserves_scaffold_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copyfile(APP / "install_android_update_overlay.py", root / "install_android_update_overlay.py")
+            shutil.copyfile(APP / "pubspec.yaml", root / "pubspec.yaml")
+            shutil.copytree(APP / "android-overlay", root / "android-overlay")
+            android = root / "android"
+            main = android / "app/src/main"
+            native = main / "kotlin/com/local/p2p_doc_sync_mobile/MainActivity.kt"
+            native.parent.mkdir(parents=True)
+            native.write_text("package com.local.p2p_doc_sync_mobile\nclass MainActivity {}\n")
+            properties = android / "gradle.properties"
+            properties.write_text("android.useAndroidX=true\n")
+            manifest = main / "AndroidManifest.xml"
+            manifest.write_text("""<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.CAMERA"/>
+            <application android:allowBackup="false" android:usesCleartextTraffic="false"
+              android:networkSecurityConfig="@xml/p2p_network_security_config">
+                <activity android:name=".MainActivity" android:exported="true"/>
+                <provider android:name="com.example.OtherFileProvider" android:authorities="other"/>
+            </application>
+            </manifest>""")
+            command = ["python3", str(root / "install_android_update_overlay.py")]
+            subprocess.run(command, check=True)
+            subprocess.run(command, check=True)
+            out = ET.parse(manifest).getroot()
+            expected_code = re.search(r"^version:\s*[0-9]+\.[0-9]+\.[0-9]+\+([0-9]+)\s*$",
+                                      (APP / "pubspec.yaml").read_text(), re.MULTILINE).group(1)
+            self.assertEqual(out.attrib[NS + "versionCode"], expected_code)
+            self.assertGreaterEqual(int(expected_code), 10002)
+            permissions = [e.attrib[NS + "name"] for e in out.findall("uses-permission")]
+            self.assertEqual(permissions.count("android.permission.REQUEST_INSTALL_PACKAGES"), 1)
+            self.assertIn("android.permission.CAMERA", permissions)
+            app = out.find("application")
+            self.assertEqual(app.attrib[NS + "allowBackup"], "false")
+            self.assertEqual(app.attrib[NS + "usesCleartextTraffic"], "false")
+            self.assertEqual(app.attrib[NS + "networkSecurityConfig"], "@xml/p2p_network_security_config")
+            self.assertEqual(app.find("activity").attrib[NS + "name"], ".MainActivity")
+            providers = app.findall("provider")
+            self.assertEqual(len(providers), 2)
+            provider = next(p for p in providers if p.attrib[NS + "authorities"] == "${applicationId}.update-files")
+            self.assertEqual(provider.attrib[NS + "exported"], "false")
+            self.assertEqual(provider.attrib[NS + "grantUriPermissions"], "true")
+            xml = ET.parse(main / "res/xml/p2p_update_paths.xml").getroot()
+            self.assertEqual([(x.tag, x.attrib["path"]) for x in xml], [("cache-path", "app-updates/")])
+            self.assertIn("android.useAndroidX=true", properties.read_text())
+            self.assertEqual(properties.read_text().count("force-version-code-ignoring-abi=true"), 1)
+            code = native.read_text()
+            self.assertIn("signerDigests(candidate) != signerDigests(current)", code)
+            self.assertIn("candidate.packageName != packageName", code)
+            self.assertIn("code <= versionCode(current)", code)
+            self.assertIn("hex(digest.digest()) != hash", code)
+            self.assertIn("packageManager.canRequestPackageInstalls()", code)
+            self.assertNotIn("ACTION_DELETE", code)
+
+
+if __name__ == "__main__":
+    unittest.main()
