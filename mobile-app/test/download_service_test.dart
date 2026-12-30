@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:p2p_doc_sync_mobile/api_client.dart';
 import 'package:p2p_doc_sync_mobile/download_service.dart';
@@ -297,11 +299,19 @@ void main() {
           'Bearer a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3',
         );
         expect(req.uri.pathSegments.last, '中文 空格.bin');
-        req.response.contentLength = expected.length;
+        expect(req.uri.pathSegments[2], 'download-verified');
+        req.response.headers.set('X-P2P-Integrity', 'sha256-trailer-v1');
+        req.response.headers.set('X-P2P-File-Size', expected.length.toString());
+        req.response.contentLength = expected.length + 32;
         for (var i = 0; i < 24; i++) {
           req.response.add(chunk);
           await req.response.flush();
         }
+        final digest = sha256.convert(expected).bytes;
+        // Split the digest across chunks to exercise arbitrary framing.
+        req.response.add(digest.sublist(0, 7));
+        await req.response.flush();
+        req.response.add(digest.sublist(7));
         await req.response.close();
       });
       final api = ArchiveApiClient(
@@ -334,7 +344,7 @@ void main() {
         } else {
           final socket = await req.response.detachSocket(writeHeaders: false);
           socket.add(
-            'HTTP/1.1 200 OK\r\nContent-Length: 30\r\nConnection: close\r\n\r\nshort'
+            'HTTP/1.1 200 OK\r\nX-P2P-Integrity: sha256-trailer-v1\r\nX-P2P-File-Size: 30\r\nContent-Length: 62\r\nConnection: close\r\n\r\nshort'
                 .codeUnits,
           );
           await socket.flush();
@@ -354,4 +364,44 @@ void main() {
       expect(await root.list().toList(), isEmpty);
     },
   );
+
+  test('archive rejects missing or wrong SHA-256 without overwriting old file; zero-byte verifies', () async {
+    final root = await Directory.systemTemp.createTemp('p2p-http-integrity-');
+    addTearDown(() => root.delete(recursive: true));
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((req) async {
+      final name = req.uri.pathSegments.last;
+      final body = name == 'empty' ? <int>[] : 'same length'.codeUnits;
+      final digest = sha256
+          .convert(name == 'corrupt' ? 'other bytes'.codeUnits : body)
+          .bytes;
+      if (name != 'legacy') {
+        req.response.headers.set('X-P2P-Integrity', 'sha256-trailer-v1');
+        req.response.headers.set('X-P2P-File-Size', body.length.toString());
+        req.response.contentLength = body.length + 32;
+      } else {
+        req.response.contentLength = body.length;
+      }
+      req.response.add(body);
+      if (name != 'legacy') req.response.add(digest);
+      await req.response.close();
+    });
+    final api = ArchiveApiClient(
+      baseUrl: 'http://127.0.0.1:${server.port}',
+      authToken: paired.token,
+    );
+    final destination = File('${root.path}/previous');
+    await destination.writeAsString('old verified bytes');
+    for (final name in ['corrupt', 'legacy']) {
+      await expectLater(
+        api.downloadFile(name, destination.path),
+        throwsFormatException,
+      );
+      expect(await destination.readAsString(), 'old verified bytes');
+    }
+    final empty = await api.downloadFile('empty', '${root.path}/empty');
+    expect(await empty.length(), 0);
+    expect(await root.list().length, 2);
+  });
 }
