@@ -69,14 +69,16 @@ where
 }
 
 pub fn list_sandbox_files(root: &Path) -> Result<Vec<FileEntry>> {
-    let sb = SharedSandbox::new(root)?;
+    list_existing_sandbox(&SharedSandbox::new(root)?, 10_000)
+}
+
+pub fn list_existing_sandbox(sb: &SharedSandbox, max_entries: usize) -> Result<Vec<FileEntry>> {
     let mut entries = Vec::new();
-    for path in sb.walk_files(10_000)? {
+    for (path, meta) in sb.walk_file_metadata(max_entries)? {
         let rel = path
             .strip_prefix(sb.root())?
             .to_string_lossy()
             .replace('\\', "/");
-        let meta = sb.open_read(&rel)?.metadata()?;
         entries.push(FileEntry {
             relative_path: rel,
             size_bytes: meta.len(),

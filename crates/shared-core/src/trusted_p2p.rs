@@ -36,6 +36,7 @@ pub const TRUSTED_ALPN: &[u8] = b"p2p-doc-sync/3";
 const REQUEST_LIMIT: usize = 16 * 1024;
 const RESPONSE_LIMIT: usize = 1024 * 1024;
 const MAX_LIST_ENTRIES: usize = 10_000;
+const MAX_LIST_PAGES: usize = 32;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Serialize, Deserialize)]
@@ -60,13 +61,30 @@ enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Response {
-    Waiting { request_id: String },
+    Waiting {
+        request_id: String,
+    },
     ApprovalRequired,
-    Granted { token: String, device: DeviceInfo },
-    Files { entries: Vec<FileEntry> },
-    FileData { size_bytes: u64 },
-    FileComplete { sha256: String },
-    Error { message: String },
+    Granted {
+        token: String,
+        device: DeviceInfo,
+    },
+    /// Intermediate bounded page; a final Files frame terminates the list.
+    FilesPage {
+        entries: Vec<FileEntry>,
+    },
+    Files {
+        entries: Vec<FileEntry>,
+    },
+    FileData {
+        size_bytes: u64,
+    },
+    FileComplete {
+        sha256: String,
+    },
+    Error {
+        message: String,
+    },
 }
 
 /// Local owner UI only. These controls are never exposed in the wire protocol.
@@ -208,6 +226,11 @@ pub fn normalize_reachability(hints: &PeerReachability) -> Result<PeerReachabili
     })
 }
 
+fn stable_desktop_port(id: NodeId) -> u16 {
+    let bytes = id.as_bytes();
+    30_000 + u16::from_le_bytes([bytes[0], bytes[1]]) % 15_000
+}
+
 pub struct TrustedP2pNode {
     endpoint: Endpoint,
     allowed_relay: Option<RelayUrl>,
@@ -220,6 +243,23 @@ impl TrustedP2pNode {
     }
 
     pub async fn bind_with_relay(secret_key: SecretKey, relay: Option<&str>) -> Result<Self> {
+        Self::bind_with_preferred_port(secret_key, relay, None).await
+    }
+
+    /// The desktop uses a stable port derived from its persistent public
+    /// identity, not a hard-coded global port. If occupied, use an ephemeral
+    /// socket; fresh private heartbeat hints advertise the actual port.
+    pub async fn bind_desktop_from_bytes(bytes: &[u8; 32], relay: Option<&str>) -> Result<Self> {
+        let key = SecretKey::from_bytes(bytes);
+        let port = stable_desktop_port(key.public());
+        Self::bind_with_preferred_port(key, relay, Some(port)).await
+    }
+
+    async fn bind_with_preferred_port(
+        secret_key: SecretKey,
+        relay: Option<&str>,
+        port: Option<u16>,
+    ) -> Result<Self> {
         let allowed_relay = relay
             .filter(|r| !r.trim().is_empty())
             .map(validate_private_relay)
@@ -228,13 +268,28 @@ impl TrustedP2pNode {
             Some(url) => RelayMode::Custom(RelayMap::try_from_iter([url.as_str()])?),
             None => RelayMode::Disabled,
         };
-        let endpoint = Endpoint::builder(presets::Minimal)
-            .secret_key(secret_key)
-            .alpns(vec![TRUSTED_ALPN.to_vec()])
-            // No default public relays or global public address lookup.
-            .relay_mode(relay_mode)
-            .bind()
-            .await?;
+        let builder = || {
+            Endpoint::builder(presets::Minimal)
+                .secret_key(secret_key.clone())
+                .alpns(vec![TRUSTED_ALPN.to_vec()])
+                // No default public relays or global public address lookup.
+                .relay_mode(relay_mode.clone())
+        };
+        let endpoint = if let Some(port) = port {
+            match builder()
+                .bind_addr((std::net::Ipv4Addr::UNSPECIFIED, port))?
+                .bind()
+                .await
+            {
+                Ok(endpoint) => endpoint,
+                Err(_) => builder()
+                    .bind()
+                    .await
+                    .context("preferred and fallback UDP binds failed")?,
+            }
+        } else {
+            builder().bind().await?
+        };
         Ok(Self {
             endpoint,
             allowed_relay,
@@ -289,9 +344,19 @@ impl TrustedP2pNode {
         {
             bail!("invalid direct address");
         }
+        // Older QR payloads may contain an ephemeral desktop port. A
+        // deterministic identity-derived LAN port allows migration without
+        // requiring a working archive/relay. Still authenticate the node ID.
+        let mut candidates = addresses.clone();
+        for mut addr in addresses {
+            addr.set_port(stable_desktop_port(node_id));
+            if !candidates.contains(&addr) && candidates.len() < 16 {
+                candidates.push(addr);
+            }
+        }
         self.connect(EndpointAddr::from_parts(
             node_id,
-            addresses.into_iter().map(TransportAddr::Ip),
+            candidates.into_iter().map(TransportAddr::Ip),
         ))
         .await
     }
@@ -548,16 +613,17 @@ impl TrustedSession {
     }
 
     pub async fn list(&self, token: &str) -> Result<Vec<FileEntry>> {
-        match self
-            .exchange(Request::List {
+        let (mut send, mut recv) = self.conn.open_bi().await?;
+        write_frame(
+            &mut send,
+            &Request::List {
                 token: token.to_owned(),
-            })
-            .await?
-        {
-            Response::Files { entries } => Ok(entries),
-            Response::Error { message } => Err(anyhow!(message)),
-            _ => bail!("unexpected listing response"),
-        }
+            },
+            REQUEST_LIMIT,
+        )
+        .await?;
+        send.finish()?;
+        receive_list(&mut recv).await
     }
 
     pub async fn list_with_observation(
@@ -758,7 +824,28 @@ async fn handle<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
                 response
             } else if let Some(sb) = sandbox.read().await.as_ref().cloned() {
                 match tokio::task::spawn_blocking(move || list_safely(&sb)).await? {
-                    Ok(entries) => Response::Files { entries },
+                    Ok(entries) => match list_pages(entries) {
+                        Ok(pages) => {
+                            for page in pages {
+                                if !owner.lock().await.registry.authorize(
+                                    peer,
+                                    &token,
+                                    FileOperation::List,
+                                ) {
+                                    write_frame(
+                                        send,
+                                        &error("device authorization revoked"),
+                                        RESPONSE_LIMIT,
+                                    )
+                                    .await?;
+                                    return Ok(());
+                                }
+                                write_frame(send, &page, RESPONSE_LIMIT).await?;
+                            }
+                            return Ok(());
+                        }
+                        Err(_) => error("shared directory listing byte limit reached"),
+                    },
                     Err(_) => error("cannot list shared directory"),
                 }
             } else {
@@ -892,12 +979,60 @@ async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
 }
 
 fn list_safely(sb: &SharedSandbox) -> Result<Vec<FileEntry>> {
-    let mut entries = crate::p2p::list_sandbox_files(sb.root())?;
-    if entries.len() > MAX_LIST_ENTRIES {
-        bail!("shared directory listing limit reached");
-    }
+    let mut entries = crate::p2p::list_existing_sandbox(sb, MAX_LIST_ENTRIES)?;
     entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     Ok(entries)
+}
+
+/// Bound each JSON frame by exactly serialized entry lengths plus conservative
+/// wrapper/comma overhead. Never return a successful truncated directory.
+fn list_pages(entries: Vec<FileEntry>) -> Result<Vec<Response>> {
+    let mut frames = Vec::new();
+    let mut batch = Vec::new();
+    let mut bytes = 64;
+    for entry in entries {
+        let entry_bytes = serde_json::to_vec(&entry)?.len() + 1;
+        if entry_bytes + 64 > RESPONSE_LIMIT {
+            bail!("listing entry exceeds page limit");
+        }
+        if bytes + entry_bytes > RESPONSE_LIMIT {
+            frames.push(Response::FilesPage {
+                entries: std::mem::take(&mut batch),
+            });
+            bytes = 64;
+            if frames.len() >= MAX_LIST_PAGES {
+                bail!("directory listing byte limit reached");
+            }
+        }
+        bytes += entry_bytes;
+        batch.push(entry);
+    }
+    frames.push(Response::Files { entries: batch });
+    Ok(frames)
+}
+
+async fn receive_list(reader: &mut (impl AsyncRead + Unpin)) -> Result<Vec<FileEntry>> {
+    let mut result = Vec::new();
+    for _ in 0..MAX_LIST_PAGES {
+        let (entries, complete) = match read_frame::<Response>(reader, RESPONSE_LIMIT).await? {
+            Response::FilesPage { entries } if !entries.is_empty() => (entries, false),
+            Response::Files { entries } => (entries, true),
+            Response::Error { message } => bail!(message),
+            _ => bail!("unexpected listing response"),
+        };
+        if result.len() + entries.len() > MAX_LIST_ENTRIES {
+            bail!("directory entry count exceeds limit");
+        }
+        result.extend(entries);
+        if complete {
+            let mut extra = [0u8; 1];
+            if timeout(HEADER_TIMEOUT, reader.read(&mut extra)).await?? != 0 {
+                bail!("extra directory listing bytes");
+            }
+            return Ok(result);
+        }
+    }
+    bail!("directory listing did not complete")
 }
 
 #[cfg(test)]
@@ -1214,6 +1349,216 @@ mod tests {
                 .0,
             Response::Error { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn large_listing_pages_are_bounded_and_truncation_is_rejected() {
+        let entries: Vec<_> = (0..6500)
+            .map(|i| FileEntry {
+                relative_path: format!("folder/{i:04}-{}.txt", "a".repeat(130)),
+                size_bytes: 7,
+                modified_at: chrono::Utc::now(),
+                is_dir: false,
+            })
+            .collect();
+        let pages = list_pages(entries).unwrap();
+        assert!(pages.len() > 1);
+        assert!(pages
+            .iter()
+            .all(|page| serde_json::to_vec(page).unwrap().len() <= RESPONSE_LIMIT));
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let writer = tokio::spawn(async move {
+            for page in pages {
+                write_frame(&mut server, &page, RESPONSE_LIMIT)
+                    .await
+                    .unwrap();
+            }
+            server.shutdown().await.unwrap();
+        });
+        let listed = receive_list(&mut client).await.unwrap();
+        writer.await.unwrap();
+        assert_eq!(listed.len(), 6500);
+        assert!(listed.first().unwrap().relative_path.contains("0000-"));
+        assert!(listed.last().unwrap().relative_path.contains("6499-"));
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        write_frame(
+            &mut server,
+            &Response::FilesPage {
+                entries: vec![listed[0].clone()],
+            },
+            RESPONSE_LIMIT,
+        )
+        .await
+        .unwrap();
+        server.shutdown().await.unwrap();
+        assert!(receive_list(&mut client).await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "actual QUIC large-directory listing lab"]
+    async fn real_large_directory_listing_multiple_frames() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("share");
+        std::fs::create_dir(&root).unwrap();
+        for i in 0..6500 {
+            std::fs::write(
+                root.join(format!("{i:04}-{}.txt", "a".repeat(130))),
+                b"fixture",
+            )
+            .unwrap();
+        }
+        let sandbox = Arc::new(RwLock::new(Some(SharedSandbox::new(root).unwrap())));
+        let owner = Arc::new(Mutex::new(
+            OwnerDeviceState::open(temp.path().join("registry.json")).unwrap(),
+        ));
+        let pc = Arc::new(TrustedP2pNode::bind_from_bytes(&[193u8; 32]).await.unwrap());
+        let port = pc
+            .endpoint
+            .bound_sockets()
+            .iter()
+            .find(|a| a.is_ipv4())
+            .unwrap()
+            .port();
+        let task = tokio::spawn({
+            let pc = pc.clone();
+            let owner = owner.clone();
+            async move { pc.serve(sandbox, owner).await }
+        });
+        let phone = TrustedP2pNode::bind_from_bytes(&[194u8; 32]).await.unwrap();
+        let session = phone
+            .connect_by_id(&pc.node_id().to_string(), &[format!("127.0.0.1:{port}")])
+            .await
+            .unwrap();
+        let inv = owner.lock().await.issue_invite().unwrap();
+        let request = session.request_pair(&inv.code, "phone").await.unwrap();
+        owner
+            .lock()
+            .await
+            .approve(&request, DevicePermissions::READ_ONLY)
+            .unwrap();
+        let ClaimResult::Granted { token, .. } = session.claim(&request).await.unwrap() else {
+            panic!("pairing failed")
+        };
+        let entries = session.list(&token).await.unwrap();
+        assert_eq!(entries.len(), 6500);
+        assert!(entries.iter().all(|entry| entry.size_bytes == 7));
+        assert!(entries[0].relative_path.starts_with("0000-"));
+        assert!(entries[6499].relative_path.starts_with("6499-"));
+        assert!(owner.lock().await.revoke(phone.node_id()).unwrap());
+        assert!(session.list(&token).await.is_err());
+        pc.close().await;
+        phone.close().await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "actual UDP desktop restart and port collision lab"]
+    async fn real_desktop_stable_lan_port_and_collision_fallback() {
+        let bytes = [191u8; 32];
+        let id = SecretKey::from_bytes(&bytes).public();
+        let preferred = stable_desktop_port(id);
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("share");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("hello.txt"), b"LAN restart").unwrap();
+        let registry = temp.path().join("registry.json");
+        let sb = Arc::new(RwLock::new(Some(SharedSandbox::new(root).unwrap())));
+        let pc = Arc::new(
+            TrustedP2pNode::bind_desktop_from_bytes(&bytes, None)
+                .await
+                .unwrap(),
+        );
+        assert!(pc
+            .endpoint
+            .bound_sockets()
+            .iter()
+            .any(|a| a.is_ipv4() && a.port() == preferred));
+        let owner = Arc::new(Mutex::new(OwnerDeviceState::open(&registry).unwrap()));
+        let task = tokio::spawn({
+            let pc = pc.clone();
+            let sb = sb.clone();
+            let owner = owner.clone();
+            async move { pc.serve(sb, owner).await }
+        });
+        let phone = TrustedP2pNode::bind_from_bytes(&[192u8; 32]).await.unwrap();
+        let qr = vec![format!("127.0.0.1:{preferred}")];
+        let session = phone.connect_by_id(&id.to_string(), &qr).await.unwrap();
+        let invite = owner.lock().await.issue_invite().unwrap();
+        let req = session.request_pair(&invite.code, "phone").await.unwrap();
+        owner
+            .lock()
+            .await
+            .approve(&req, DevicePermissions::READ_ONLY)
+            .unwrap();
+        let ClaimResult::Granted { token, .. } = session.claim(&req).await.unwrap() else {
+            panic!("pairing failed")
+        };
+        assert_eq!(session.list(&token).await.unwrap().len(), 1);
+        pc.close().await;
+        task.abort();
+        let _ = task.await;
+        drop(pc);
+        let restarted = Arc::new(
+            TrustedP2pNode::bind_desktop_from_bytes(&bytes, None)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(restarted.node_id(), id);
+        assert!(restarted
+            .endpoint
+            .bound_sockets()
+            .iter()
+            .any(|a| a.is_ipv4() && a.port() == preferred));
+        let owner = Arc::new(Mutex::new(OwnerDeviceState::open(&registry).unwrap()));
+        let task = tokio::spawn({
+            let pc = restarted.clone();
+            async move { pc.serve(sb, owner).await }
+        });
+        phone.network_changed().await;
+        // Same QR and token, no archive, relay or new scan.
+        assert_eq!(
+            phone
+                .connect_by_id(&id.to_string(), &qr)
+                .await
+                .unwrap()
+                .list(&token)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let old_qr = vec![format!(
+            "127.0.0.1:{}",
+            if preferred == 40000 { 40001 } else { 40000 }
+        )];
+        assert_eq!(
+            phone
+                .connect_by_id(&id.to_string(), &old_qr)
+                .await
+                .unwrap()
+                .list(&token)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        restarted.close().await;
+        task.abort();
+        let _ = task.await;
+        drop(restarted);
+        let _occupied =
+            std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, preferred)).unwrap();
+        let fallback = TrustedP2pNode::bind_desktop_from_bytes(&bytes, None)
+            .await
+            .unwrap();
+        assert_eq!(fallback.node_id(), id);
+        assert!(!fallback
+            .endpoint
+            .bound_sockets()
+            .iter()
+            .any(|a| a.is_ipv4() && a.port() == preferred));
+        fallback.close().await;
+        phone.close().await;
     }
 
     #[tokio::test]

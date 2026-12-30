@@ -217,13 +217,45 @@ impl SharedSandbox {
     /// A bounded directory walk that never deliberately traverses redirects or
     /// publishes special files, nonportable aliases or private staging names.
     pub fn walk_files(&self, max_entries: usize) -> Result<Vec<PathBuf>, SandboxError> {
+        Ok(self
+            .walk_metadata_impl(max_entries, false)?
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect())
+    }
+
+    /// List metadata from the same validated file handle. Windows already
+    /// needs this open to verify hardlink count and final path.
+    pub fn walk_file_metadata(
+        &self,
+        max_entries: usize,
+    ) -> Result<Vec<(PathBuf, Metadata)>, SandboxError> {
+        self.walk_metadata_impl(max_entries, true)
+    }
+
+    fn walk_metadata_impl(
+        &self,
+        max_entries: usize,
+        verify_handles: bool,
+    ) -> Result<Vec<(PathBuf, Metadata)>, SandboxError> {
         self.verify_root()?;
         let mut files = Vec::new();
         let mut stack = vec![self.root.clone()];
         let mut seen = 0;
         while let Some(dir) = stack.pop() {
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?;
+            let children = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if dir != self.root && error.kind() == std::io::ErrorKind::NotFound => {
+                    continue
+                }
+                Err(error) => return Err(error.into()),
+            };
+            for entry in children {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
                 seen += 1;
                 if seen > max_entries {
                     return Err(std::io::Error::other("directory entry limit reached").into());
@@ -240,26 +272,53 @@ impl SharedSandbox {
                     .map_err(|_| SandboxError::PathEscape(name))?
                     .to_string_lossy()
                     .replace('\\', "/");
-                let metadata = fs::symlink_metadata(&path)?;
+                let metadata = match fs::symlink_metadata(&path) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
                 if is_redirected(&metadata) {
                     continue;
                 }
-                match self.resolve_read(&relative) {
-                    Ok(_) => {}
-                    Err(SandboxError::PathEscape(_)) => continue,
-                    Err(error) => return Err(error),
-                }
                 if metadata.is_dir() {
-                    stack.push(path);
-                } else if is_regular_file(&metadata) {
-                    // Windows hardlinks are identified through the open handle.
-                    #[cfg(windows)]
-                    match self.open_read(&relative) {
-                        Ok(_) => {}
+                    match self.resolve_read(&relative) {
+                        Ok(_) => stack.push(path),
                         Err(SandboxError::PathEscape(_)) => continue,
+                        Err(SandboxError::Io(error))
+                            if error.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            continue
+                        }
                         Err(error) => return Err(error),
                     }
-                    files.push(path);
+                } else if is_regular_file(&metadata) {
+                    let checked = if verify_handles || cfg!(windows) {
+                        match self
+                            .open_read(&relative)
+                            .and_then(|file| Ok(file.metadata()?))
+                        {
+                            Ok(metadata) => metadata,
+                            Err(SandboxError::PathEscape(_)) => continue,
+                            Err(SandboxError::Io(error))
+                                if error.kind() == std::io::ErrorKind::NotFound =>
+                            {
+                                continue
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        match self.resolve_read(&relative) {
+                            Ok(_) => metadata,
+                            Err(SandboxError::PathEscape(_)) => continue,
+                            Err(SandboxError::Io(error))
+                                if error.kind() == std::io::ErrorKind::NotFound =>
+                            {
+                                continue
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    };
+                    files.push((path, checked));
                 }
             }
         }
