@@ -3,6 +3,7 @@
 mod archive_upload;
 mod autostart;
 mod config;
+mod history_client;
 mod identity;
 mod sync;
 
@@ -33,6 +34,7 @@ struct PcState {
     owner_devices: RwLock<Option<Arc<Mutex<OwnerDeviceState>>>>,
     sync_manager: RwLock<Option<Arc<SyncManager>>>,
     shared_root_update: Mutex<()>,
+    history_restore: Mutex<Option<history_client::Intent>>,
 }
 
 #[derive(Serialize)]
@@ -116,6 +118,7 @@ async fn save_server_settings(
     next.auth_token = token;
     save_config(&next).map_err(|_| "安全凭据保存失败，现有配置未更改".to_string())?;
     *cfg = next;
+    *state.history_restore.lock().await = None;
     Ok(())
 }
 
@@ -349,6 +352,57 @@ async fn list_server_files(
         .map_err(|e| e.to_string())?;
     files.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
     Ok(files)
+}
+
+#[tauri::command]
+async fn list_archive_history(
+    after: Option<String>,
+    path: Option<String>,
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<history_client::HistoryPage, String> {
+    let cfg = state.config.read().await.clone();
+    let page = history_client::list(&cfg, after, path).await?;
+    let current = state.config.read().await;
+    if current.server_url != cfg.server_url || current.auth_token != cfg.auth_token {
+        return Err("服务器配置已变化，请刷新历史".into());
+    }
+    Ok(page)
+}
+#[tauri::command]
+async fn preview_history_restore(
+    id: String,
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<history_client::PreviewView, String> {
+    let cfg = state.config.read().await.clone();
+    let (view, intent) = history_client::preview(&cfg, id).await?;
+    let current = state.config.read().await;
+    if current.server_url != cfg.server_url || current.auth_token != cfg.auth_token {
+        return Err("服务器配置已变化，请重新预览".into());
+    }
+    *state.history_restore.lock().await = Some(intent);
+    Ok(view)
+}
+#[tauri::command]
+async fn restore_history_version(
+    nonce: String,
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<QuotaStatus, String> {
+    let cfg = state.config.read().await.clone();
+    let intent = state
+        .history_restore
+        .lock()
+        .await
+        .take()
+        .ok_or_else(|| "恢复预览已失效，请重新预览".to_string())?;
+    if !intent.matches(&nonce, &cfg) {
+        return Err("恢复预览已失效，请重新预览".into());
+    }
+    history_client::restore(&cfg, intent).await
+}
+#[tauri::command]
+async fn cancel_history_restore(state: tauri::State<'_, Arc<PcState>>) -> Result<(), String> {
+    *state.history_restore.lock().await = None;
+    Ok(())
 }
 
 #[tauri::command]
@@ -795,6 +849,7 @@ fn main() {
         owner_devices: RwLock::new(None),
         sync_manager: RwLock::new(None),
         shared_root_update: Mutex::new(()),
+        history_restore: Mutex::new(None),
     });
 
     let silent_launch = std::env::args().any(|a| a == "--silent");
@@ -900,6 +955,10 @@ fn main() {
             fetch_server_quota,
             list_server_files,
             delete_server_file,
+            list_archive_history,
+            preview_history_restore,
+            restore_history_version,
+            cancel_history_restore,
             get_server_cleanup_settings,
             set_server_cleanup_settings,
             list_archive_devices,
