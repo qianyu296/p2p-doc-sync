@@ -1,0 +1,283 @@
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:p2p_doc_sync_mobile/api_client.dart';
+import 'package:p2p_doc_sync_mobile/download_service.dart';
+import 'package:p2p_doc_sync_mobile/models.dart';
+
+const serverUrl = 'http://127.0.0.1:8080';
+final paired = LanQrPayload(
+  version: 1,
+  deviceName: 'my-pc',
+  irohNodeId: 'old-node',
+  lanAddrs: ['192.168.0.20:4433'],
+  token: 'pair-token',
+  serverUrl: serverUrl,
+);
+
+PeerStatus peer(String device, String node, {bool online = true}) => PeerStatus(
+  deviceId: device,
+  irohNodeId: node,
+  online: online,
+  lastSeen: DateTime.utc(2026),
+);
+
+List<DownloadCandidate> routes(
+  List<PeerStatus> peers, {
+  LanQrPayload? pair,
+  bool rustAvailable = true,
+  String url = serverUrl,
+}) => planDownloadRoutes(
+  rustAvailable: rustAvailable,
+  paired: pair,
+  onlinePeers: peers,
+  serverUrl: url,
+  serverToken: 'test-server-token',
+);
+
+FileEntry document() => FileEntry(
+  relativePath: 'folder/document.txt',
+  sizeBytes: 9,
+  modifiedAt: DateTime.utc(2026),
+);
+
+class FakeArchive extends ArchiveApiClient {
+  FakeArchive() : super(baseUrl: serverUrl, authToken: 'test-token');
+  int calls = 0;
+  bool fail = false;
+  @override
+  Future<File> downloadFile(String relativePath, String destPath) async {
+    calls++;
+    final f = File(destPath);
+    expect(
+      await f.exists(),
+      isFalse,
+      reason: 'partial attempt must be deleted',
+    );
+    if (fail) throw StateError('offline');
+    return f.writeAsString('from archive');
+  }
+}
+
+void main() {
+  test('paired LAN, restarted matching WAN, then archive', () {
+    final plan = routes([
+      peer('other-pc', 'other-node'),
+      peer('my-pc', 'new-node'),
+    ], pair: paired);
+    expect(plan.map((r) => r.route), ['LanDirect', 'WanP2p', 'ServerArchive']);
+    expect(plan[0].nodeId, 'old-node');
+    expect(plan[0].lanAddrs, isNotEmpty);
+    expect(plan[1].nodeId, 'new-node');
+    expect(plan[1].lanAddrs, isEmpty);
+    expect(plan[1].token, 'test-server-token');
+  });
+
+  test('paired device never falls back to unrelated PC or another server', () {
+    final plan = routes([peer('other-pc', 'other-node')], pair: paired);
+    expect(plan.map((r) => r.route), ['LanDirect', 'ServerArchive']);
+    final changedServer = routes(
+      [peer('my-pc', 'other-key')],
+      pair: paired,
+      url: 'http://other:8080',
+    );
+    expect(changedServer.map((r) => r.route), ['LanDirect', 'ServerArchive']);
+  });
+
+  test('unpaired one online PC uses WAN, ambiguous peers use archive', () {
+    expect(routes([peer('PC', 'node')]).map((r) => r.route), [
+      'WanP2p',
+      'ServerArchive',
+    ]);
+    expect(routes([peer('a', 'n1'), peer('b', 'n2')]).map((r) => r.route), [
+      'ServerArchive',
+    ]);
+    expect(
+      routes([peer('PC', 'node')], rustAvailable: false).map((r) => r.route),
+      ['ServerArchive'],
+    );
+    expect(routes([peer('PC', 'node', online: false)]).map((r) => r.route), [
+      'ServerArchive',
+    ]);
+  });
+
+  test(
+    'LAN failure attempts WAN, cleans partial file, stops after success',
+    () async {
+      final root = await Directory.systemTemp.createTemp('p2p-route-test-');
+      addTearDown(() => root.delete(recursive: true));
+      final dest = await createPreviewDestination(root, 'doc.txt');
+      final archive = FakeArchive();
+      final attempts = <String>[];
+      var p2pCalls = 0;
+      final route = await downloadWithFallback(
+        routes: routes([peer('my-pc', 'new-node')], pair: paired),
+        file: document(),
+        destPath: dest.path,
+        archive: archive,
+        onAttempt: attempts.add,
+        p2pTransfer:
+            ({
+              required nodeId,
+              required lanAddrs,
+              required token,
+              required relativePath,
+              required destPath,
+            }) async {
+              p2pCalls++;
+              final f = File(destPath);
+              expect(await f.exists(), isFalse);
+              if (p2pCalls == 1) {
+                await f.writeAsString('partial');
+                throw StateError('LAN disconnected');
+              }
+              await f.writeAsString('from WAN');
+              return await f.length();
+            },
+      );
+      expect(attempts, ['LanDirect', 'WanP2p']);
+      expect(route, 'WanP2p');
+      expect(await dest.readAsString(), 'from WAN');
+      expect(archive.calls, 0);
+    },
+  );
+
+  test('two P2P failures fall back to archive with no partial file', () async {
+    final root = await Directory.systemTemp.createTemp('p2p-route-test-');
+    addTearDown(() => root.delete(recursive: true));
+    final dest = await createPreviewDestination(root, 'doc.txt');
+    final archive = FakeArchive();
+    final attempts = <String>[];
+    final route = await downloadWithFallback(
+      routes: routes([peer('my-pc', 'new-node')], pair: paired),
+      file: document(),
+      destPath: dest.path,
+      archive: archive,
+      onAttempt: attempts.add,
+      p2pTransfer:
+          ({
+            required nodeId,
+            required lanAddrs,
+            required token,
+            required relativePath,
+            required destPath,
+          }) async {
+            final partial = File(destPath);
+            expect(await partial.exists(), isFalse);
+            await partial.writeAsString('short');
+            return 100; // wrong byte count must not be treated as success
+          },
+    );
+    expect(route, 'ServerArchive');
+    expect(attempts, ['LanDirect', 'WanP2p', 'ServerArchive']);
+    expect(await dest.readAsString(), 'from archive');
+  });
+
+  test('all failed routes leave no file to preview', () async {
+    final root = await Directory.systemTemp.createTemp('p2p-route-test-');
+    addTearDown(() => root.delete(recursive: true));
+    final dest = await createPreviewDestination(root, 'doc.txt');
+    final archive = FakeArchive()..fail = true;
+    await expectLater(
+      downloadWithFallback(
+        routes: routes([peer('my-pc', 'new-node')], pair: paired),
+        file: document(),
+        destPath: dest.path,
+        archive: archive,
+        p2pTransfer:
+            ({
+              required nodeId,
+              required lanAddrs,
+              required token,
+              required relativePath,
+              required destPath,
+            }) async {
+              await File(destPath).writeAsString('partial');
+              throw StateError('P2P offline');
+            },
+      ),
+      throwsStateError,
+    );
+    expect(await dest.exists(), isFalse);
+  });
+
+  test(
+    'same-name previews are isolated and path separators sanitized',
+    () async {
+      final root = await Directory.systemTemp.createTemp('p2p-route-test-');
+      addTearDown(() => root.delete(recursive: true));
+      final a = await createPreviewDestination(root, r'a\b.txt');
+      final b = await createPreviewDestination(root, r'a\b.txt');
+      expect(a.parent.path, isNot(b.parent.path));
+      expect(a.path, endsWith('a_b.txt'));
+    },
+  );
+
+  test(
+    'HTTP archive streams binary content into an isolated completed file',
+    () async {
+      final root = await Directory.systemTemp.createTemp('p2p-http-test-');
+      addTearDown(() => root.delete(recursive: true));
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final chunk = List<int>.generate(65536, (i) => i % 256);
+      final expected = List<int>.generate(chunk.length * 24, (i) => i % 256);
+      server.listen((req) async {
+        expect(req.headers.value('Authorization'), 'Bearer test-token');
+        expect(req.uri.pathSegments.last, '中文 空格.bin');
+        req.response.contentLength = expected.length;
+        for (var i = 0; i < 24; i++) {
+          req.response.add(chunk);
+          await req.response.flush();
+        }
+        await req.response.close();
+      });
+      final api = ArchiveApiClient(
+        baseUrl: 'http://127.0.0.1:${server.port}',
+        authToken: 'test-token',
+      );
+      final downloaded = await api.downloadFile(
+        'folder/中文 空格.bin',
+        '${root.path}/done.bin',
+      );
+      expect(await downloaded.readAsBytes(), expected);
+      expect(await root.list().map((entry) => entry.path).toList(), [
+        downloaded.path,
+      ]);
+    },
+  );
+
+  test(
+    'HTTP failed and incomplete responses leave no partial destination',
+    () async {
+      final root = await Directory.systemTemp.createTemp('p2p-http-test-');
+      addTearDown(() => root.delete(recursive: true));
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((req) async {
+        if (req.uri.path.endsWith('missing.txt')) {
+          req.response.statusCode = 404;
+          await req.response.close();
+        } else {
+          final socket = await req.response.detachSocket(writeHeaders: false);
+          socket.add(
+            'HTTP/1.1 200 OK\r\nContent-Length: 30\r\nConnection: close\r\n\r\nshort'
+                .codeUnits,
+          );
+          await socket.flush();
+          await socket.close();
+        }
+      });
+      final api = ArchiveApiClient(
+        baseUrl: 'http://127.0.0.1:${server.port}',
+        authToken: 'test-token',
+      );
+      for (final name in ['missing.txt', 'truncated.txt']) {
+        final path = '${root.path}/$name';
+        await expectLater(api.downloadFile(name, path), throwsA(anything));
+        expect(await File(path).exists(), isFalse);
+      }
+      expect(await root.list().toList(), isEmpty);
+    },
+  );
+}
