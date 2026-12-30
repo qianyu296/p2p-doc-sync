@@ -278,26 +278,32 @@ impl HistoryStore {
                     .map_err(|_| anyhow!("invalid history filename"))?,
             );
         }
-        ids.sort_unstable();
+        let cursor = after.map(|id| record(&self.root, id)).transpose()?;
         let count = ids.len();
         let mut used = 0u64;
         let mut page = Vec::new();
-        let mut more = false;
+        // Keep only the newest limit+1 results while scanning the bounded
+        // registry, with ID tie-breaks for stable cursor pagination.
+        let newer =
+            |a: &Version, b: &Version| b.saved_at.cmp(&a.saved_at).then_with(|| a.id.cmp(&b.id));
         for id in ids {
             let v = record(&self.root, &id)?;
             used = used
                 .checked_add(v.size_bytes)
                 .ok_or_else(|| anyhow!("history size overflow"))?;
-            if after.is_some_and(|a| id.as_str() <= a) || path.is_some_and(|p| v.relative_path != p)
+            if cursor
+                .as_ref()
+                .is_some_and(|last| newer(&v, last) != std::cmp::Ordering::Greater)
+                || path.is_some_and(|p| v.relative_path != p)
             {
                 continue;
             }
-            if page.len() == limit {
-                more = true;
-                continue;
-            }
             page.push(v);
+            page.sort_unstable_by(newer);
+            page.truncate(limit + 1);
         }
+        let more = page.len() > limit;
+        page.truncate(limit);
         let next_after = if more {
             page.last().map(|v| v.id.clone())
         } else {
