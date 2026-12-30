@@ -404,22 +404,66 @@ jobs:
               x1,y1,x2,y2=map(int,re.findall(r'\d+',node.get('bounds','')))
               adb('shell','input','tap',(x1+x2)//2,(y1+y2)//2)
               time.sleep(.6)
+          def screen_size():
+              return tuple(map(int,re.findall(r'(\d+)x(\d+)',adb('shell','wm','size').decode())[-1]))
           def scroll_find(label, match, max_scrolls=8):
-              for _ in range(max_scrolls + 1):
-                  found=next((n for n in ui() if match(n)),None)
-                  if found is not None: return found
-                  size=adb('shell','wm','size').decode()
-                  w,h=map(int,re.findall(r'(\d+)x(\d+)',size)[-1])
-                  adb('shell','input','swipe',w//2,int(h*.75),w//2,int(h*.35),400)
+              w,h=screen_size()
+              # Search both directions, with overlapping viewports; fields can
+              # be partially clipped after scrolling to a section title.
+              for start,end in ((.74,.48),(.36,.71)):
+                  for _ in range(max_scrolls + 1):
+                      found=next((n for n in ui() if match(n)),None)
+                      if found is not None: return found
+                      adb('shell','input','swipe',w//2,int(h*start),w//2,int(h*end),450)
               raise AssertionError('Missing scrollable UI element: '+label)
+          def editable(n):
+              return n.get('class','').endswith('EditText') and n.get('enabled')=='true'
+          def bounds(n):
+              return tuple(map(int,re.findall(r'\d+',n.get('bounds',''))))
+          def field_state(nodes):
+              # Only call before typing any secret, on a fresh isolated AVD.
+              # This captures real semantics rather than guessing labels.
+              print('Archive field semantics:',json.dumps([
+                  {k:n.get(k,'') for k in ('class','text','content-desc','password','enabled','bounds')}
+                  for n in nodes if editable(n) or text_contains('服务器')(n) or text_contains('凭据')(n)
+              ],ensure_ascii=False),flush=True)
+          def locate_field(label):
+              password=label=='独立设备访问凭据'
+              def direct(n):
+                  if not editable(n) or (n.get('password')=='true')!=password:
+                      return False
+                  # Flutter may expose the hint as text and omit labelText
+                  # from Android's XML. The password field is the only secure
+                  # editor in Settings; relay uses a different non-secret hint.
+                  return password or text_contains(label)(n) or text_contains('https://archive.example.com')(n)
+              w,h=screen_size()
+              for start,end in ((.72,.49),(.36,.66)):
+                  for _ in range(9):
+                      nodes=ui()
+                      matches=[n for n in nodes if direct(n)]
+                      if len(matches)==1: return matches[0]
+                      if not password:
+                          # If Android omits the URL label and hint entirely,
+                          # use the uniquely nearest editable above the single
+                          # masked credential field in the same visible form.
+                          masked=[n for n in nodes if editable(n) and n.get('password')=='true']
+                          if len(masked)==1:
+                              top=bounds(masked[0])[1]
+                              above=[n for n in nodes if editable(n) and n.get('password')!='true' and bounds(n)[3]<=top]
+                              if len(above)==1: return above[0]
+                          field_state(nodes)
+                      adb('shell','input','swipe',w//2,int(h*start),w//2,int(h*end),450)
+              raise AssertionError('Missing unambiguous archive field: '+label)
           def edit_field(label,value):
-              # Match the labelled actual field, not a positional index that can
-              # accidentally target a different credential or URL.
-              field=scroll_find(label,lambda n: n.get('class')=='android.widget.EditText' and text_contains(label)(n))
+              password=label=='独立设备访问凭据'
+              field=locate_field(label)
               tap(field)
+              wait_node('verified field focus: '+label,lambda n: editable(n) and n.get('focused')=='true' and (n.get('password')=='true')==password)
               adb('shell','input','keyevent','123')
               adb('shell','input','keyevent',*(['67']*64))
               adb('shell','input','text',value)
+              if not password:
+                  wait_node('entered endpoint',lambda n: editable(n) and text_contains(value)(n))
               adb('shell','input','keyevent','4')
               time.sleep(.5)
           with tempfile.TemporaryDirectory(prefix='p2p-android-lab-') as d:
@@ -458,7 +502,7 @@ jobs:
                       scroll_find('server config',text_is('服务器连接设置'))
                       edit_field('服务器地址',url)
                       edit_field('独立设备访问凭据',device_token)
-                      tap(scroll_find('save and connect',text_contains('保存并连接')))
+                      tap(scroll_find('save and connect',text_is('保存并连接')))
                       tap(wait_node('files navigation',text_is('文件')))
                       wait_node('device read authorization',text_contains('设备读取授权已验证'),45)
                       entry=scroll_find('test document',text_contains('lab-preview.txt'))
