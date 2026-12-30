@@ -27,11 +27,15 @@ const http = require('node:http');
     await page.route('**/*',route=>route.request().url().startsWith(url+'/')||route.request().url().startsWith('data:')?route.continue():route.abort());
     await page.addInitScript(()=>{
       const calls=[],listeners={},files=[{relative_path:'产品路线图.pdf',size_bytes:24680,modified_at:'2026-12-30T11:00:00Z'},{relative_path:'nested/会议纪要.docx',size_bytes:1024,modified_at:'2026-12-29T10:00:00Z'}];
-      let paused=false,deleted=false,serverFailed=false,listFailed=false,relayOnline=false;
+      let paused=false,deleted=false,serverFailed=false,listFailed=false,relayOnline=false,workerBusy=false,showConflict=false;
+      const conflict={relative_path:'fixture-conflict.txt',action_id:'synthetic-review-action',copy_path:'fixture-conflict-copy.txt'};
       const fresh = new URLSearchParams(location.search).has("fresh");
       const readOnly = new URLSearchParams(location.search).has("readonly");
       let sharedPath=fresh?null:'D:/fixture/Documents', paired=!fresh, pickerCalls=0;
       const quota={limit_bytes:10737418240,used_bytes:12345,warning_reached:false,is_full:false};
+      const archivedVersion={id:'history-fixture-id',relative_path:'archive.pdf',size_bytes:42,saved_at:1767081600,reason:'replace'};
+      let historyPurged=false,purgeNonce=null,previewSerial=0;
+      const historyQuota=()=>({total_records:historyPurged?0:1,history_used_bytes:historyPurged?0:42,history_limit_bytes:10737418240});
       const data={
         desktop_window_visible:()=>true,
         get_config:()=>({shared_dir:sharedPath,server_url:fresh?'':'https://mock.invalid',has_archive_token:!fresh,config_read_only:readOnly,autostart_enabled:false,relay_url:''}),
@@ -41,7 +45,10 @@ const http = require('node:http');
         list_server_files:()=>deleted?[]:[{relative_path:'archive.pdf',size_bytes:42,modified_at:'2026-12-30T10:00:00Z'}],
         fetch_server_quota:()=>{if(serverFailed)throw Error('fixture offline');return quota;},
         get_server_cleanup_settings:()=>({auto_cleanup_enabled:false}),
-        sync_queue_status:()=>({available:true,pending:2,retrying:1,conflicts:0,deferred:0,completed:5,message:'测试队列',paused,conflict_actions:[]}),
+        sync_queue_status:()=>({available:true,pending:2,retrying:1,conflicts:showConflict?1:0,deferred:0,completed:5,message:'测试队列',paused,worker_busy:workerBusy,conflict_actions:showConflict?[conflict]:[]}),
+        preview_conflict_overwrite:()=>{if(workerBusy)throw Error('worker busy');return {nonce:'fixture-preview',local_size_bytes:128,remote_size_bytes:64};},
+        confirm_conflict_overwrite:()=>{if(workerBusy)throw Error('worker busy');showConflict=false;},
+        cancel_conflict_overwrite:()=>{},
         toggle_sync_pause:()=>{paused=!paused;},
         retry_sync_pending:()=>{},
         pending_device_pairing:()=>null,
@@ -50,11 +57,20 @@ const http = require('node:http');
         generate_lan_qr:()=>({svg:'<svg viewBox="0 0 40 40"><rect width="40" height="40" fill="black"/></svg>',payload:{fixture:'not-a-credential'}}),
         list_archive_devices:()=>[],
         delete_server_file:()=>{deleted=true;return quota;},
-        cancel_history_restore:()=>{},
-        list_archive_history:()=>({versions:[],total_records:0,history_used_bytes:0,history_limit_bytes:10737418240,next_after:null}),
+        cancel_history_restore:()=>{purgeNonce=null;},
+        list_archive_history:()=>({versions:historyPurged?[]:[archivedVersion],...historyQuota(),next_after:null}),
+        preview_history_purge:({id})=>{
+          if(historyPurged||id!==archivedVersion.id)throw Error('wrong history preview');
+          purgeNonce='fixture-purge-'+(++previewSerial);
+          return {version:archivedVersion,nonce:purgeNonce};
+        },
+        purge_history_version:({nonce})=>{
+          if(!purgeNonce||nonce!==purgeNonce||historyPurged)throw Error('missing confirmation');
+          purgeNonce=null;historyPurged=true;return historyQuota();
+        },
       };
       window.__fixture={calls, emit:(event,payload)=>listeners[event]?.({payload}),
-        fail:()=>{serverFailed=true;listFailed=true;relayOnline=false;}, relayConnected:()=>{relayOnline=true;}, approve:()=>{paired=true;}};
+        fail:()=>{serverFailed=true;listFailed=true;relayOnline=false;}, relayConnected:()=>{relayOnline=true;}, approve:()=>{paired=true;}, reviewConflict:(busy)=>{showConflict=true;workerBusy=busy;}};
       window.__TAURI__={core:{invoke:async(cmd,args)=>{calls.push({cmd,args});if(!(cmd in data))throw Error('unexpected fixture command: '+cmd);return data[cmd](args);}},
         event:{listen:async(event,fn)=>{listeners[event]=fn;return ()=>delete listeners[event];}}};
     });
@@ -85,10 +101,54 @@ const http = require('node:http');
     page.once('dialog',d=>d.accept());await page.locator('#serverFileListBody button[data-del]').click();
     await page.locator('#serverFileListBody').filter({hasText:'服务器暂无存档'}).waitFor();
     await page.locator('#historyRefresh').click();
-    await page.locator('#historyStatus').filter({hasText:'全部 0 个版本'}).waitFor();
+    await page.locator('#historyStatus').filter({hasText:'全部 1 个版本'}).waitFor();
+    const previewPurge=page.getByRole('button',{name:'预览永久删除',exact:true});
+    await previewPurge.click();
+    await page.locator('#historyPreviewText').filter({hasText:'此历史版本将不可恢复'}).waitFor();
+    assert.equal(await page.locator('#historyRestore').isVisible(),false);
+    assert.equal(await page.locator('#historyPurge').isVisible(),true);
+    await page.locator('#historyCancel').click();
+    await page.locator('#historyPreview').waitFor({state:'hidden'});
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='purge_history_version').length),0);
+    await previewPurge.click();
+    await page.locator('#historyPurge').click();
+    await page.locator('#historyStatus').filter({hasText:'历史版本已永久删除。'}).waitFor();
+    assert.match(await page.locator('#historyStatus').textContent(),/0 B \/ .*全部 0 个版本/);
+    const purgeCalls=await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='purge_history_version'));
+    assert.deepEqual(purgeCalls,[{cmd:'purge_history_version',args:{nonce:'fixture-purge-2'}}]);
+    // A current-file deletion occurred earlier; purge must not call it again.
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='delete_server_file').length),1);
     await page.getByRole('navigation',{name:'应用导航'}).getByRole('button',{name:'传输',exact:true}).click();
     await page.locator('#pauseSyncBtn').click();
     await page.locator('#pauseSyncBtn').filter({hasText:'恢复同步'}).waitFor();
+    // #27: UI must not offer conflict operations while the real backend says
+    // its worker is busy. The backend also defends the actual admission race.
+    await page.evaluate(()=>window.__fixture.reviewConflict(true));
+    const conflicts=page.locator('#conflictActions');
+    const overwrite=conflicts.getByRole('button',{name:'预览并覆盖远端',exact:true});
+    await overwrite.waitFor();
+    await page.waitForFunction(()=>document.querySelector('#conflictActions button')?.disabled===true);
+    assert.equal(await overwrite.isEnabled(),false);
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(x=>x.cmd==='confirm_conflict_overwrite').length),0);
+    await page.locator('#syncQueueStatus').filter({hasText:'冲突操作暂不可用'}).waitFor();
+    await page.evaluate(()=>window.__fixture.reviewConflict(false));
+    await page.waitForFunction(()=>[...document.querySelectorAll('#conflictActions button')].some(b=>b.textContent==='预览并覆盖远端'&&!b.disabled));
+    await overwrite.click();
+    const confirm=conflicts.getByRole('button',{name:'确认覆盖远端',exact:true});
+    await confirm.waitFor();
+    await page.evaluate(()=>window.__fixture.reviewConflict(true));
+    await page.waitForFunction(()=>[...document.querySelectorAll('#conflictActions button')].some(b=>b.textContent==='确认覆盖远端'&&b.disabled));
+    assert.equal(await confirm.isEnabled(),false);
+    await conflicts.getByRole('button',{name:'取消',exact:true}).click();
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(x=>x.cmd==='confirm_conflict_overwrite').length),0);
+    await page.evaluate(()=>window.__fixture.reviewConflict(false));
+    await page.waitForFunction(()=>[...document.querySelectorAll('#conflictActions button')].some(b=>b.textContent==='预览并覆盖远端'&&!b.disabled));
+    await overwrite.click();
+    await confirm.click();
+    await confirm.waitFor({state:'detached'});
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(x=>x.cmd==='confirm_conflict_overwrite').length),1);
+    console.log('PASS conflict operation UI disables busy admission, permits cancellation, never confirms by itself');
+
     await page.evaluate(()=>window.__fixture.emit('upload-progress',{relative_path:'fixture.zip',total_bytes:134217728,acknowledged_bytes:33554432,resumed_bytes:16777216,phase:'receiving'}));
     await page.locator('#transferProgressBar').waitFor();
     assert.equal(await page.locator('#transferProgressBar').evaluate(e=>e.value),33554432);
