@@ -455,7 +455,33 @@ document.getElementById("saveRelayBtn").addEventListener("click", async (event) 
   finally { event.target.disabled = false; }
 });
 
+async function refreshSyncQueue() {
+  if (!invoke) return;
+  const place = document.getElementById("syncQueueStatus");
+  try {
+    const state = await invoke("sync_queue_status");
+    place.textContent = state.available
+      ? `待同步 ${state.pending} · 待重试 ${state.retrying} · 已确认上传 ${state.completed} · ${state.message}`
+      : state.message || "同步任务暂不可用";
+    document.getElementById("pauseSyncBtn").textContent = state.paused ? "恢复同步" : "暂停同步";
+  } catch (_) { place.textContent = "同步任务正在初始化"; }
+}
+document.getElementById("pauseSyncBtn").addEventListener("click", async (event) => {
+  if (!invoke) return;
+  event.target.disabled = true;
+  try { await invoke("toggle_sync_pause"); await refreshSyncQueue(); }
+  catch (err) { syncLog.textContent = `暂停设置失败: ${err}`; }
+  finally { event.target.disabled = false; }
+});
+document.getElementById("retryPendingBtn").addEventListener("click", async () => {
+  if (!invoke) return;
+  try { await invoke("retry_sync_pending"); await refreshSyncQueue(); }
+  catch (err) { syncLog.textContent = `重试失败: ${err}`; }
+});
+
 init();
 refreshRelayState();
+refreshSyncQueue();
+setInterval(refreshSyncQueue, 3000);
 refreshTrustedDevices();
 setInterval(refreshTrustedDevices, 2000);
