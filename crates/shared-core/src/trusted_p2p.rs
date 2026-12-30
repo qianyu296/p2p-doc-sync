@@ -1,4 +1,5 @@
-//! Version-2 trusted read transport. No v1 shared-token fallback.
+//! Version-3 trusted read transport: mandatory SHA-256 completion trailer.
+//! Pairing schema v2 and persistent device authorization are unchanged.
 //! Desktop/mobile UI and platform-protected node key adapters are separate
 //! M1-03 work. Upload deliberately remains unavailable pending safe writes.
 use crate::NodeId;
@@ -18,6 +19,7 @@ use iroh::{
     TransportAddr,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -30,7 +32,7 @@ use tokio::{
     time::timeout,
 };
 
-pub const TRUSTED_ALPN: &[u8] = b"p2p-doc-sync/2";
+pub const TRUSTED_ALPN: &[u8] = b"p2p-doc-sync/3";
 const REQUEST_LIMIT: usize = 16 * 1024;
 const RESPONSE_LIMIT: usize = 1024 * 1024;
 const MAX_LIST_ENTRIES: usize = 10_000;
@@ -63,6 +65,7 @@ enum Response {
     Granted { token: String, device: DeviceInfo },
     Files { entries: Vec<FileEntry> },
     FileData { size_bytes: u64 },
+    FileComplete { sha256: String },
     Error { message: String },
 }
 
@@ -501,6 +504,7 @@ impl PathObservation {
 #[derive(Debug, Clone, Serialize)]
 pub struct TransferReceipt {
     pub size_bytes: u64,
+    pub sha256: String,
     pub elapsed_ms: u64,
     pub transport: PathObservation,
 }
@@ -611,17 +615,17 @@ impl TrustedSession {
         tokio::fs::create_dir_all(directory).await?;
         let stage = tempfile::NamedTempFile::new_in(directory)?;
         let mut output = tokio::fs::File::from_std(stage.reopen()?);
-        let received =
-            crate::p2p::copy_download_body_with_sample(&mut recv, &mut output, size, || {
-                transport.sample(&self.conn)
-            })
-            .await?;
+        let (received, digest) = receive_verified_file(&mut recv, &mut output, size, || {
+            transport.sample(&self.conn)
+        })
+        .await?;
         output.sync_all().await?;
         drop(output);
         stage.persist(destination).map_err(|e| e.error)?;
         transport.sample(&self.conn);
         Ok(TransferReceipt {
             size_bytes: received,
+            sha256: digest,
             elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
             transport,
         })
@@ -633,6 +637,29 @@ impl TrustedSession {
         send.finish()?;
         read_frame(&mut recv, RESPONSE_LIMIT).await
     }
+}
+
+/// A destination is publishable only after exactly the declared bytes and
+/// mandatory authenticated completion digest have been independently checked.
+async fn receive_verified_file<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    recv: &mut R,
+    output: &mut W,
+    size: u64,
+    sample: impl FnMut(),
+) -> Result<(u64, String)> {
+    let (received, digest) =
+        crate::p2p::copy_download_body_with_sample(recv, output, size, sample).await?;
+    let expected = crate::integrity::sha256_hex(&digest);
+    match read_frame::<Response>(recv, RESPONSE_LIMIT).await? {
+        Response::FileComplete { sha256 }
+            if crate::integrity::is_valid_sha256(&sha256) && sha256 == expected => {}
+        _ => bail!("P2P SHA-256 verification failed"),
+    }
+    let mut extra = [0u8; 1];
+    if timeout(HEADER_TIMEOUT, recv.read(&mut extra)).await?? != 0 {
+        bail!("unexpected bytes after file completion");
+    }
+    Ok((received, expected))
 }
 
 async fn check_file_auth(
@@ -766,6 +793,8 @@ async fn handle<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
                     // Revocation must also end an active transfer. Recheck each
                     // bounded chunk; never keep a registry lock across I/O.
                     let mut remaining = size;
+                    let mut hash = Sha256::new();
+                    let source_modified = metadata.modified().ok();
                     let mut buffer = vec![0_u8; 64 * 1024];
                     while remaining != 0 {
                         if !owner.lock().await.registry.authorize(
@@ -781,9 +810,24 @@ async fn handle<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
                         if n == 0 {
                             bail!("source file changed during transfer");
                         }
+                        hash.update(&buffer[..n]);
                         timeout(Duration::from_secs(60), send.write_all(&buffer[..n])).await??;
                         remaining -= n as u64;
                     }
+                    let after = file.get_ref().metadata().await?;
+                    if after.len() != size || source_modified != after.modified().ok() {
+                        bail!("source changed during transfer");
+                    }
+                    if !owner
+                        .lock()
+                        .await
+                        .registry
+                        .authorize(peer, &token, FileOperation::Download)
+                    {
+                        bail!("device authorization revoked");
+                    }
+                    let sha256 = crate::integrity::sha256_hex(&hash.finalize().into());
+                    write_frame(send, &Response::FileComplete { sha256 }, RESPONSE_LIMIT).await?;
                     return Ok(());
                 }
             } else {
@@ -954,6 +998,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verifier_rejects_same_length_corruption_missing_digest_and_extra_bytes() {
+        let payload = b"same length";
+        let expected = crate::integrity::sha256_hex(&Sha256::digest(payload).into());
+        let wrong = crate::integrity::sha256_hex(&Sha256::digest(b"bad file").into());
+        for (data, trailer, extra, accepted) in [
+            (payload.as_slice(), Some(expected.clone()), false, true),
+            (
+                b"same lengtX".as_slice(),
+                Some(expected.clone()),
+                false,
+                false,
+            ),
+            (payload.as_slice(), Some(wrong), false, false),
+            (payload.as_slice(), None, false, false),
+            (payload.as_slice(), Some(expected), true, false),
+        ] {
+            let mut wire = data.to_vec();
+            if let Some(sha256) = trailer {
+                let frame = serde_json::to_vec(&Response::FileComplete { sha256 }).unwrap();
+                wire.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+                wire.extend_from_slice(&frame);
+            }
+            if extra {
+                wire.push(9);
+            }
+            let mut stream = wire.as_slice();
+            let mut output = Vec::new();
+            assert_eq!(
+                receive_verified_file(&mut stream, &mut output, payload.len() as u64, || {})
+                    .await
+                    .is_ok(),
+                accepted
+            );
+        }
+        let empty = crate::integrity::sha256_hex(&Sha256::digest(b"").into());
+        let frame = serde_json::to_vec(&Response::FileComplete { sha256: empty }).unwrap();
+        let mut wire = (frame.len() as u32).to_be_bytes().to_vec();
+        wire.extend_from_slice(&frame);
+        let mut input = wire.as_slice();
+        let mut output = Vec::new();
+        assert!(receive_verified_file(&mut input, &mut output, 0, || {})
+            .await
+            .is_ok());
+        assert!(output.is_empty());
+    }
+
+    #[tokio::test]
     async fn trusted_stream_dispatch_requires_pairing_and_persistent_authorization() {
         let dir = tempfile::tempdir().unwrap();
         let share = dir.path().join("share");
@@ -1087,7 +1178,14 @@ mod tests {
             panic!("expected file")
         };
         assert_eq!(size_bytes, 12);
-        assert_eq!(body, b"safe content");
+        assert_eq!(&body[..12], b"safe content");
+        let mut trailer = &body[12..];
+        let expected = crate::integrity::sha256_hex(&Sha256::digest(b"safe content").into());
+        assert!(
+            matches!(read_frame::<Response>(&mut trailer, RESPONSE_LIMIT).await.unwrap(),
+            Response::FileComplete {sha256} if sha256 == expected)
+        );
+        assert!(trailer.is_empty());
         assert!(matches!(
             exchange_in_memory(
                 Request::Download {
@@ -1476,6 +1574,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(receipt.size_bytes, fixture.len() as u64);
+        assert_eq!(
+            receipt.sha256,
+            crate::integrity::sha256_hex(&Sha256::digest(&fixture).into())
+        );
         assert!(receipt.transport.observed_relay);
         assert!(!receipt.transport.observed_direct);
         assert_eq!(receipt.transport.last, SelectedPath::PrivateRelay);
@@ -1706,6 +1808,68 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "actual QUIC malformed peer response lab"]
+    async fn real_corrupt_peer_cannot_publish_over_existing_destination() {
+        let fake = Arc::new(local_node(61).await);
+        let phone = local_node(62).await;
+        let target = fake
+            .endpoint
+            .bound_sockets()
+            .into_iter()
+            .find(|a| a.is_ipv4())
+            .unwrap();
+        let address = EndpointAddr::from_parts(fake.node_id(), [TransportAddr::Ip(target)]);
+        let serving = tokio::spawn({
+            let fake = fake.clone();
+            async move {
+                let conn = fake.endpoint.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                assert!(matches!(
+                    read_frame::<Request>(&mut recv, REQUEST_LIMIT)
+                        .await
+                        .unwrap(),
+                    Request::Download { .. }
+                ));
+                write_frame(
+                    &mut send,
+                    &Response::FileData { size_bytes: 8 },
+                    RESPONSE_LIMIT,
+                )
+                .await
+                .unwrap();
+                send.write_all(b"corrupted"[..8].as_ref()).await.unwrap();
+                let sha256 = crate::integrity::sha256_hex(&Sha256::digest(b"original").into());
+                write_frame(
+                    &mut send,
+                    &Response::FileComplete { sha256 },
+                    RESPONSE_LIMIT,
+                )
+                .await
+                .unwrap();
+                send.finish().unwrap();
+                let _ = conn.closed().await;
+            }
+        });
+        let session = phone.connect(address).await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("document.txt");
+        std::fs::write(&destination, b"previous verified file").unwrap();
+        assert!(session
+            .download("fixture", &"document.txt", &destination)
+            .await
+            .is_err());
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            b"previous verified file"
+        );
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+        phone.close().await;
+        fake.close().await;
+        serving.abort();
+        println!("PASS actual malformed same-length body fails digest verification; original destination intact");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires OS network-interface events; run in the protocol integration lab"]
     async fn real_local_quic_pair_read_and_revoke() {
         let directory = tempfile::tempdir().unwrap();
@@ -1737,12 +1901,14 @@ mod tests {
             async move { pc.serve(sandbox, owner).await }
         });
         // Upgraded endpoint must never advertise the obsolete shared-token ALPN.
-        let legacy = timeout(
-            Duration::from_secs(5),
-            attacker.endpoint.connect(addr.clone(), b"p2p-doc-sync/1"),
-        )
-        .await;
-        assert!(!matches!(legacy, Ok(Ok(_))));
+        for old in [b"p2p-doc-sync/1".as_slice(), b"p2p-doc-sync/2".as_slice()] {
+            let legacy = timeout(
+                Duration::from_secs(5),
+                attacker.endpoint.connect(addr.clone(), old),
+            )
+            .await;
+            assert!(!matches!(legacy, Ok(Ok(_))));
+        }
         let phone_session = phone
             .connect_by_id(&pc.node_id().to_string(), &[direct.to_string()])
             .await

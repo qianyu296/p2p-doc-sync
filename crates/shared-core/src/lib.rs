@@ -1,5 +1,6 @@
 pub mod device_auth;
 pub mod failure_budget;
+pub mod integrity;
 pub mod p2p;
 pub mod protocol;
 pub mod sandbox;

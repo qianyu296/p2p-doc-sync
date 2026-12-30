@@ -4,6 +4,7 @@ use crate::protocol::{DownloadRoute, FileEntry, PeerStatus};
 use crate::sandbox::SharedSandbox;
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -20,7 +21,11 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    copy_download_body_with_sample(reader, writer, size_bytes, || {}).await
+    Ok(
+        copy_download_body_with_sample(reader, writer, size_bytes, || {})
+            .await?
+            .0,
+    )
 }
 
 /// Observe the selected transport at bounded read intervals; samples are not
@@ -30,13 +35,14 @@ pub(crate) async fn copy_download_body_with_sample<R, W>(
     writer: &mut W,
     size_bytes: u64,
     mut sample: impl FnMut(),
-) -> Result<u64>
+) -> Result<(u64, [u8; 32])>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
     sample();
     let mut remaining = size_bytes;
+    let mut hash = Sha256::new();
     let mut buffer = vec![0_u8; 64 * 1024];
     while remaining > 0 {
         let read_len = remaining.min(buffer.len() as u64) as usize;
@@ -53,12 +59,13 @@ where
             ));
         }
         writer.write_all(&buffer[..count]).await?;
+        hash.update(&buffer[..count]);
         remaining -= count as u64;
         sample();
     }
     writer.flush().await?;
     sample();
-    Ok(size_bytes)
+    Ok((size_bytes, hash.finalize().into()))
 }
 
 pub fn list_sandbox_files(root: &Path) -> Result<Vec<FileEntry>> {
