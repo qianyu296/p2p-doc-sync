@@ -186,6 +186,19 @@ fn p2p_node() -> Result<Arc<TrustedP2pNode>, String> {
     Ok(node)
 }
 
+/// Called when Android resumes after a possible network transition.
+#[no_mangle]
+pub extern "C" fn mobile_core_network_changed() -> *mut c_char {
+    std::panic::catch_unwind(|| match p2p_node() {
+        Ok(node) => {
+            runtime().block_on(node.network_changed());
+            ok_json(true)
+        }
+        Err(error) => err_json(error),
+    })
+    .unwrap_or_else(|_| err_json("network refresh failed"))
+}
+
 /// Frees a C string previously returned by any `mobile_core_*` function.
 #[no_mangle]
 pub extern "C" fn mobile_core_free_string(ptr: *mut c_char) {
