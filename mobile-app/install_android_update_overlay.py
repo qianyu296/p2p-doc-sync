@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the updater's checked-in Kotlin and provider into the generated Android scaffold.
+"""Install checked-in updater, document export and inbound-share overlay into the generated Android scaffold.
 Run from any working directory, after the existing manifest/network-security CI patch.
 """
 from pathlib import Path
@@ -79,6 +79,38 @@ def install() -> None:
         attr("name"): "android.support.FILE_PROVIDER_PATHS",
         attr("resource"): "@xml/p2p_document_share_paths",
     })
+    # Only the existing, exported launcher Activity receives attachment shares.
+    # Preserve its MAIN/LAUNCHER and other unrelated filters. No VIEW, URL
+    # handling, storage permissions or extra exported providers are added.
+    activities = [
+        a for a in application.findall("activity")
+        if a.get(attr("name")) in (".MainActivity", "com.local.p2p_doc_sync_mobile.MainActivity")
+    ]
+    if len(activities) != 1 or activities[0].get(attr("exported")) != "true":
+        raise RuntimeError("Expected one exported Flutter MainActivity")
+    activity = activities[0]
+    if activity.get(attr("launchMode")) not in (None, "singleTop"):
+        raise RuntimeError("Unexpected MainActivity launch mode")
+    activity.set(attr("launchMode"), "singleTop")
+    send_actions = ("android.intent.action.SEND", "android.intent.action.SEND_MULTIPLE")
+    for item in list(activity.findall("intent-filter")):
+        actions = [a.get(attr("name")) for a in item.findall("action")]
+        if not any(name in send_actions for name in actions):
+            continue
+        # Remove only our exact old filter on repeated overlay application.
+        categories = [a.get(attr("name")) for a in item.findall("category")]
+        data = item.findall("data")
+        if (len(actions) != 1 or actions[0] not in send_actions
+                or categories != ["android.intent.category.DEFAULT"]
+                or len(data) != 1 or data[0].attrib != {attr("mimeType"): "*/*"}
+                or len(item) != 3 or item.attrib):
+            raise RuntimeError("Unexpected existing incoming share filter")
+        activity.remove(item)
+    for name in send_actions:
+        item = ET.SubElement(activity, "intent-filter")
+        ET.SubElement(item, "action", {attr("name"): name})
+        ET.SubElement(item, "category", {attr("name"): "android.intent.category.DEFAULT"})
+        ET.SubElement(item, "data", {attr("mimeType"): "*/*"})
     # FileProvider authorities are separate from the open_filex plugin's provider.
     ET.indent(tree, space="    ")
     tree.write(manifest_path, encoding="utf-8", xml_declaration=True)

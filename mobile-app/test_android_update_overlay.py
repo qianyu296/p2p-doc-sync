@@ -31,7 +31,12 @@ class UpdateOverlayTest(unittest.TestCase):
             <uses-permission android:name="android.permission.CAMERA"/>
             <application android:allowBackup="false" android:usesCleartextTraffic="false"
               android:networkSecurityConfig="@xml/p2p_network_security_config">
-                <activity android:name=".MainActivity" android:exported="true"/>
+                <activity android:name=".MainActivity" android:exported="true">
+                    <intent-filter>
+                        <action android:name="android.intent.action.MAIN"/>
+                        <category android:name="android.intent.category.LAUNCHER"/>
+                    </intent-filter>
+                </activity>
                 <provider android:name="com.example.OtherFileProvider" android:authorities="other"/>
             </application>
             </manifest>""")
@@ -51,6 +56,42 @@ class UpdateOverlayTest(unittest.TestCase):
             self.assertEqual(app.attrib[NS + "usesCleartextTraffic"], "false")
             self.assertEqual(app.attrib[NS + "networkSecurityConfig"], "@xml/p2p_network_security_config")
             self.assertEqual(app.find("activity").attrib[NS + "name"], ".MainActivity")
+            activity = app.find("activity")
+            self.assertEqual(activity.attrib[NS + "exported"], "true")
+            self.assertEqual(activity.attrib[NS + "launchMode"], "singleTop")
+            filters = activity.findall("intent-filter")
+            self.assertEqual(len(filters), 3)
+            actions = [[a.attrib[NS + "name"] for a in item.findall("action")] for item in filters]
+            self.assertIn(["android.intent.action.MAIN"], actions)
+            for name in ("android.intent.action.SEND", "android.intent.action.SEND_MULTIPLE"):
+                item = filters[actions.index([name])]
+                self.assertEqual([a.attrib[NS + "name"] for a in item.findall("category")],
+                                 ["android.intent.category.DEFAULT"])
+                self.assertEqual([a.attrib for a in item.findall("data")], [{NS + "mimeType": "*/*"}])
+                self.assertEqual(len(item), 3)
+            self.assertEqual(len(app.findall("activity")), 1)
+            inbound_code = (native.parent / "InboundDocuments.kt").read_text()
+            inbound_store = (native.parent / "InboundDocumentStore.kt").read_text()
+            inbound_policy = (native.parent / "InboundDocumentPolicy.kt").read_text()
+            for required in ["Intent.ACTION_OPEN_DOCUMENT", "Intent.CATEGORY_OPENABLE",
+                             "Intent.FLAG_GRANT_READ_URI_PERMISSION", "inboundChanged", "claimBatch",
+                             "discardPending", "deleteClaimed", "cancelImport"]:
+                self.assertIn(required, inbound_code)
+            for required in ["Intent.ACTION_SEND", "Intent.ACTION_SEND_MULTIPLE",
+                             "Intent.EXTRA_STREAM", "checkUriPermission", 'uri.scheme != "content"',
+                             'noBackupFilesDir', '"archive-upload"', 'building.renameTo(ready)',
+                             'record.dir.renameTo(it)', 'control.publish', 'openAssetFileDescriptor(uri, "r"']:
+                self.assertIn(required, inbound_store)
+            self.assertNotIn("takePersistableUriPermission", inbound_store)
+            self.assertNotIn("contentResolver.delete(", inbound_store)
+            self.assertNotIn("OpenableColumns.SIZE", inbound_store)
+            self.assertNotIn("ACTION_VIEW", inbound_code)
+            self.assertIn("MAX_STAGE_BYTES", inbound_policy)
+            self.assertIn("byteLimit - size", inbound_policy)
+            self.assertIn("MessageDigest.getInstance", inbound_policy)
+            for permission in ("android.permission.READ_MEDIA_IMAGES", "android.permission.READ_MEDIA_VIDEO",
+                               "android.permission.READ_MEDIA_AUDIO"):
+                self.assertNotIn(permission, permissions)
             providers = app.findall("provider")
             self.assertEqual(len(providers), 3)
             provider = next(p for p in providers if p.attrib[NS + "authorities"] == "${applicationId}.update-files")
@@ -72,12 +113,25 @@ class UpdateOverlayTest(unittest.TestCase):
             self.assertIn("android.useAndroidX=true", properties.read_text())
             self.assertEqual(properties.read_text().count("force-version-code-ignoring-abi=true"), 1)
             code = native.read_text()
+            for required in ["inbound.install(", "inbound.acceptShare(original)", "inbound.acceptShare(intent)",
+                             "inbound.onActivityResult", "handledInboundShare", "super.onNewIntent(clean)"]:
+                self.assertIn(required, code)
             self.assertIn("signerDigests(candidate) != signerDigests(current)", code)
             self.assertIn("candidate.packageName != packageName", code)
             self.assertIn("code <= versionCode(current)", code)
             self.assertIn("hex(digest.digest()) != hash", code)
             self.assertIn("packageManager.canRequestPackageInstalls()", code)
             self.assertNotIn("ACTION_DELETE", code)
+            # Existing unexpected exported SEND/URL handling is not silently
+            # replaced or widened. Fail closed for a changed scaffold.
+            bad = ET.SubElement(activity, "intent-filter")
+            ET.SubElement(bad, "action", {NS + "name": "android.intent.action.SEND"})
+            ET.SubElement(bad, "category", {NS + "name": "android.intent.category.BROWSABLE"})
+            ET.SubElement(bad, "data", {NS + "scheme": "https"})
+            ET.ElementTree(out).write(manifest, encoding="utf-8", xml_declaration=True)
+            reject = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(reject.returncode, 0)
+            self.assertIn("Unexpected existing incoming share filter", reject.stderr)
 
 
 if __name__ == "__main__":
