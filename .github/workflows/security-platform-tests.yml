@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   windows-dpapi:
-    name: Windows protected identity, sandbox and iroh 1.7 desktop check (no package)
+    name: Windows protected identity, sandbox, private relay configuration (no package)
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -71,7 +71,7 @@ jobs:
         run: cargo check --locked -p pc-client
 
   mobile-analysis:
-    name: Flutter analysis, secure URI-bound credentials and device permissions (no APK build)
+    name: Flutter analysis, secure credentials and private peer routing (no APK build)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
