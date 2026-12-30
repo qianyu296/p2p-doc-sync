@@ -6,10 +6,13 @@ mod routes;
 use config::ServerConfig;
 use quota::cleanup_expired_files;
 use routes::{build_router, AppState};
+use shared_core::failure_budget::FailureBudget;
 use shared_core::SharedSandbox;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::time::{interval, Duration};
 use tracing::{info, warn};
 
@@ -32,6 +35,15 @@ async fn main() -> anyhow::Result<()> {
         sandbox: sandbox.clone(),
         peers: Arc::new(RwLock::new(HashMap::new())),
         archive_auth,
+        auth_failures: Arc::new(Mutex::new(FailureBudget::new(
+            1024,
+            8,
+            128,
+            Duration::from_secs(60),
+        ))),
+        auth_backoff_slots: Arc::new(Semaphore::new(16)),
+        request_slots: Arc::new(Semaphore::new(32)),
+        download_slots: Arc::new(Semaphore::new(16)),
     };
 
     // Background task: periodically clean up files with mtime > 3 days when enabled.
@@ -53,6 +65,10 @@ async fn main() -> anyhow::Result<()> {
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(config.listen_addr).await?;
     info!("archive-server listening on {}", config.listen_addr);
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }

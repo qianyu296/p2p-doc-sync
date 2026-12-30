@@ -6,22 +6,27 @@ use crate::config::ServerConfig;
 use crate::quota::{quota_status, walk_files};
 use axum::{
     body::Body,
-    extract::{MatchedPath, Path as AxumPath, Query, Request, State},
-    http::{header, Method, StatusCode},
+    extract::{
+        ConnectInfo, DefaultBodyLimit, MatchedPath, Path as AxumPath, Query, Request, State,
+    },
+    http::{header, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
     Extension, Json, Router,
 };
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use shared_core::failure_budget::FailureBudget;
 use shared_core::{FileEntry, PeerStatus, QuotaStatus, SharedSandbox};
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio_util::io::ReaderStream;
 
 #[derive(Clone)]
@@ -30,12 +35,15 @@ pub struct AppState {
     pub sandbox: Arc<SharedSandbox>,
     pub peers: Arc<RwLock<HashMap<String, PeerStatus>>>,
     pub archive_auth: Arc<RwLock<ArchiveAuthStore>>,
+    pub auth_failures: Arc<Mutex<FailureBudget<IpAddr>>>,
+    pub auth_backoff_slots: Arc<Semaphore>,
+    pub request_slots: Arc<Semaphore>,
+    pub download_slots: Arc<Semaphore>,
 }
 
 #[derive(Serialize)]
 pub struct HealthResponse {
     pub status: &'static str,
-    pub quota: QuotaStatus,
 }
 
 #[derive(Deserialize)]
@@ -74,6 +82,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/settings/cleanup",
             get(get_cleanup_settings).post(update_cleanup_settings),
         )
+        .layer(DefaultBodyLimit::max(64 * 1024))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     Router::new()
@@ -87,21 +96,71 @@ async fn require_auth(
     mut req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    // The socket address is trustworthy; forwarded headers are not used.
+    // A local reverse proxy must apply external-source limits at its own edge.
+    let source = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip())
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let head_size = req.uri().to_string().len().saturating_add(
+        req.headers()
+            .iter()
+            .map(|(k, v)| k.as_str().len() + v.as_bytes().len())
+            .sum::<usize>(),
+    );
+    if head_size > 16 * 1024 || req.headers().len() > 64 {
+        return Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+    }
     let expected = state.config.read().await.auth_token.clone();
-    let auth_header = req
+    let token = req
         .headers()
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-
-    let Some(token) = auth_header.and_then(|v| v.strip_prefix("Bearer ")) else {
-        return Err(StatusCode::UNAUTHORIZED);
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let session = if let Some(token) = token {
+        state
+            .archive_auth
+            .read()
+            .await
+            .authenticate(&expected, token)
+    } else {
+        None
     };
-    let session = state
-        .archive_auth
-        .read()
-        .await
-        .authenticate(&expected, token)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let Some(session) = session else {
+        let (limited, count) = {
+            let mut failures = state.auth_failures.lock().await;
+            let limited = failures.record_failure(source, Instant::now());
+            (limited, failures.window_failures())
+        };
+        if count >= 8 && count.is_power_of_two() {
+            tracing::warn!(
+                failed_requests = count,
+                "archive authorization failures in current window"
+            );
+        }
+        if !limited {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        // Bounded backoff: flood traffic cannot create an unbounded set of
+        // sleeping requests. A correct credential never enters this queue.
+        if let Ok(_slot) = state.auth_backoff_slots.clone().try_acquire_owned() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let mut response = StatusCode::TOO_MANY_REQUESTS.into_response();
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok(response);
+    };
+    let _slot = state
+        .request_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     // Authorize by the actual matched route template, not raw URI or a
     // caller-supplied action. Unknown routes default to deny.
     let path = req
@@ -133,7 +192,11 @@ async fn require_auth(
         return Err(StatusCode::FORBIDDEN);
     }
     req.extensions_mut().insert(session);
-    Ok(next.run(req).await)
+    let mut response = next.run(req).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 async fn get_session(Extension(info): Extension<SessionInfo>) -> Json<SessionInfo> {
@@ -190,14 +253,9 @@ async fn revoke_archive_device(
     }
 }
 
-async fn health(State(state): State<AppState>) -> Result<Json<HealthResponse>, StatusCode> {
-    let cfg = state.config.read().await;
-    let quota = quota_status(state.sandbox.root(), cfg.quota_bytes)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(HealthResponse {
-        status: "ok",
-        quota,
-    }))
+async fn health() -> Json<HealthResponse> {
+    // Public liveness only; do not scan the filesystem or leak quota.
+    Json(HealthResponse { status: "ok" })
 }
 
 async fn get_quota(State(state): State<AppState>) -> Result<Json<QuotaStatus>, StatusCode> {
@@ -322,6 +380,11 @@ async fn download_file(
     State(state): State<AppState>,
     AxumPath(path): AxumPath<String>,
 ) -> Result<Response, StatusCode> {
+    let permit = state
+        .download_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let resolved = state
         .sandbox
         .resolve_read(&path)
@@ -331,7 +394,11 @@ async fn download_file(
         .map_err(|_| StatusCode::NOT_FOUND)?;
     let meta = file.metadata().await.ok();
     let content_type = guess_content_type(&resolved);
-    let stream = ReaderStream::new(file);
+    // Keep the slot until the body is consumed or the client disconnects.
+    let stream = ReaderStream::new(file).map(move |chunk| {
+        let _permit = &permit;
+        chunk
+    });
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)
