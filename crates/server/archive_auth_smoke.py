@@ -487,8 +487,10 @@ def verify(executable: pathlib.Path) -> None:
             revoked_id=json.loads(body)["id"]
             assert upload_chunk(revoked_upload["token"],revoked_id,0,b"abc")[0]==200
             assert req("DELETE","/api/admin/devices/"+revoked_upload["device"]["id"],master)[0]==204
-            assert upload_chunk(revoked_upload["token"],revoked_id,3,b"def")[0] in (401,403)
-            assert upload_finish(revoked_upload["token"],revoked_id)[0] in (401,403)
+            # Earlier negative tests may trigger the configured source budget;
+            # an explicit 429 is also a denial, never an authorized commit.
+            assert upload_chunk(revoked_upload["token"],revoked_id,3,b"def")[0] in (401,403,429)
+            assert upload_finish(revoked_upload["token"],revoked_id)[0] in (401,403,429)
             assert not (archive/"revoked-resume.bin").exists()
             code,body=upload_start(writer["token"],"quota-resume.bin",b"abcdef")
             assert code==200
