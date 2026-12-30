@@ -251,6 +251,101 @@ async fn set_server_cleanup_settings(
         .map_err(|e| e.to_string())
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct ArchivePermissions {
+    read: bool,
+    upload: bool,
+    delete: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ArchiveDevice {
+    id: String,
+    label: String,
+    permissions: ArchivePermissions,
+    created_at: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ArchiveIssueResult {
+    device: ArchiveDevice,
+    token: String,
+}
+
+#[tauri::command]
+async fn list_archive_devices(
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<Vec<ArchiveDevice>, String> {
+    let cfg = state.config.read().await.clone();
+    validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+    let response = archive_client()
+        .map_err(|e| e.to_string())?
+        .get(format!(
+            "{}/api/admin/devices",
+            cfg.server_url.trim_end_matches('/')
+        ))
+        .bearer_auth(&cfg.auth_token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    response.json().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn issue_archive_device(
+    label: String,
+    permissions: ArchivePermissions,
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<ArchiveIssueResult, String> {
+    let cfg = state.config.read().await.clone();
+    validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+    let response = archive_client()
+        .map_err(|e| e.to_string())?
+        .post(format!(
+            "{}/api/admin/devices",
+            cfg.server_url.trim_end_matches('/')
+        ))
+        .bearer_auth(&cfg.auth_token)
+        .json(&serde_json::json!({ "label": label, "permissions": permissions }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    response.json().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn revoke_archive_device(
+    device_id: String,
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<(), String> {
+    if device_id.len() != 64 || !device_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("设备 ID 无效".to_string());
+    }
+    let cfg = state.config.read().await.clone();
+    validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+    let resp = archive_client()
+        .map_err(|e| e.to_string())?
+        .delete(format!(
+            "{}/api/admin/devices/{}",
+            cfg.server_url.trim_end_matches('/'),
+            device_id
+        ))
+        .bearer_auth(&cfg.auth_token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn generate_lan_qr(state: tauri::State<'_, Arc<PcState>>) -> Result<QrResponse, String> {
     let p2p = state
@@ -580,6 +675,9 @@ fn main() {
             delete_server_file,
             get_server_cleanup_settings,
             set_server_cleanup_settings,
+            list_archive_devices,
+            issue_archive_device,
+            revoke_archive_device,
             generate_lan_qr,
             pending_device_pairing,
             approve_device_pairing,
