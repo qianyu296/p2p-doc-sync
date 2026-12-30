@@ -163,6 +163,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _configuredArchive = ArchiveApiClient(
           baseUrl: _serverUrlController.text.trim(),
           authToken: savedToken,
+          resumeRoot: Directory(
+            '${(await getTemporaryDirectory()).path}/archive-resume',
+          ),
         );
       }
     } catch (_) {
@@ -240,11 +243,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _saveSettings() async {
     if (_savingArchiveSettings || !_archiveLoaded) return;
     setState(() => _savingArchiveSettings = true);
-    final candidate = ArchiveApiClient(
-      baseUrl: _serverUrlController.text.trim(),
-      authToken: _tokenController.text.trim(),
-    );
     try {
+      final candidate = ArchiveApiClient(
+        baseUrl: _serverUrlController.text.trim(),
+        authToken: _tokenController.text.trim(),
+        resumeRoot: Directory(
+          '${(await getTemporaryDirectory()).path}/archive-resume',
+        ),
+      );
       validateArchiveSettings(candidate.baseUrl, candidate.authToken);
       final session = await candidate.getSession();
       if (!session.mobileAllowed) {

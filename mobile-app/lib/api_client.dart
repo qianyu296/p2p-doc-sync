@@ -56,8 +56,16 @@ class ArchiveApiClient {
   final String baseUrl;
   final String authToken;
 
-  ArchiveApiClient({required String baseUrl, required this.authToken})
-    : baseUrl = baseUrl.replaceAll(RegExp(r'/+$'), '');
+  /// App-private cache; a restart may reuse only the same origin, credential
+  /// and relative path. The system is allowed to evict this cache.
+  final Directory? resumeRoot;
+  static final _active = <String>{};
+
+  ArchiveApiClient({
+    required String baseUrl,
+    required this.authToken,
+    this.resumeRoot,
+  }) : baseUrl = baseUrl.replaceAll(RegExp(r'/+$'), '');
 
   Map<String, String> get _headers {
     validateArchiveSettings(baseUrl, authToken);
@@ -143,101 +151,214 @@ class ArchiveApiClient {
   }
 
   Future<File> downloadFile(String relativePath, String destPath) async {
+    final authorization = _headers;
     final encodedPath = relativePath
         .split('/')
         .map(Uri.encodeComponent)
         .join('/');
-    final client = http.Client();
     final destination = File(destPath);
-    Directory? stagingDir;
-    RandomAccessFile? output;
+    await destination.parent.create(recursive: true);
+    final key = sha256
+        .convert(utf8.encode(jsonEncode([baseUrl, authToken, relativePath])))
+        .toString();
+    final persistent = resumeRoot != null;
+    final dir = persistent
+        ? await resumeRoot!.create(recursive: true)
+        : await destination.parent.createTemp('.p2p-download-');
+    final prefix = '${dir.absolute.path}${Platform.pathSeparator}$key';
+    final partial = File('$prefix.part');
+    final manifest = File('$prefix.json');
+    final newManifest = File('$prefix.json.tmp');
+    RandomAccessFile? lock;
+    if (!_active.add(prefix)) {
+      throw StateError('此文件正在下载');
+    }
+    Future<void> discard() async {
+      for (final file in [partial, manifest, newManifest]) {
+        if (await file.exists()) await file.delete();
+      }
+    }
+
     try {
-      final request =
-          http.Request(
-              'GET',
-              Uri.parse('$baseUrl/api/files/download-verified/$encodedPath'),
-            )
-            ..followRedirects = false
-            ..headers.addAll({..._headers, 'Accept-Encoding': 'identity'});
-      final resp = await client
-          .send(request)
-          .timeout(const Duration(seconds: 15));
-      if (resp.statusCode != 200) {
-        throw Exception('下载失败: HTTP ${resp.statusCode}');
-      }
-
-      final protocol = resp.headers['x-p2p-integrity'];
-      final expectedSize = int.tryParse(resp.headers['x-p2p-file-size'] ?? '');
-      if (protocol != 'sha256-trailer-v1' ||
-          expectedSize == null ||
-          expectedSize < 0 ||
-          expectedSize > 0x7fffffffffffffff - 32 ||
-          (resp.contentLength != null &&
-              resp.contentLength != expectedSize + 32)) {
-        throw const FormatException('存档服务器未提供有效的完整性协议，请更新服务器');
-      }
-      final digestResult = _DigestResult();
-      final hasher = sha256.startChunkedConversion(digestResult);
-      final trailer = <int>[];
-
-      await destination.parent.create(recursive: true);
-      stagingDir = await destination.parent.createTemp('.p2p-download-');
-      final partial = File(
-        '${stagingDir.path}${Platform.pathSeparator}download.part',
-      );
-      final handle = await partial.open(mode: FileMode.write);
-      output = handle;
-      var received = 0;
-      // Timeout only an idle stream, not the total duration of a large download.
-      await for (final chunk in resp.stream.timeout(
-        const Duration(seconds: 60),
-      )) {
-        // File body and the mandatory raw 32-byte digest trailer can be
-        // split arbitrarily by HTTP. Never write the trailer into the file.
-        final remaining = expectedSize - received;
-        final dataCount = remaining < chunk.length ? remaining : chunk.length;
-        if (dataCount > 0) {
-          final data = dataCount == chunk.length
-              ? chunk
-              : chunk.sublist(0, dataCount);
-          hasher.add(data);
-          await handle.writeFrom(chunk, 0, dataCount);
-          received += dataCount;
-        }
-        if (dataCount < chunk.length) {
-          if (trailer.length + chunk.length - dataCount > 32) {
-            throw const FormatException('存档返回了额外无效数据');
-          }
-          trailer.addAll(chunk.sublist(dataCount));
-        }
-      }
-      hasher.close();
-      if (received != expectedSize ||
-          trailer.length != 32 ||
-          digestResult.value == null) {
-        throw const FormatException('下载不完整或缺少 SHA-256 摘要');
-      }
-      final actual = digestResult.value!.bytes;
-      for (var i = 0; i < 32; i++) {
-        if (trailer[i] != actual[i]) {
-          throw const FormatException('存档文件 SHA-256 内容校验失败');
-        }
-      }
-      await handle.flush();
-      await handle.close();
-      output = null;
-      return await partial.rename(destination.path);
-    } finally {
-      client.close();
-      try {
-        await output?.close();
-      } finally {
+      lock = await File('$prefix.lock').open(mode: FileMode.append);
+      await lock.lock(FileLock.exclusive);
+      for (var attempt = 0; attempt < 2; attempt++) {
+        String? version;
+        int? savedSize;
+        var offset = 0;
         try {
-          if (stagingDir != null && await stagingDir.exists()) {
-            await stagingDir.delete(recursive: true);
+          if (await partial.exists() && await manifest.exists()) {
+            final saved = jsonDecode(await manifest.readAsString()) as Map;
+            version = saved['version'] as String;
+            savedSize = saved['size'] as int;
+            offset = await partial.length();
+            if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(version) ||
+                savedSize < 0 ||
+                offset > savedSize) {
+              throw const FormatException('Invalid partial');
+            }
+          } else {
+            await discard();
           }
-        } on FileSystemException {
-          // Cache cleanup must not hide the original transfer result.
+        } catch (_) {
+          await discard();
+          version = null;
+          savedSize = null;
+          offset = 0;
+        }
+        final client = http.Client();
+        RandomAccessFile? output;
+        var invalid = false;
+        try {
+          final request =
+              http.Request(
+                  'GET',
+                  Uri.parse(
+                    '$baseUrl/api/files/download-verified/$encodedPath',
+                  ),
+                )
+                ..followRedirects = false
+                ..headers.addAll({
+                  ...authorization,
+                  'Accept-Encoding': 'identity',
+                });
+          if (offset > 0) {
+            request.headers['X-P2P-Resume-Offset'] = '$offset';
+            request.headers['X-P2P-Resume-Version'] = version!;
+          }
+          final resp = await client
+              .send(request)
+              .timeout(const Duration(seconds: 15));
+          if (offset > 0 &&
+              (resp.statusCode == 409 || resp.statusCode == 416)) {
+            await discard();
+            continue;
+          }
+          if (resp.statusCode != 200) {
+            invalid = [401, 403, 404].contains(resp.statusCode);
+            throw Exception('下载失败: HTTP ${resp.statusCode}');
+          }
+          final expectedSize = int.tryParse(
+            resp.headers['x-p2p-file-size'] ?? '',
+          );
+          final returnedOffset = int.tryParse(
+            resp.headers['x-p2p-file-offset'] ?? '',
+          );
+          final returnedVersion = resp.headers['x-p2p-version'];
+          if (resp.headers['x-p2p-integrity'] != 'sha256-trailer-v1' ||
+              expectedSize == null ||
+              expectedSize < 0 ||
+              expectedSize > 0x7fffffffffffffff - 32 ||
+              returnedOffset != offset ||
+              returnedVersion == null ||
+              !RegExp(r'^[0-9a-f]{64}$').hasMatch(returnedVersion) ||
+              offset > expectedSize ||
+              (resp.contentLength != null &&
+                  resp.contentLength != expectedSize - offset + 32)) {
+            invalid = true;
+            throw const FormatException('存档服务器未提供有效的完整性协议，请更新服务器');
+          }
+          if (offset > 0 &&
+              (returnedVersion != version || expectedSize != savedSize)) {
+            await discard();
+            continue;
+          }
+          final digestResult = _DigestResult();
+          final hasher = sha256.startChunkedConversion(digestResult);
+          if (offset > 0) {
+            await for (final chunk in partial.openRead(0, offset)) {
+              hasher.add(chunk);
+            }
+          } else {
+            // Never retain data from a previous version under a new manifest.
+            await discard();
+            await newManifest.writeAsString(
+              jsonEncode({'version': returnedVersion, 'size': expectedSize}),
+              flush: true,
+            );
+            await newManifest.rename(manifest.path);
+          }
+          final handle = await partial.open(
+            mode: offset > 0 ? FileMode.append : FileMode.write,
+          );
+          output = handle;
+          var received = offset;
+          final trailer = <int>[];
+          // Resume may require the server to rehash a large prefix before
+          // sending the first suffix byte. No network bytes are retransmitted.
+          await for (final chunk in resp.stream.timeout(
+            offset > 0
+                ? const Duration(minutes: 5)
+                : const Duration(seconds: 60),
+          )) {
+            final remaining = expectedSize - received;
+            final dataCount = remaining < chunk.length
+                ? remaining
+                : chunk.length;
+            if (dataCount > 0) {
+              hasher.add(
+                dataCount == chunk.length ? chunk : chunk.sublist(0, dataCount),
+              );
+              await handle.writeFrom(chunk, 0, dataCount);
+              received += dataCount;
+            }
+            if (dataCount < chunk.length) {
+              if (trailer.length + chunk.length - dataCount > 32) {
+                invalid = true;
+                throw const FormatException('存档返回了额外无效数据');
+              }
+              trailer.addAll(chunk.sublist(dataCount));
+            }
+          }
+          hasher.close();
+          if (received != expectedSize ||
+              trailer.length != 32 ||
+              digestResult.value == null) {
+            // Incomplete body may be resumed; even offset == size requires
+            // obtaining and verifying the server's digest.
+            throw const FormatException('下载不完整或缺少 SHA-256 摘要');
+          }
+          final actual = digestResult.value!.bytes;
+          var matches = true;
+          for (var i = 0; i < 32; i++) {
+            if (trailer[i] != actual[i]) matches = false;
+          }
+          await handle.flush();
+          await handle.close();
+          output = null;
+          if (!matches) {
+            await discard();
+            if (offset > 0 && attempt == 0) continue;
+            throw const FormatException('存档文件 SHA-256 内容校验失败');
+          }
+          final published = await partial.rename(destination.path);
+          try {
+            await manifest.delete();
+          } on FileSystemException {
+            // No data remains under this manifest; next request discards it.
+          }
+          return published;
+        } finally {
+          client.close();
+          try {
+            await output?.close();
+          } finally {
+            if (invalid) await discard();
+          }
+        }
+      }
+      throw const FormatException('文件版本已变化，请重试下载');
+    } finally {
+      try {
+        await lock?.close();
+      } finally {
+        _active.remove(prefix);
+        if (!persistent) {
+          try {
+            await dir.delete(recursive: true);
+          } on FileSystemException {
+            // Preserve the original transfer result.
+          }
         }
       }
     }
