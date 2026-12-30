@@ -2,6 +2,7 @@
 
 mod autostart;
 mod config;
+mod identity;
 mod sync;
 
 use config::{archive_client, load_config, save_config, validate_archive_settings, PcConfig};
@@ -370,7 +371,11 @@ fn main() {
             let sb_init = initial_sandbox.clone();
             let tok_init = p2p_token.clone();
             tauri::async_runtime::spawn(async move {
-                match P2pNode::bind().await {
+                let result = async {
+                    let key = identity::load_or_create_identity()?;
+                    P2pNode::bind_with_secret_bytes(&key).await
+                }.await;
+                match result {
                     Ok(node) => {
                         let node = Arc::new(node);
                         let node_id = node.node_id_string();
