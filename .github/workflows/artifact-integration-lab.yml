@@ -269,8 +269,17 @@ jobs:
           set -euo pipefail
           test -c /dev/kvm || { echo "::error::Hardware virtualization is unavailable"; exit 1; }
           sudo chmod 666 /dev/kvm
-          sdkmanager "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
-          echo no | avdmanager create avd --force --name p2p_lab --package "system-images;android-35;google_apis;x86_64"
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$manager" ]; then
+            manager="$(find "$sdk/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -n 1)"
+          fi
+          test -x "$manager" || { echo "::error::Android SDK command-line tools not found"; exit 1; }
+          tools_dir="$(dirname "$manager")"
+          export PATH="$tools_dir:$sdk/platform-tools:$sdk/emulator:$PATH"
+          printf '%s\n' "$tools_dir" "$sdk/platform-tools" "$sdk/emulator" >> "$GITHUB_PATH"
+          "$manager" --sdk_root="$sdk" "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
+          echo no | "$tools_dir/avdmanager" create avd --force --name p2p_lab --package "system-images;android-35;google_apis;x86_64"
       - name: Start AVD and test the already built APK
         shell: bash
         run: |
