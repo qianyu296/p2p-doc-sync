@@ -19,51 +19,35 @@ class DownloadCandidate {
   });
 }
 
-String _normalizeServer(String url) =>
-    url.trim().replaceAll(RegExp(r'/+$'), '');
-
-/// Do not choose another online computer just because it was first in the
-/// heartbeat list. A restarted PC can have a new iroh ID, so only accept its
-/// stable device ID when it is registered at the paired server.
-PeerStatus? selectOnlinePeer(
-  List<PeerStatus> peers,
-  LanQrPayload? paired,
-  String serverUrl,
-) {
-  final online = peers
-      .where((p) => p.online && p.irohNodeId.isNotEmpty)
+/// Only a cryptographically matched, currently paired device is a candidate.
+/// A display name or archive credential is never proof of device identity.
+PeerStatus? selectOnlinePeer(List<PeerStatus> peers, LanQrPayload? paired) {
+  if (paired == null || paired.version != 2) return null;
+  final matching = peers
+      .where(
+        (p) =>
+            p.online &&
+            p.irohNodeId.isNotEmpty &&
+            p.irohNodeId == paired.irohNodeId,
+      )
       .toList();
-  if (paired == null) return online.length == 1 ? online.single : null;
-
-  final sameNode = online
-      .where((p) => p.irohNodeId == paired.irohNodeId)
-      .toList();
-  if (sameNode.length == 1) return sameNode.single;
-  if (paired.serverUrl == null ||
-      _normalizeServer(paired.serverUrl!) != _normalizeServer(serverUrl)) {
-    return null;
-  }
-  final sameDevice = online
-      .where((p) => p.deviceId == paired.deviceName)
-      .toList();
-  return sameDevice.length == 1 ? sameDevice.single : null;
+  return matching.length == 1 ? matching.single : null;
 }
 
-/// LAN address hints first, registered WAN node second, archive last.
-/// A paired device is never silently replaced by an unrelated online peer.
+/// LAN hints, authenticated paired WAN node, then archive. Archive credentials
+/// are deliberately not an argument, so they can never leak into P2P.
 List<DownloadCandidate> planDownloadRoutes({
   required bool rustAvailable,
   required LanQrPayload? paired,
   required List<PeerStatus> onlinePeers,
-  required String serverUrl,
-  required String serverToken,
 }) {
   final routes = <DownloadCandidate>[];
-  if (rustAvailable) {
-    if (paired != null &&
-        paired.irohNodeId.isNotEmpty &&
-        paired.token.isNotEmpty &&
-        paired.lanAddrs.isNotEmpty) {
+  if (rustAvailable &&
+      paired != null &&
+      paired.version == 2 &&
+      paired.irohNodeId.isNotEmpty &&
+      isValidAccessToken(paired.token)) {
+    if (paired.lanAddrs.isNotEmpty) {
       routes.add(
         DownloadCandidate(
           'LanDirect',
@@ -73,20 +57,15 @@ List<DownloadCandidate> planDownloadRoutes({
         ),
       );
     }
-
-    final peer = selectOnlinePeer(onlinePeers, paired, serverUrl);
+    final peer = selectOnlinePeer(onlinePeers, paired);
     if (peer != null) {
-      final token =
-          paired != null &&
-              paired.irohNodeId == peer.irohNodeId &&
-              paired.token.isNotEmpty
-          ? paired.token
-          : serverToken;
-      if (token.isNotEmpty) {
-        routes.add(
-          DownloadCandidate('WanP2p', nodeId: peer.irohNodeId, token: token),
-        );
-      }
+      routes.add(
+        DownloadCandidate(
+          'WanP2p',
+          nodeId: peer.irohNodeId,
+          token: paired.token,
+        ),
+      );
     }
   }
   routes.add(const DownloadCandidate('ServerArchive'));

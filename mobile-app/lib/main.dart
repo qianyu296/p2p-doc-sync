@@ -1,7 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -56,12 +55,15 @@ class _HomePageState extends State<HomePage> {
   QuotaStatus? _quota;
   List<FileEntry> _cloudFiles = const [];
   List<PeerStatus> _onlinePeers = const [];
-  PeerStatus? get _onlinePc => selectOnlinePeer(
-      _onlinePeers, _pairedPc, _serverUrlController.text);
+  PeerStatus? get _onlinePc => selectOnlinePeer(_onlinePeers, _pairedPc);
   final Set<String> _activeDownloads = {};
   bool _autoCleanup = false;
 
   LanQrPayload? _pairedPc;
+  LanQrPayload? _pendingPair;
+  String? _pendingRequestId;
+  String? _pendingFingerprint;
+  bool _claimingPair = false;
   List<FileEntry> _lanFiles = const [];
 
   @override
@@ -114,11 +116,14 @@ class _HomePageState extends State<HomePage> {
       try {
         final metadata = jsonDecode(savedPair) as Map<String, dynamic>;
         final pair = LanQrPayload.fromJson(metadata);
-        var token = await SecureCredentials.readPeerToken(pair.irohNodeId);
-        if (token == null && isValidAccessToken(pair.token)) {
-          await SecureCredentials.writePeerToken(pair.irohNodeId, pair.token);
-          token = pair.token;
+        if (pair.version != 2) {
+          // v1 carried a long-lived shared token. Do not preserve it as a
+          // trusted-device credential. The owner must explicitly pair again.
+          await prefs.remove('paired_pc');
+          await SecureCredentials.deletePeerToken(pair.irohNodeId);
+          throw const FormatException('旧版配对已失效，请重新扫码');
         }
+        final token = await SecureCredentials.readPeerToken(pair.irohNodeId);
         if (token == null || !isValidAccessToken(token)) {
           await prefs.remove('paired_pc');
         } else {
@@ -133,7 +138,8 @@ class _HomePageState extends State<HomePage> {
       }
     }
 
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {});
     await _refreshCloud();
   }
 
@@ -237,8 +243,6 @@ class _HomePageState extends State<HomePage> {
         rustAvailable: _rustVersion != null,
         paired: _pairedPc,
         onlinePeers: _onlinePeers,
-        serverUrl: api.baseUrl,
-        serverToken: api.authToken,
       );
       destination =
           await createPreviewDestination(await getTemporaryDirectory(), file.fileName);
@@ -291,51 +295,102 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _scanAndPairLan() async {
+    if (_rustVersion == null) {
+      _showSnack('受保护设备身份不可用，不能进行配对');
+      return;
+    }
     final raw = await Navigator.push<String>(
       context,
       MaterialPageRoute(builder: (_) => const QrScanPage()),
     );
-    if (raw == null || raw.isEmpty) return;
-
+    if (raw == null || raw.isEmpty || !mounted) return;
     try {
-      final payload = _rustVersion != null
-          ? RustBridge.parseQr(raw)
-          : LanQrPayload.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+      final payload = RustBridge.parseQr(raw);
+      if (payload.version != 2 || !isValidAccessToken(payload.token) ||
+          payload.irohNodeId.isEmpty || payload.lanAddrs.isEmpty) {
+        throw const FormatException('请使用电脑端新版一次性配对二维码');
+      }
+      // The QR token is an invite, not a credential. The server URL/Token are
+      // independent and must never be overwritten by a QR scan.
+      final response = await RustBridge.requestDevicePairing(
+        nodeId: payload.irohNodeId, lanAddrs: payload.lanAddrs,
+        invite: payload.token, label: 'Android 手机');
+      if (!mounted) return;
+      setState(() {
+        _pendingPair = LanQrPayload.fromJson({...payload.toJson(), 'token': ''});
+        _pendingRequestId = response['request_id'] as String;
+        _pendingFingerprint = response['device_node_id'] as String;
+        _lanError = null;
+      });
+      _showSnack('请在电脑端核对设备指纹并在两分钟内批准只读访问');
+    } catch (e) {
+      _showSnack('可信配对申请失败: $e');
+    }
+  }
 
-      if (!isValidAccessToken(payload.token)) {
-        throw const FormatException('配对凭据不安全，请在电脑端重新配置后扫描');
+  Future<void> _claimPairing() async {
+    final pending = _pendingPair;
+    final request = _pendingRequestId;
+    if (pending == null || request == null || _claimingPair) return;
+    setState(() => _claimingPair = true);
+    try {
+      final response = await RustBridge.claimDevicePairing(
+        nodeId: pending.irohNodeId, lanAddrs: pending.lanAddrs,
+        requestId: request);
+      if (response['status'] == 'waiting') {
+        _showSnack('等待电脑端批准');
+        return;
+      }
+      final token = response['token'];
+      if (response['status'] != 'granted' || token is! String ||
+          !isValidAccessToken(token) ||
+          response['device_node_id'] != _pendingFingerprint) {
+        throw const FormatException('授权响应不匹配');
       }
       final prefs = await SharedPreferences.getInstance();
-      await SecureCredentials.writePeerToken(payload.irohNodeId, payload.token);
+      await SecureCredentials.writePeerToken(pending.irohNodeId, token);
       if (!await prefs.setString('paired_pc',
-          jsonEncode({...payload.toJson(), 'token': ''}))) {
-        throw const FormatException('配对信息保存失败');
+          jsonEncode({...pending.toJson(), 'token': ''}))) {
+        await SecureCredentials.deletePeerToken(pending.irohNodeId);
+        throw const FormatException('配对元数据保存失败，请在电脑端撤销旧申请后重试');
       }
-      if (payload.serverUrl != null && payload.serverUrl!.isNotEmpty) {
-        // A LAN pairing need not have a usable archive URL. Never copy a
-        // clear-text remote address into the authenticated archive client.
-        try {
-          validateArchiveUrl(payload.serverUrl!);
-          if (_serverUrlController.text.trim() != payload.serverUrl) {
-            // Never send a token for the previous archive to a new origin.
-            _tokenController.clear();
-            await prefs.remove('auth_token');
-            _onlinePeers = const [];
-            _cloudFiles = const [];
-            _quota = null;
-          }
-          _serverUrlController.text = payload.serverUrl!;
-          await prefs.setString('server_url', payload.serverUrl!);
-        } on FormatException {
-          _showSnack('配对成功；归档地址请另行填写 HTTPS 地址');
-        }
+      if (!mounted) return;
+      final previous = _pairedPc;
+      setState(() {
+        _pairedPc = LanQrPayload.fromJson({...pending.toJson(), 'token': token});
+        _pendingPair = null;
+        _pendingRequestId = null;
+        _pendingFingerprint = null;
+        _lanFiles = const [];
+      });
+      if (previous != null && previous.irohNodeId != pending.irohNodeId) {
+        await SecureCredentials.deletePeerToken(previous.irohNodeId);
       }
-
-      setState(() => _pairedPc = payload);
-      _showSnack('已配对电脑: ${payload.deviceName}');
+      _showSnack('可信设备配对成功');
       await _refreshLanFiles();
     } catch (e) {
-      _showSnack('配对失败: $e');
+      _showSnack('领取授权失败: $e');
+    } finally {
+      if (mounted) setState(() => _claimingPair = false);
+    }
+  }
+
+  Future<void> _forgetPairing() async {
+    final pc = _pairedPc;
+    if (pc == null) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await SecureCredentials.deletePeerToken(pc.irohNodeId);
+      await prefs.remove('paired_pc');
+      if (!mounted) return;
+      setState(() {
+        _pairedPc = null;
+        _lanFiles = const [];
+        _lanError = null;
+      });
+      _showSnack('本机已解除配对；可在电脑端撤销此设备授权');
+    } catch (_) {
+      _showSnack('解除配对失败');
     }
   }
 
@@ -353,9 +408,12 @@ class _HomePageState extends State<HomePage> {
         token: pc.token,
       );
       files.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
-      setState(() => _lanFiles = files);
+      if (mounted) setState(() => _lanFiles = files);
     } catch (e) {
-      setState(() => _lanError = e.toString());
+      if (mounted) setState(() {
+        _lanFiles = const [];
+        _lanError = e.toString();
+      });
     } finally {
       if (mounted) setState(() => _loadingLan = false);
     }
@@ -408,31 +466,16 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  Future<void> _uploadToPc() async {
-    final pc = _pairedPc;
-    if (pc == null) return;
-    final picked = await FilePicker.platform.pickFiles();
-    if (picked == null || picked.files.single.path == null) return;
-
-    final localPath = picked.files.single.path!;
-    try {
-      _showSnack('正在上传至电脑 MobileUploads/ ...');
-      final saved = await RustBridge.p2pUploadFile(
-        nodeId: pc.irohNodeId,
-        lanAddrs: pc.lanAddrs,
-        token: pc.token,
-        localPath: localPath,
-      );
-      _showSnack('上传成功: $saved');
-      await _refreshLanFiles();
-    } catch (e) {
-      _showSnack('上传失败: $e');
-    }
-  }
-
   void _showSnack(String msg) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  @override
+  void dispose() {
+    _serverUrlController.dispose();
+    _tokenController.dispose();
+    super.dispose();
   }
 
   @override
@@ -591,6 +634,11 @@ class _HomePageState extends State<HomePage> {
                     '局域网地址: ${pc.lanAddrs.join(', ')}\nNodeId: ${pc.irohNodeId.substring(0, pc.irohNodeId.length > 20 ? 20 : pc.irohNodeId.length)}...',
                     style: const TextStyle(fontSize: 12, color: Colors.grey),
                   ),
+                if (_pendingPair != null)
+                  SelectableText('待审批设备指纹：${_pendingFingerprint ?? ""}'),
+                if (pc != null)
+                  const Text('只读授权：文件回传待安全写入能力验证后开放',
+                      style: TextStyle(color: Colors.grey, fontSize: 12)),
                 const SizedBox(height: 12),
                 Wrap(
                   spacing: 8,
@@ -602,10 +650,23 @@ class _HomePageState extends State<HomePage> {
                       onPressed: _scanAndPairLan,
                     ),
                     if (pc != null)
-                      OutlinedButton.icon(
-                        icon: const Icon(Icons.upload_file),
-                        label: const Text('传文件到电脑'),
-                        onPressed: _uploadToPc,
+                      OutlinedButton(
+                        onPressed: _forgetPairing,
+                        child: const Text('解除本机配对'),
+                      ),
+                    if (_pendingPair != null)
+                      FilledButton(
+                        onPressed: _claimingPair ? null : _claimPairing,
+                        child: Text(_claimingPair ? '正在领取...' : '电脑已批准，领取授权'),
+                      ),
+                    if (_pendingPair != null)
+                      OutlinedButton(
+                        onPressed: _claimingPair ? null : () => setState(() {
+                          _pendingPair = null;
+                          _pendingRequestId = null;
+                          _pendingFingerprint = null;
+                        }),
+                        child: const Text('取消申请'),
                       ),
                   ],
                 ),

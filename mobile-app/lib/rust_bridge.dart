@@ -20,24 +20,56 @@ typedef _ParseQrC = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _ParseQrDart = Pointer<Utf8> Function(Pointer<Utf8>);
 
 typedef _SelectRouteC = Pointer<Utf8> Function(
-    Bool, Bool, Pointer<Utf8>, Pointer<Utf8>);
+  Bool,
+  Bool,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+);
 typedef _SelectRouteDart = Pointer<Utf8> Function(
-    bool, bool, Pointer<Utf8>, Pointer<Utf8>);
+  bool,
+  bool,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+);
 
 typedef _ListFilesC = Pointer<Utf8> Function(
-    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+);
 typedef _ListFilesDart = Pointer<Utf8> Function(
-    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+);
 
-typedef _DownloadFileC = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>,
-    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
-typedef _DownloadFileDart = Pointer<Utf8> Function(Pointer<Utf8>,
-    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+typedef _DownloadFileC = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+);
+typedef _DownloadFileDart = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+);
 
 typedef _UploadFileC = Pointer<Utf8> Function(
-    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+);
 typedef _UploadFileDart = Pointer<Utf8> Function(
-    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+);
 
 DynamicLibrary _openLibrary() {
   if (Platform.isAndroid) {
@@ -49,10 +81,10 @@ DynamicLibrary _openLibrary() {
   return DynamicLibrary.process();
 }
 
-Map<String, dynamic> _decodeAndFree(
-    DynamicLibrary lib, Pointer<Utf8> ptr) {
+Map<String, dynamic> _decodeAndFree(DynamicLibrary lib, Pointer<Utf8> ptr) {
   final freeFn = lib.lookupFunction<_FreeStringC, _FreeStringDart>(
-      'mobile_core_free_string');
+    'mobile_core_free_string',
+  );
   try {
     final raw = ptr.toDartString();
     return jsonDecode(raw) as Map<String, dynamic>;
@@ -72,7 +104,8 @@ class RustBridge {
     }
     final lib = _openLibrary();
     final fn = lib.lookupFunction<_SetNodeKeyC, _SetNodeKeyDart>(
-        'mobile_core_set_node_key');
+      'mobile_core_set_node_key',
+    );
     final buffer = calloc<Uint8>(32);
     try {
       buffer.asTypedList(32).setAll(0, key);
@@ -90,7 +123,8 @@ class RustBridge {
     try {
       final lib = _openLibrary();
       final fn = lib.lookupFunction<_VersionC, _VersionDart>(
-          'mobile_core_version');
+        'mobile_core_version',
+      );
       final res = _decodeAndFree(lib, fn());
       if (res['ok'] == true && res['data'] is Map) {
         final d = res['data'] as Map<String, dynamic>;
@@ -105,7 +139,8 @@ class RustBridge {
   static LanQrPayload parseQr(String rawJson) {
     final lib = _openLibrary();
     final fn = lib.lookupFunction<_ParseQrC, _ParseQrDart>(
-        'mobile_core_parse_qr');
+      'mobile_core_parse_qr',
+    );
     final ptr = rawJson.toNativeUtf8();
     try {
       final res = _decodeAndFree(lib, fn(ptr));
@@ -126,7 +161,8 @@ class RustBridge {
   }) {
     final lib = _openLibrary();
     final fn = lib.lookupFunction<_SelectRouteC, _SelectRouteDart>(
-        'mobile_core_select_route');
+      'mobile_core_select_route',
+    );
     final devPtr = deviceId.toNativeUtf8();
     final nidPtr = nodeId.toNativeUtf8();
     try {
@@ -141,6 +177,58 @@ class RustBridge {
     }
   }
 
+  static Future<Map<String, dynamic>> requestDevicePairing({
+    required String nodeId,
+    required List<String> lanAddrs,
+    required String invite,
+    required String label,
+  }) {
+    final addrs = jsonEncode(lanAddrs);
+    return Isolate.run(() {
+      final lib = _openLibrary();
+      final fn = lib.lookupFunction<_UploadFileC, _UploadFileDart>(
+        'mobile_core_request_device_pairing',
+      );
+      final n = nodeId.toNativeUtf8(), a = addrs.toNativeUtf8();
+      final i = invite.toNativeUtf8(), l = label.toNativeUtf8();
+      try {
+        final res = _decodeAndFree(lib, fn(n, a, i, l));
+        if (res['ok'] == true) return res['data'] as Map<String, dynamic>;
+        throw Exception(res['error'] ?? '可信配对申请失败');
+      } finally {
+        calloc.free(n);
+        calloc.free(a);
+        calloc.free(i);
+        calloc.free(l);
+      }
+    });
+  }
+
+  static Future<Map<String, dynamic>> claimDevicePairing({
+    required String nodeId,
+    required List<String> lanAddrs,
+    required String requestId,
+  }) {
+    final addrs = jsonEncode(lanAddrs);
+    return Isolate.run(() {
+      final lib = _openLibrary();
+      final fn = lib.lookupFunction<_ListFilesC, _ListFilesDart>(
+        'mobile_core_claim_device_pairing',
+      );
+      final n = nodeId.toNativeUtf8(), a = addrs.toNativeUtf8();
+      final r = requestId.toNativeUtf8();
+      try {
+        final res = _decodeAndFree(lib, fn(n, a, r));
+        if (res['ok'] == true) return res['data'] as Map<String, dynamic>;
+        throw Exception(res['error'] ?? '领取授权失败');
+      } finally {
+        calloc.free(n);
+        calloc.free(a);
+        calloc.free(r);
+      }
+    });
+  }
+
   static Future<List<FileEntry>> p2pListFiles({
     required String nodeId,
     required List<String> lanAddrs,
@@ -150,7 +238,8 @@ class RustBridge {
     return Isolate.run(() {
       final lib = _openLibrary();
       final fn = lib.lookupFunction<_ListFilesC, _ListFilesDart>(
-          'mobile_core_p2p_list_files');
+        'mobile_core_p2p_list_files',
+      );
       final nidPtr = nodeId.toNativeUtf8();
       final addrsPtr = addrsJson.toNativeUtf8();
       final tokPtr = token.toNativeUtf8();
@@ -182,7 +271,8 @@ class RustBridge {
     return Isolate.run(() {
       final lib = _openLibrary();
       final fn = lib.lookupFunction<_DownloadFileC, _DownloadFileDart>(
-          'mobile_core_p2p_download_file');
+        'mobile_core_p2p_download_file',
+      );
       final nidPtr = nodeId.toNativeUtf8();
       final addrsPtr = addrsJson.toNativeUtf8();
       final tokPtr = token.toNativeUtf8();
@@ -190,7 +280,9 @@ class RustBridge {
       final destPtr = destPath.toNativeUtf8();
       try {
         final res = _decodeAndFree(
-            lib, fn(nidPtr, addrsPtr, tokPtr, relPtr, destPtr));
+          lib,
+          fn(nidPtr, addrsPtr, tokPtr, relPtr, destPtr),
+        );
         if (res['ok'] == true) {
           final data = res['data'] as Map<String, dynamic>;
           return (data['size_bytes'] as num).toInt();
@@ -216,7 +308,8 @@ class RustBridge {
     return Isolate.run(() {
       final lib = _openLibrary();
       final fn = lib.lookupFunction<_UploadFileC, _UploadFileDart>(
-          'mobile_core_p2p_upload_file');
+        'mobile_core_p2p_upload_file',
+      );
       final nidPtr = nodeId.toNativeUtf8();
       final addrsPtr = addrsJson.toNativeUtf8();
       final tokPtr = token.toNativeUtf8();

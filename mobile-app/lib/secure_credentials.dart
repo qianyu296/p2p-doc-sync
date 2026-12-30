@@ -84,6 +84,9 @@ class SecureCredentials {
   static Future<String?> readPeerToken(String nodeId) =>
       _storage.read(key: _peerKey(nodeId));
 
+  static Future<void> deletePeerToken(String nodeId) =>
+      _storage.delete(key: _peerKey(nodeId));
+
   static Future<void> writePeerToken(String nodeId, String token) async {
     if (!isValidAccessToken(token)) throw const FormatException('配对凭据无效');
     await _storage.write(key: _peerKey(nodeId), value: token);
