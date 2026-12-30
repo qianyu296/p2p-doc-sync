@@ -66,6 +66,22 @@ class FakeArchive extends ArchiveApiClient {
 
 void main() {
   test(
+    'real path observation labels direct, relay, mixed and unknown distinctly',
+    () {
+      expect(const P2pPathObservation(observedDirect: true).label, '直接 P2P');
+      expect(const P2pPathObservation(observedRelay: true).label, '自建中继 P2P');
+      expect(
+        const P2pPathObservation(
+          observedDirect: true,
+          observedRelay: true,
+        ).label,
+        contains('切换'),
+      );
+      expect(const P2pPathObservation().label, contains('未确认'));
+    },
+  );
+
+  test(
     'legacy online heartbeat without transport hints cannot become a WAN route',
     () {
       final legacy = PeerStatus(
@@ -150,11 +166,21 @@ void main() {
                 throw StateError('LAN disconnected');
               }
               await f.writeAsString('from WAN');
-              return await f.length();
+              return P2pTransferReceipt(
+                sizeBytes: await f.length(),
+                transport: const P2pPathObservation(
+                  first: "private_relay",
+                  last: "private_relay",
+                  observedRelay: true,
+                  samples: 4,
+                ),
+              );
             },
       );
       expect(attempts, ['LanDirect', 'WanP2p']);
-      expect(route, 'WanP2p');
+      expect(route.route, 'WanP2p');
+      expect(route.displayLabel, '自建中继 P2P');
+      expect(route.failedRoutes, ['LanDirect']);
       expect(await dest.readAsString(), 'from WAN');
       expect(archive.calls, 0);
     },
@@ -185,10 +211,13 @@ void main() {
             final partial = File(destPath);
             expect(await partial.exists(), isFalse);
             await partial.writeAsString('short');
-            return 100; // wrong byte count must not be treated as success
+            return const P2pTransferReceipt(
+              sizeBytes: 100,
+            ); // wrong byte count must not be treated as success
           },
     );
-    expect(route, 'ServerArchive');
+    expect(route.route, 'ServerArchive');
+    expect(route.displayLabel, '服务器 10GB 存档');
     expect(attempts, ['LanDirect', 'WanP2p', 'ServerArchive']);
     expect(await dest.readAsString(), 'from archive');
   });
