@@ -83,6 +83,27 @@ void main() {
     );
   });
 
+  test('P2P resumed bytes must be a bounded part of the full file', () {
+    expect(
+      P2pTransferReceipt.fromJson({
+        'size_bytes': 100,
+        'resumed_bytes': 60,
+        'sha256': paired.token,
+      }).resumedBytes,
+      60,
+    );
+    for (final value in [-1, 101, 1.5]) {
+      expect(
+        () => P2pTransferReceipt.fromJson({
+          'size_bytes': 100,
+          'resumed_bytes': value,
+          'sha256': paired.token,
+        }),
+        throwsFormatException,
+      );
+    }
+  });
+
   test(
     'real path observation labels direct, relay, mixed and unknown distinctly',
     () {
