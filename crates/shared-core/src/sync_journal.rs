@@ -73,6 +73,7 @@ enum TaskState {
     Pending { failures: u32, due_ms: u64 },
     Complete { sha256: String },
     Conflict,
+    Deferred { sha256: String },
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -98,6 +99,12 @@ pub struct QueueSummary {
     pub retrying: usize,
     pub completed: usize,
     pub conflicts: usize,
+    pub deferred: usize,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct ConflictInfo {
+    pub relative_path: String,
+    pub action_id: String,
 }
 #[derive(Debug, Clone)]
 pub struct PendingTask {
@@ -168,7 +175,7 @@ fn validate(data: &JournalData, scope: &JournalScope) -> Result<()> {
         {
             bail!("invalid remote baseline digest");
         }
-        if let TaskState::Complete { sha256 } = &entry.status {
+        if let TaskState::Complete { sha256 } | TaskState::Deferred { sha256 } = &entry.status {
             if !is_valid_sha256(sha256) {
                 bail!("invalid confirmed digest");
             }
@@ -237,6 +244,18 @@ impl SyncJournal {
         }
         match &entry.status {
             TaskState::Complete { sha256 } => Some(sha256),
+            _ => None,
+        }
+    }
+
+    /// Local baseline for checking a deferred revision, never a remote confirmation.
+    pub fn deferred_digest(&self, path: &str, stamp: FileStamp) -> Option<&str> {
+        let entry = self.data.entries.get(path)?;
+        if entry.stamp != stamp {
+            return None;
+        }
+        match &entry.status {
+            TaskState::Deferred { sha256 } => Some(sha256),
             _ => None,
         }
     }
@@ -425,7 +444,7 @@ impl SyncJournal {
                         due_ms: now,
                     }
                 }
-                TaskState::Complete { .. } => {}
+                TaskState::Complete { .. } | TaskState::Deferred { .. } => {}
             }
         }
         self.commit(next)
@@ -457,6 +476,53 @@ impl SyncJournal {
             .map(|(_, task)| task)
     }
 
+    fn conflict_action_id(&self, path: &str, entry: &Entry) -> Result<String> {
+        // Bind the action to the exact scope, relative path and journal revision.
+        let encoded = serde_json::to_vec(&(&self.data.scope, path, entry))?;
+        Ok(sha256_hex(&Sha256::digest(encoded).into()))
+    }
+    pub fn conflicts(&self, limit: usize) -> Vec<ConflictInfo> {
+        self.data
+            .entries
+            .iter()
+            .filter(|(_, e)| matches!(e.status, TaskState::Conflict))
+            .take(limit)
+            .filter_map(|(path, e)| {
+                Some(ConflictInfo {
+                    relative_path: path.clone(),
+                    action_id: self.conflict_action_id(path, e).ok()?,
+                })
+            })
+            .collect()
+    }
+    pub fn conflict_stamp(&self, path: &str, action_id: &str) -> Option<FileStamp> {
+        let e = self.data.entries.get(path)?;
+        (matches!(e.status, TaskState::Conflict)
+            && self.conflict_action_id(path, e).ok()?.as_str() == action_id)
+            .then_some(e.stamp)
+    }
+    /// Respect a deliberate decision not to upload this revision; neither local
+    /// nor remote bytes are modified. Never record a new remote baseline.
+    pub fn defer_conflict(
+        &mut self,
+        path: &str,
+        action_id: &str,
+        local_sha256: String,
+    ) -> Result<bool> {
+        if !is_valid_sha256(&local_sha256) {
+            bail!("invalid deferred digest");
+        }
+        if self.conflict_stamp(path, action_id).is_none() {
+            return Ok(false);
+        }
+        let mut next = self.data.clone();
+        next.entries.get_mut(path).unwrap().status = TaskState::Deferred {
+            sha256: local_sha256,
+        };
+        self.commit(next)?;
+        Ok(true)
+    }
+
     pub fn conflict_paths(&self, limit: usize) -> Vec<String> {
         self.data
             .entries
@@ -479,6 +545,7 @@ impl SyncJournal {
                 }
                 TaskState::Complete { .. } => summary.completed += 1,
                 TaskState::Conflict => summary.conflicts += 1,
+                TaskState::Deferred { .. } => summary.deferred += 1,
             }
         }
         summary
@@ -575,6 +642,41 @@ mod tests {
             .unwrap();
         assert_eq!(j.last_confirmed_digest("doc"), Some(newer.as_str()));
         assert_eq!(j.summary().pending, 1);
+    }
+
+    #[test]
+    fn deferring_conflict_is_durable_and_never_confirms_remote() {
+        let temp = tempfile::tempdir().unwrap();
+        let scope = scope("https://a.test");
+        let mut j = SyncJournal::open(temp.path(), scope.clone(), 0).unwrap();
+        j.observe_edits(vec![("doc".into(), stamp(1))], 0).unwrap();
+        let task = j.next_due(800).unwrap();
+        j.complete(&task, DIGEST.into()).unwrap();
+        j.observe_edits(vec![("doc".into(), stamp(2))], 1000)
+            .unwrap();
+        let task = j.next_due(1800).unwrap();
+        j.mark_conflict(&task).unwrap();
+        let action = j.conflicts(1).pop().unwrap();
+        assert!(!j.defer_conflict("doc", "wrong", "b".repeat(64)).unwrap());
+        assert!(j
+            .defer_conflict("doc", &action.action_id, "b".repeat(64))
+            .unwrap());
+        assert_eq!(j.summary().deferred, 1);
+        assert_eq!(j.summary().completed, 0);
+        assert_eq!(j.last_confirmed_digest("doc"), Some(DIGEST));
+        drop(j);
+        let mut j = SyncJournal::open(temp.path(), scope, 2000).unwrap();
+        j.retry_pending_now(2000).unwrap();
+        assert!(j.next_due(u64::MAX).is_none());
+        assert_eq!(
+            j.deferred_digest("doc", stamp(2)),
+            Some("b".repeat(64).as_str())
+        );
+        j.observe_edits(vec![("doc".into(), stamp(3))], 2001)
+            .unwrap();
+        assert!(j.conflict_stamp("doc", &action.action_id).is_none());
+        assert_eq!(j.last_confirmed_digest("doc"), Some(DIGEST));
+        assert!(j.next_due(3000).is_some());
     }
 
     #[test]
