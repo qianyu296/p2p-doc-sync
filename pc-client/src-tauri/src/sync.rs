@@ -21,7 +21,10 @@ struct PendingUpload {
 
 impl PendingUpload {
     fn new(now: Instant) -> Self {
-        Self { due: now + DEBOUNCE_WINDOW, failures: 0 }
+        Self {
+            due: now + DEBOUNCE_WINDOW,
+            failures: 0,
+        }
     }
 
     fn retry(&mut self, now: Instant, minimum_delay: Duration) -> Duration {
@@ -109,14 +112,14 @@ impl SyncManager {
                             let Some(item) = pending.remove(&abs_path) else {
                                 continue;
                             };
-                            let (canon, rel_path) = {
+                            let (opened, rel_path) = {
                                 let guard = sandbox_worker.read().await;
-                                let Some(sb) = guard.as_ref() else {
-                                    continue;
-                                };
-                                let canon = match std::fs::canonicalize(&abs_path) {
-                                    Ok(path) => path,
-                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                                let Some(sb) = guard.as_ref() else { continue };
+                                let Some(relative) = relative_watch_path(sb.root(), &abs_path) else { continue };
+                                match sb.open_read(&relative) {
+                                    Ok(file) => (file, relative),
+                                    Err(shared_core::SandboxError::PathEscape(_) | shared_core::SandboxError::InvalidRoot(_)) => continue,
+                                    Err(shared_core::SandboxError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
                                     Err(e) => {
                                         let failure = UploadFailure {
                                             state: "error",
@@ -126,19 +129,11 @@ impl SyncManager {
                                         queue_retry(&app_worker, &mut pending, abs_path, item, failure);
                                         continue;
                                     }
-                                };
-                                if !canon.starts_with(sb.root()) || !canon.is_file() {
-                                    continue;
                                 }
-                                let Ok(rel) = canon.strip_prefix(sb.root()) else {
-                                    continue;
-                                };
-                                let relative = rel.to_string_lossy().replace('\\', "/");
-                                (canon, relative)
                             };
                             let cfg = config_worker.read().await.clone();
                             if let Err(failure) =
-                                upload_single_file(&app_worker, &client, &cfg, &canon, &rel_path).await
+                                upload_single_file(&app_worker, &client, &cfg, opened, &rel_path).await
                             {
                                 queue_retry(&app_worker, &mut pending, abs_path, item, failure);
                             }
@@ -162,10 +157,15 @@ impl SyncManager {
             loop {
                 ticker.tick().await;
                 let cfg = config_hb.read().await.clone();
-                if crate::config::validate_archive_settings(&cfg.server_url, &cfg.auth_token).is_err() {
+                if crate::config::validate_archive_settings(&cfg.server_url, &cfg.auth_token)
+                    .is_err()
+                {
                     continue;
                 }
-                let url = format!("{}/api/peers/heartbeat", cfg.server_url.trim_end_matches('/'));
+                let url = format!(
+                    "{}/api/peers/heartbeat",
+                    cfg.server_url.trim_end_matches('/')
+                );
                 let body = serde_json::json!({
                     "device_id": cfg.device_id,
                     "iroh_node_id": iroh_node_id,
@@ -204,16 +204,9 @@ impl SyncManager {
     }
 
     pub fn enqueue_existing_files(&self, root: &Path) {
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.is_file() {
+        if let Ok(sb) = SharedSandbox::new(root) {
+            if let Ok(files) = sb.walk_files(10_000) {
+                for path in files {
                     let _ = self.tx.send(path);
                 }
             }
@@ -225,6 +218,32 @@ impl SyncManager {
         *p = !*p;
         *p
     }
+}
+
+/// Keep the original component names, not the canonicalized target of a link.
+/// On Windows notify can report a non-verbatim spelling of the verbatim root.
+fn relative_watch_path(root: &Path, path: &Path) -> Option<String> {
+    if let Ok(relative) = path.strip_prefix(root) {
+        return Some(relative.to_str()?.replace('\\', "/"));
+    }
+    #[cfg(windows)]
+    {
+        let root = root.to_str()?;
+        let plain = root.strip_prefix(r"\\?\")?;
+        let normalized = if let Some(unc) = plain.strip_prefix(r"UNC\") {
+            format!(r"\\{unc}")
+        } else {
+            plain.to_owned()
+        };
+        return Some(
+            path.strip_prefix(&normalized)
+                .ok()?
+                .to_str()?
+                .replace('\\', "/"),
+        );
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 fn should_ignore_file(path: &Path) -> bool {
@@ -250,7 +269,10 @@ fn queue_retry(
     pending.insert(path, item);
     let message = format!(
         "{}；已保留到待同步队列（{} 个文件），{} 秒后重试（第 {} 次失败）",
-        failure.message, pending.len(), delay.as_secs(), attempt
+        failure.message,
+        pending.len(),
+        delay.as_secs(),
+        attempt
     );
     warn!("{message}");
     let _ = app.emit(
@@ -267,20 +289,17 @@ async fn upload_single_file(
     app: &AppHandle,
     client: &reqwest::Client,
     cfg: &PcConfig,
-    abs_path: &Path,
+    opened: std::fs::File,
     rel_path: &str,
 ) -> Result<(), UploadFailure> {
-    crate::config::validate_archive_settings(&cfg.server_url, &cfg.auth_token)
-        .map_err(|message| UploadFailure {
+    crate::config::validate_archive_settings(&cfg.server_url, &cfg.auth_token).map_err(
+        |message| UploadFailure {
             state: "error",
             message,
             minimum_delay: MAX_RETRY_DELAY,
-        })?;
-    let file = tokio::fs::File::open(abs_path).await.map_err(|e| UploadFailure {
-        state: "error",
-        message: format!("打开文件失败 ({rel_path}): {e}"),
-        minimum_delay: Duration::ZERO,
-    })?;
+        },
+    )?;
+    let file = tokio::fs::File::from_std(opened);
     let content_len = file.metadata().await.ok().map(|m| m.len());
 
     let url = format!("{}/api/files/upload", cfg.server_url.trim_end_matches('/'));
@@ -326,9 +345,8 @@ async fn upload_single_file(
             let status = r.status();
             // Rejected requests may need configuration changes; avoid a tight
             // retry loop while still retaining the file for eventual recovery.
-            let slow_retry = status.is_client_error()
-                && status.as_u16() != 408
-                && status.as_u16() != 429;
+            let slow_retry =
+                status.is_client_error() && status.as_u16() != 408 && status.as_u16() != 429;
             Err(UploadFailure {
                 state: "error",
                 message: format!("同步失败 ({rel_path}): HTTP {status}"),
