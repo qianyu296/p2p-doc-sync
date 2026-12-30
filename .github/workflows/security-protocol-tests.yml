@@ -1,0 +1,24 @@
+name: Security Protocol Tests
+
+on:
+  push:
+    branches: [ feat/m1-security-bootstrap ]
+    paths: [ '.github/workflows/security-protocol-tests.yml' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  trusted-protocol:
+    name: Pairing, authorization, persistence and loopback QUIC
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Targeted shared core and server unit tests
+        run: cargo test --locked -p shared-core -p archive-server
+      - name: Real isolated P2P loopback transport test
+        run: cargo test --locked -p shared-core trusted_p2p::tests::real_local_quic_pair_read_and_revoke -- --ignored --nocapture
