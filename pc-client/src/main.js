@@ -130,7 +130,8 @@ async function init() {
   try {
     const cfg = await invoke("get_config");
     serverUrlInput.value = cfg.server_url || "";
-    authTokenInput.value = cfg.auth_token || "";
+    authTokenInput.value = "";
+    authTokenInput.placeholder = cfg.has_archive_token ? "管理员 Token 已安全保存（同地址可留空）" : "管理员 Token（不要发给手机）";
     sharedDirInput.value = cfg.shared_dir || "";
     autostartToggle.checked = !!cfg.autostart_enabled;
     if (cfg.shared_dir) {
@@ -158,6 +159,9 @@ async function init() {
   }
 }
 
+// Never keep typed credentials when the endpoint is edited.
+serverUrlInput.addEventListener("input", () => { authTokenInput.value = ""; });
+
 document.getElementById("saveServerBtn").addEventListener("click", async () => {
   if (!invoke) return;
   try {
@@ -165,8 +169,10 @@ document.getElementById("saveServerBtn").addEventListener("click", async () => {
       serverUrl: serverUrlInput.value.trim(),
       authToken: authTokenInput.value.trim(),
     });
+    authTokenInput.value = "";
+    authTokenInput.placeholder = "管理员 Token 已安全保存（同地址可留空）";
     resetArchiveDevices();
-    syncLog.textContent = "服务器配置已保存";
+    syncLog.textContent = "服务器配置已安全保存";
     await refreshServerState();
   } catch (err) {
     syncLog.textContent = `保存失败: ${err}`;
