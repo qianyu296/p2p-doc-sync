@@ -65,6 +65,22 @@ class FakeArchive extends ArchiveApiClient {
 }
 
 void main() {
+  test('new native P2P receipt must include a valid SHA-256 proof', () {
+    expect(
+      () => P2pTransferReceipt.fromJson({'size_bytes': 0}),
+      throwsFormatException,
+    );
+    expect(
+      () => P2pTransferReceipt.fromJson({'size_bytes': 0, 'sha256': 'wrong'}),
+      throwsFormatException,
+    );
+    expect(
+      P2pTransferReceipt.fromJson({'size_bytes': 0, 'sha256': paired.token})
+          .sha256,
+      paired.token,
+    );
+  });
+
   test(
     'real path observation labels direct, relay, mixed and unknown distinctly',
     () {
@@ -168,6 +184,7 @@ void main() {
               await f.writeAsString('from WAN');
               return P2pTransferReceipt(
                 sizeBytes: await f.length(),
+                sha256: paired.token,
                 transport: const P2pPathObservation(
                   first: "private_relay",
                   last: "private_relay",
@@ -211,8 +228,9 @@ void main() {
             final partial = File(destPath);
             expect(await partial.exists(), isFalse);
             await partial.writeAsString('short');
-            return const P2pTransferReceipt(
+            return P2pTransferReceipt(
               sizeBytes: 100,
+              sha256: paired.token,
             ); // wrong byte count must not be treated as success
           },
     );
