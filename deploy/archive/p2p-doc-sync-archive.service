@@ -1,0 +1,32 @@
+[Unit]
+Description=P2P Doc Sync archive compiled from pinned local source
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=p2p-archive
+Group=p2p-archive
+WorkingDirectory=/opt/p2p-doc-sync/current
+EnvironmentFile=/etc/p2p-doc-sync/archive.env
+ExecStart=/opt/p2p-doc-sync/current/deploy/archive/run-source.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=60
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/p2p-doc-sync
+
+[Install]
+WantedBy=multi-user.target
