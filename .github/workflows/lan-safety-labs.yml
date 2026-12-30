@@ -1,0 +1,25 @@
+name: Isolated LAN safety experiments (no app package)
+on:
+  push:
+    branches: [ 'feat/lan-safety-labs' ]
+    paths:
+      - 'scripts/windows_receive_lab/**'
+      - 'experiments/win-mdns-native-prototype/**'
+      - '.github/workflows/lan-safety-labs.yml'
+permissions:
+  contents: read
+concurrency:
+  group: lan-safety-labs-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-windows:
+    name: Actual Windows NTFS and DNS-SD allocation-only tests
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test isolated Windows NTFS handle boundaries
+        run: cargo test --locked --manifest-path scripts/windows_receive_lab/Cargo.toml -- --nocapture --test-threads=1
+      - name: Test dormant Windows DNS-SD lifetime and allocation
+        run: cargo test --locked --manifest-path experiments/win-mdns-native-prototype/Cargo.toml -- --nocapture --test-threads=1
