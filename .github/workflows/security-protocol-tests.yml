@@ -2,9 +2,16 @@ name: Security Protocol Tests
 
 on:
   push:
-    branches: [ feat/m1-security-bootstrap ]
-    paths: [ '.github/workflows/security-protocol-tests.yml' ]
+    branches: [ main, master, 'feat/**', 'fix/**' ]
+    paths: ['crates/**', 'Cargo.toml', 'Cargo.lock', 'relay_config_check.py', 'relay.example.toml', '.github/workflows/security-protocol-tests.yml']
+  pull_request:
+    branches: [ main, master ]
+    paths: ['crates/**', 'Cargo.toml', 'Cargo.lock', 'relay_config_check.py', 'relay.example.toml', '.github/workflows/security-protocol-tests.yml']
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -17,7 +24,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Clippy on shared core, archive and mobile FFI
+        run: cargo clippy --locked -p shared-core -p archive-server -p mobile-core --all-targets -- -D warnings
       - name: Targeted core, server and durable synchronization journal tests
         run: cargo test --locked -p shared-core -p archive-server -p mobile-core
       - name: Real isolated P2P loopback direct-path observation test

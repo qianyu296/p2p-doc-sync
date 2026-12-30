@@ -131,8 +131,26 @@ jobs:
                   perms.append(f'    {tag}')
           if perms:
               txt = txt.replace("<application", "\n".join(perms) + "\n    <application", 1)
-          if 'usesCleartextTraffic' not in txt:
-              txt = txt.replace("<application", '<application\n        android:usesCleartextTraffic="true"', 1)
+          # Fail closed for all remote HTTP; permit only loopback debugging.
+          for attribute, value in (
+              ("usesCleartextTraffic", "false"),
+              ("networkSecurityConfig", "@xml/p2p_network_security_config"),
+          ):
+              if f"android:{attribute}=" in txt:
+                  txt = re.sub(rf'android:{attribute}="[^"]*"', f'android:{attribute}="{value}"', txt)
+              else:
+                  txt = txt.replace("<application", f'<application\n        android:{attribute}="{value}"', 1)
+          xml_dir = pathlib.Path("android/app/src/main/res/xml")
+          xml_dir.mkdir(parents=True, exist_ok=True)
+          (xml_dir / "p2p_network_security_config.xml").write_text(
+              """<?xml version="1.0" encoding="utf-8"?>
+          <network-security-config>
+              <base-config cleartextTrafficPermitted="false"/>
+              <domain-config cleartextTrafficPermitted="true">
+                  <domain includeSubdomains="false">127.0.0.1</domain>
+              </domain-config>
+          </network-security-config>
+          """, encoding="utf-8")
           # The KeyStore-wrapped identity must not be copied to another device.
           if 'android:allowBackup=' not in txt:
               txt = txt.replace("<application", '<application\n        android:allowBackup="false"', 1)
@@ -163,7 +181,8 @@ jobs:
         working-directory: mobile-app
         run: |
           flutter pub get
-          flutter analyze lib --no-fatal-infos --no-fatal-warnings
+          flutter analyze lib --no-fatal-infos
+          flutter test test/download_service_test.dart test/archive_security_test.dart test/identity_vault_test.dart test/secure_credentials_test.dart
           flutter build apk --release --split-per-abi --target-platform android-arm64,android-x64
 
       - name: Verify split APKs

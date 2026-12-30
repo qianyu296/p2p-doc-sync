@@ -2,9 +2,16 @@ name: Security Platform Tests
 
 on:
   push:
-    branches: [ feat/m1-security-bootstrap ]
-    paths: [ '.github/workflows/security-platform-tests.yml' ]
+    branches: [ main, master, 'feat/**', 'fix/**' ]
+    paths: ['crates/**', 'pc-client/**', 'mobile-app/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/security-platform-tests.yml', '.github/workflows/ci-build.yml']
+  pull_request:
+    branches: [ main, master ]
+    paths: ['crates/**', 'pc-client/**', 'mobile-app/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/security-platform-tests.yml', '.github/workflows/ci-build.yml']
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -90,6 +97,7 @@ jobs:
           serde_json = "=1.0.157"
           sha2 = "0.10"
           tokio = { version = "1", features = ["full"] }
+          windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
           '@ | Set-Content (Join-Path $dir "Cargo.toml")
           cargo test --manifest-path (Join-Path $dir "Cargo.toml")
 
@@ -111,7 +119,7 @@ jobs:
         run: flutter pub get
       - name: Analyze application library
         working-directory: mobile-app
-        run: flutter analyze lib --no-fatal-infos --no-fatal-warnings
+        run: flutter analyze lib --no-fatal-infos
       - name: Run targeted Flutter security and download tests
         working-directory: mobile-app
         run: flutter test test/download_service_test.dart test/archive_security_test.dart test/identity_vault_test.dart test/secure_credentials_test.dart
