@@ -11,18 +11,26 @@ permissions:
 
 jobs:
   windows-dpapi:
-    name: Windows protected identity runtime tests (no desktop package)
+    name: Windows protected identity and archive credential runtime tests (no desktop package)
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run the exact desktop identity module in an isolated crate
+      - name: Run the exact desktop identity, config and credential policy modules
         shell: pwsh
         run: |
           $dir = Join-Path $env:RUNNER_TEMP "identity-dpapi-tests"
           New-Item -ItemType Directory -Path (Join-Path $dir "src") -Force | Out-Null
-          Copy-Item "pc-client/src-tauri/src/identity.rs" (Join-Path $dir "src/lib.rs")
+          Copy-Item "pc-client/src-tauri/src/identity.rs" (Join-Path $dir "src/identity.rs")
+          Copy-Item "pc-client/src-tauri/src/config.rs" (Join-Path $dir "src/config.rs")
+          Copy-Item "crates/shared-core/src/protocol.rs" (Join-Path $dir "src/protocol.rs")
+          @'
+          extern crate self as shared_core;
+          pub mod protocol;
+          pub mod config;
+          pub mod identity;
+          '@ | Set-Content (Join-Path $dir "src/lib.rs")
           @'
           [package]
           name = "desktop-identity-tests"
@@ -32,6 +40,11 @@ jobs:
           anyhow = "=1.0.105"
           rand = "=0.8.8"
           tempfile = "=3.27.0"
+          serde = { version = "=1.0.230", features = ["derive"] }
+          serde_json = "=1.0.157"
+          chrono = { version = "=0.4.46", default-features = false, features = ["serde", "std"] }
+          tracing = "0.1"
+          reqwest = { version = "=0.12.28", default-features = false, features = ["json", "stream"] }
           windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
           '@ | Set-Content (Join-Path $dir "Cargo.toml")
           cargo test --manifest-path (Join-Path $dir "Cargo.toml")
@@ -58,7 +71,7 @@ jobs:
         run: cargo check --locked -p pc-client
 
   mobile-analysis:
-    name: Flutter analysis, archive device permissions and secure-storage mocks (no APK build)
+    name: Flutter analysis, secure URI-bound credentials and device permissions (no APK build)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
