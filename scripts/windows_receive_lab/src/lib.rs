@@ -743,6 +743,20 @@ fn native_failure(error: &LabError) {
 #[test]
 fn exact_body_unicode_no_clobber_empty_and_target_hardlink() {
     let f = Fixture::new();
+    // Trusted fixture setup only, before opening the restrictive directory
+    // chain. Creating a NEW hard link requires destination-directory write
+    // access, so doing this after the deny-share-write guard correctly fails.
+    // Test the intended adversarial case: an existing hardlink target before
+    // receive. All receive/rename/cleanup operations retain the same guard.
+    let original = f.outside.join("original");
+    let hard = f.dir().join("hard");
+    fs::write(&original, b"outside").unwrap();
+    fs::hard_link(&original, &hard).unwrap();
+    let original_info = info(&File::open(&original).unwrap()).unwrap();
+    let hard_info = info(&File::open(&hard).unwrap()).unwrap();
+    assert_eq!(id(&original_info), id(&hard_info));
+    assert_eq!(original_info.nNumberOfLinks, 2);
+    assert_eq!(hard_info.nNumberOfLinks, 2);
     let chain = f.chain();
     let gate = Gate::new();
     let gen = gate.capture().unwrap();
@@ -763,8 +777,6 @@ fn exact_body_unicode_no_clobber_empty_and_target_hardlink() {
     ));
     stage.discard().unwrap();
     assert_eq!(fs::read(f.dir().join("汉字 📚.txt")).unwrap(), b"abc");
-    fs::write(f.outside.join("original"), b"outside").unwrap();
-    fs::hard_link(f.outside.join("original"), f.dir().join("hard")).unwrap();
     let mut stage = Stage::new(&chain).unwrap();
     stage
         .write_body(&chain, Cursor::new(b""), 0, sha(b""))
@@ -774,7 +786,14 @@ fn exact_body_unicode_no_clobber_empty_and_target_hardlink() {
         Err(LabError::Conflict)
     ));
     stage.discard().unwrap();
-    assert_eq!(fs::read(f.outside.join("original")).unwrap(), b"outside");
+    assert_eq!(fs::read(&original).unwrap(), b"outside");
+    assert_eq!(fs::read(&hard).unwrap(), b"outside");
+    let still_original = info(&File::open(&original).unwrap()).unwrap();
+    let still_hard = info(&File::open(&hard).unwrap()).unwrap();
+    assert_eq!(id(&still_original), id(&original_info));
+    assert_eq!(id(&still_hard), id(&hard_info));
+    assert_eq!(still_original.nNumberOfLinks, 2);
+    assert_eq!(still_hard.nNumberOfLinks, 2);
     let mut stage = Stage::new(&chain).unwrap();
     stage
         .write_body(&chain, Cursor::new(b""), 0, sha(b""))
@@ -782,6 +801,7 @@ fn exact_body_unicode_no_clobber_empty_and_target_hardlink() {
     gate.commit(&gen, &mut stage, &chain, "empty.txt", 0)
         .unwrap();
     assert_eq!(fs::read(f.dir().join("empty.txt")).unwrap(), b"");
+    assert_eq!(fs::read_dir(f.dir()).unwrap().count(), 3);
 }
 
 #[test]
