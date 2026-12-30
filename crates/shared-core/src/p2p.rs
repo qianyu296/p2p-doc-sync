@@ -198,8 +198,7 @@ impl P2pSession {
                     tokio::fs::create_dir_all(parent).await?;
                 }
                 let mut file = tokio::fs::File::create(dest_path).await?;
-                let copied = tokio::io::copy(&mut recv.take(size_bytes), &mut file).await?;
-                Ok(copied)
+                copy_download_body(&mut recv, &mut file, size_bytes).await
             }
             P2pResponse::Error { message } => Err(anyhow!(message)),
             _ => Err(anyhow!("unexpected response for download_file")),
@@ -236,6 +235,37 @@ impl P2pSession {
             _ => Err(anyhow!("unexpected response for upload_to_mobile_dir")),
         }
     }
+}
+
+/// Check the byte count declared in the P2P response, not the potentially
+/// stale archive listing. Incomplete streams must fail so the client can try
+/// its next route instead of opening a truncated file.
+async fn copy_download_body<R, W>(reader: &mut R, writer: &mut W, size_bytes: u64) -> Result<u64>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut remaining = size_bytes;
+    let mut buffer = vec![0_u8; 64 * 1024];
+    while remaining > 0 {
+        let read_len = remaining.min(buffer.len() as u64) as usize;
+        let count = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            reader.read(&mut buffer[..read_len]),
+        )
+        .await
+        .context("P2P download stalled")??;
+        if count == 0 {
+            return Err(anyhow!(
+                "incomplete P2P download: received {} of {size_bytes} bytes",
+                size_bytes - remaining
+            ));
+        }
+        writer.write_all(&buffer[..count]).await?;
+        remaining -= count as u64;
+    }
+    writer.flush().await?;
+    Ok(size_bytes)
 }
 
 async fn handle_stream<S, R>(
@@ -462,4 +492,34 @@ pub fn select_download_route(has_lan_peer: bool, pc_status: Option<&PeerStatus>)
         return DownloadRoute::WanP2p;
     }
     DownloadRoute::ServerArchive
+}
+
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn complete_body_uses_declared_length() {
+        let mut input: &[u8] = b"hello";
+        let mut output = Vec::new();
+        assert_eq!(copy_download_body(&mut input, &mut output, 5).await.unwrap(), 5);
+        assert_eq!(&output, b"hello");
+    }
+
+    #[tokio::test]
+    async fn truncated_body_is_not_success() {
+        let mut input: &[u8] = b"short";
+        let mut output = Vec::new();
+        let result = copy_download_body(&mut input, &mut output, 10).await;
+        assert!(result.unwrap_err().to_string().contains("incomplete P2P download"));
+    }
+
+    #[tokio::test]
+    async fn zero_byte_document_is_valid() {
+        let mut input: &[u8] = b"";
+        let mut output = Vec::new();
+        assert_eq!(copy_download_body(&mut input, &mut output, 0).await.unwrap(), 0);
+        assert!(output.is_empty());
+    }
 }

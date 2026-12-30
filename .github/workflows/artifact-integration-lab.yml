@@ -1,0 +1,408 @@
+name: Artifact Integration Lab
+
+on:
+  push:
+    branches: [ test/three-platform-lab ]
+    paths: [ '.github/workflows/artifact-integration-lab.yml' ]
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: "Existing Build & Verify Actions run ID (no build)"
+        required: true
+        default: '52674215062'
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  BUILD_RUN_ID: ${{ inputs.build_run_id || '52674215062' }}
+
+jobs:
+  linux-server-smoke:
+    name: Linux server API smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: archive-server-linux
+          run-id: ${{ env.BUILD_RUN_ID }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifacts/server
+      - name: Run archive-server functional tests
+        shell: bash
+        run: |
+          chmod +x artifacts/server/archive-server
+          mkdir -p reports
+          cat > test_server.py <<'PYTHON'
+          """Local integration smoke tests for the already-built archive-server.
+             Uses an isolated temp folder and loopback, no real files or credentials."""
+          import hashlib, json, os, pathlib, secrets, socket, subprocess, tempfile, time, urllib.request, urllib.parse, urllib.error
+          from contextlib import contextmanager
+          BASE=pathlib.Path(__file__).resolve().parent
+          EXE=BASE/'artifacts/server/archive-server'
+          LIMIT=10*1024**3
+          @contextmanager
+          def server():
+              with tempfile.TemporaryDirectory(prefix='p2p-test-',dir=BASE) as d:
+                  tmp=pathlib.Path(d); root=tmp/'archive'; root.mkdir()
+                  with socket.socket() as sock:
+                      sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
+                  token=secrets.token_hex(24)
+                  env=dict(os.environ,ARCHIVE_LISTEN_ADDR=f'127.0.0.1:{port}',ARCHIVE_STORAGE_DIR=str(root),ARCHIVE_AUTH_TOKEN=token,ARCHIVE_AUTO_CLEANUP='false')
+                  with (tmp/'server.log').open('w+') as log:
+                      p=subprocess.Popen([str(EXE)],env=env,cwd=tmp,stdout=log,stderr=subprocess.STDOUT)
+                      base=f'http://127.0.0.1:{port}'
+                      def req(method,path,body=None,auth=True,json_body=False):
+                          h={}
+                          if auth: h['Authorization']='Bearer '+(token if auth is True else auth)
+                          if json_body: h['Content-Type']='application/json'; body=json.dumps(body).encode()
+                          r=urllib.request.Request(base+path,data=body,headers=h,method=method)
+                          try:
+                              with urllib.request.urlopen(r,timeout=8) as response:
+                                  return response.status,response.read(),response.headers
+                          except urllib.error.HTTPError as e:
+                              return e.code,e.read(),e.headers
+                      try:
+                          for _ in range(50):
+                              if p.poll() is not None:
+                                  log.seek(0); raise RuntimeError(log.read())
+                              try:
+                                  if req('GET','/api/health',auth=False)[0]==200: break
+                              except (OSError,urllib.error.URLError): time.sleep(.1)
+                          else: raise RuntimeError('server does not answer')
+                          yield req,root,tmp
+                      finally:
+                          p.terminate()
+                          try: p.wait(timeout=5)
+                          except subprocess.TimeoutExpired: p.kill();p.wait()
+          def main():
+              results=[]
+              def test(name,fn):
+                  try: fn(); results.append((name,True,'')); print('PASS:',name,flush=True)
+                  except Exception as e: results.append((name,False,str(e))); print('FAIL:',name,repr(e),flush=True)
+              def expect(cond,detail):
+                  if not cond: raise AssertionError(detail)
+              with server() as (req,root,tmp):
+                  def jget(path):
+                      code,body,_=req('GET',path); expect(code==200,f'{path}: HTTP {code}'); return json.loads(body)
+                  def upload(path,body):
+                      return req('POST','/api/files/upload?'+urllib.parse.urlencode({'path':path}),body)
+                  def filepath(path):
+                      return '/'.join(urllib.parse.quote(seg,safe='') for seg in path.split('/'))
+                  name='文档/联调 空格.txt'; encoded=filepath(name); original=b'hello p2p\n'+bytes(range(256))
+                  updated=b'new version\n'
+                  def health():
+                      code,body,_=req('GET','/api/health',auth=False); data=json.loads(body)
+                      expect(code==200 and data['status']=='ok' and data['quota']['limit_bytes']==LIMIT and data['quota']['used_bytes']==0,data)
+                  test('health and 10 GiB quota',health)
+                  test('missing/wrong auth rejected',lambda: expect(req('GET','/api/files',auth=False)[0]==401 and req('GET','/api/files',auth='wrong')[0]==401,'unexpected auth status'))
+                  def create():
+                      code,body,_=upload(name,original); expect(code==200,(code,body)); expect(json.loads(body)['used_bytes']==len(original),body)
+                      expect((root/name).read_bytes()==original,'archive bytes differ')
+                  test('stream upload including nested Unicode filename',create)
+                  def listing():
+                      f=jget('/api/files'); expect(len(f)==1 and f[0]['relative_path']==name and f[0]['size_bytes']==len(original),f)
+                  test('list and exact byte count',listing)
+                  def download():
+                      code,body,headers=req('GET','/api/files/download/'+encoded); expect(code==200 and hashlib.sha256(body).digest()==hashlib.sha256(original).digest(),(code,body[:80])); expect(int(headers['Content-Length'])==len(original),headers)
+                  test('download byte-for-byte, content length',download)
+                  def overwrite():
+                      code,body,_=upload(name,updated); expect(code==200 and json.loads(body)['used_bytes']==len(updated),(code,body))
+                      expect(req('GET','/api/files/download/'+encoded)[1]==updated,'overwrite not visible')
+                      expect(not list(root.rglob('*.uploading')),'temporary file leaked')
+                  test('atomic overwrite and quota adjustment',overwrite)
+                  def traversal():
+                      outside=tmp/'sentinel.txt'; outside.write_bytes(b'unchanged')
+                      code,_,_=upload('../sentinel.txt',b'never'); expect(code==400,code)
+                      expect(outside.read_bytes()==b'unchanged','outside content changed')
+                      code,_,_=req('GET','/api/files/download/..%2Fsentinel.txt'); expect(code in (400,404),code)
+                  test('path traversal rejected',traversal)
+                  def peer():
+                      data={'device_id':'test-pc','iroh_node_id':'test-id'}
+                      code,_,_=req('POST','/api/peers/heartbeat',data,json_body=True); expect(code==200,code)
+                      peers=jget('/api/peers'); expect(any(p['device_id']=='test-pc' and p['online'] for p in peers),peers)
+                  test('heartbeat and online peer',peer)
+                  def cleanup():
+                      initial=jget('/api/settings/cleanup'); expect(initial=={'auto_cleanup_enabled':False,'retention_days':3},initial)
+                      code,body,_=req('POST','/api/settings/cleanup',{'auto_cleanup_enabled':True,'retention_days':4},json_body=True); expect(code==200 and json.loads(body)['retention_days']==4,body)
+                      expect(jget('/api/settings/cleanup')['auto_cleanup_enabled'],'enable failed')
+                      req('POST','/api/settings/cleanup',{'auto_cleanup_enabled':False,'retention_days':3},json_body=True)
+                      expect(jget('/api/settings/cleanup')==initial,'disable failed')
+                  test('cleanup settings read/update/restore',cleanup)
+                  def quota():
+                      # Sparse temporary file: logical size tests quota without writing 10 GiB.
+                      p=root/'quota-fixture.bin'
+                      try:
+                          with p.open('wb') as f: f.truncate(int(LIMIT*.91))
+                          q=jget('/api/quota'); expect(q['warning_reached'] and not q['is_full'],q)
+                          with p.open('r+b') as f: f.truncate(LIMIT-len(updated))
+                          q=jget('/api/quota'); expect(q['is_full'],q)
+                          code,_,_=upload('blocked.txt',b'x'); expect(code==507,code)
+                          expect(not (root/'blocked.txt').exists(),'quota rejected file exists')
+                      finally: p.unlink(missing_ok=True)
+                  test('90% warning and 507 at full quota',quota)
+                  def delete():
+                      code,body,_=req('DELETE','/api/files/'+encoded); expect(code==200 and json.loads(body)['used_bytes']==0,(code,body))
+                      expect(req('GET','/api/files/download/'+encoded)[0]==404,'deleted file still downloadable')
+                  test('delete and free quota',delete)
+              out={'tested_build_run':os.environ.get('BUILD_RUN_ID','52674215062'),'results':[{'test':n,'pass':ok,'details':d} for n,ok,d in results]}
+              (BASE/'server-test-report.json').write_text(json.dumps(out,indent=2,ensure_ascii=False))
+              print(f'{sum(ok for _,ok,_ in results)}/{len(results)} passed',flush=True)
+              if not all(ok for _,ok,_ in results): raise SystemExit(1)
+          if __name__=='__main__': main()
+          PYTHON
+          python3 test_server.py
+          cp server-test-report.json reports/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-functional-report
+          path: reports/
+          if-no-files-found: warn
+
+  windows-client-smoke:
+    name: Windows desktop + archive server
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-binaries
+          run-id: ${{ env.BUILD_RUN_ID }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifacts/windows
+      - name: Run actual PC client and verify archive round trip
+        shell: pwsh
+        run: |
+          @'
+          """Test actual prebuilt Windows PC + server binaries, not mocks."""
+          import json, os, pathlib, secrets, socket, subprocess, tempfile, time, urllib.request, urllib.error
+          artifacts=pathlib.Path('artifacts/windows').resolve()
+          base=pathlib.Path('reports').resolve(); base.mkdir(exist_ok=True)
+          with tempfile.TemporaryDirectory(prefix='p2p-windows-lab-') as d:
+              root=pathlib.Path(d); archive=root/'archive'; share=root/'share'; config=root/'appdata'/'p2p-doc-sync'
+              archive.mkdir(); share.mkdir(); config.mkdir(parents=True)
+              token=secrets.token_hex(24)
+              with socket.socket() as sock:
+                  sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
+              url=f'http://127.0.0.1:{port}'
+              config.joinpath('config.json').write_text(json.dumps({'shared_dir':str(share),'server_url':url,'auth_token':token,'autostart_enabled':False,'device_id':'lab-windows'}),encoding='utf-8')
+              server_env=dict(os.environ,ARCHIVE_LISTEN_ADDR=f'127.0.0.1:{port}',ARCHIVE_STORAGE_DIR=str(archive),ARCHIVE_AUTH_TOKEN=token,ARCHIVE_AUTO_CLEANUP='false')
+              client_env=dict(os.environ,APPDATA=str(config.parent),LOCALAPPDATA=str(root/'localappdata'))
+              (root/'localappdata').mkdir()
+              def request(path):
+                  r=urllib.request.Request(url+path,headers={'Authorization':'Bearer '+token})
+                  with urllib.request.urlopen(r,timeout=3) as resp: return resp.read()
+              def until(label, predicate, seconds=90):
+                  deadline=time.monotonic()+seconds; last=''
+                  while time.monotonic()<deadline:
+                      try:
+                          if predicate():
+                              print('PASS:',label,flush=True); return
+                      except Exception as e: last=str(e)
+                      time.sleep(1)
+                  raise RuntimeError(f'{label} timed out: {last}')
+              with (base/'windows-server.log').open('wb') as slog,(base/'windows-client.log').open('wb') as clog:
+                  server=subprocess.Popen([str(artifacts/'archive-server.exe')],cwd=root,env=server_env,stdout=slog,stderr=subprocess.STDOUT)
+                  client=None
+                  try:
+                      until('Windows archive server start',lambda:json.loads(request('/api/health'))['status']=='ok',20)
+                      (share/'initial.txt').write_bytes(b'initial content')
+                      client=subprocess.Popen([str(artifacts/'pc-client.exe'),'--silent'],cwd=root,env=client_env,stdout=clog,stderr=subprocess.STDOUT)
+                      def alive():
+                          if client.poll() is not None: raise RuntimeError(f'PC process exited: {client.returncode}')
+                      def peer_online():
+                          alive()
+                          return any(p['device_id']=='lab-windows' and p['online'] and p['iroh_node_id'] for p in json.loads(request('/api/peers')))
+                      until('PC starts P2P and registers heartbeat',peer_online)
+                      def archived(name,expected):
+                          alive()
+                          return request('/api/files/download/'+name)==expected
+                      until('startup scan uploads existing file',lambda:archived('initial.txt',b'initial content'))
+                      (share/'watch.txt').write_bytes(b'new content')
+                      until('filesystem watcher uploads a new document',lambda:archived('watch.txt',b'new content'))
+                      (share/'watch.txt').write_bytes(b'updated content')
+                      until('filesystem watcher uploads modified document byte-for-byte',lambda:archived('watch.txt',b'updated content'))
+                      (share/'~$ignored.tmp').write_bytes(b'do not transfer')
+                      time.sleep(3)
+                      names={f['relative_path'] for f in json.loads(request('/api/files'))}
+                      assert '~$ignored.tmp' not in names,names
+                      print('PASS: ignores temporary Office file')
+                      (base/'windows-result.json').write_text(json.dumps({'tests':6,'passed':6,'actual_pc_executable':True}))
+                  finally:
+                      for proc in (client,server):
+                          if proc is not None and proc.poll() is None:
+                              proc.terminate()
+                              try: proc.wait(timeout=10)
+                              except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+          '@ | Set-Content -Encoding utf8 windows_smoke.py
+          python windows_smoke.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-functional-report
+          path: reports/
+          if-no-files-found: warn
+
+  android-ui-smoke:
+    name: Android emulator + archive server
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: archive-server-linux
+          run-id: ${{ env.BUILD_RUN_ID }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifacts/server
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-apk-x86_64
+          run-id: ${{ env.BUILD_RUN_ID }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifacts/android
+      - name: Set up disposable Android 35 emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm || { echo "::error::Hardware virtualization is unavailable"; exit 1; }
+          sudo chmod 666 /dev/kvm
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$manager" ]; then
+            manager="$(find "$sdk/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -n 1)"
+          fi
+          test -x "$manager" || { echo "::error::Android SDK command-line tools not found"; exit 1; }
+          tools_dir="$(dirname "$manager")"
+          export PATH="$tools_dir:$sdk/platform-tools:$sdk/emulator:$PATH"
+          printf '%s\n' "$tools_dir" "$sdk/platform-tools" "$sdk/emulator" >> "$GITHUB_PATH"
+          "$manager" --sdk_root="$sdk" "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
+          # Use a single explicit device directory for both avdmanager and emulator.
+          export ANDROID_USER_HOME="$RUNNER_TEMP/p2p-android-user"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/p2p-avds"
+          mkdir -p "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME" reports
+          printf 'ANDROID_USER_HOME=%s\nANDROID_AVD_HOME=%s\n' "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          echo no | "$tools_dir/avdmanager" create avd --force --name p2p_lab --package "system-images;android-35;google_apis;x86_64" --path "$ANDROID_AVD_HOME/p2p_lab.avd"
+          "$tools_dir/avdmanager" list avd | tee reports/avd-list.txt
+          test -f "$ANDROID_AVD_HOME/p2p_lab.ini"
+          emulator -list-avds | tee -a reports/avd-list.txt | grep -Fx p2p_lab
+      - name: Start AVD and test the already built APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          chmod +x artifacts/server/archive-server
+          cat > android_smoke.py <<'PYTHON'
+          """Run real Flutter app UI against the shipped Linux archive server on an AVD."""
+          import json, os, pathlib, re, secrets, subprocess, tempfile, time, urllib.request, xml.etree.ElementTree as ET
+          base=pathlib.Path('reports').resolve(); base.mkdir(exist_ok=True)
+          apk=pathlib.Path('artifacts/android/app-x86_64-release.apk').resolve()
+          exe=pathlib.Path('artifacts/server/archive-server').resolve()
+          package='com.local.p2p_doc_sync_mobile'
+          token='lab'+secrets.token_hex(8)
+          port=18080
+          def adb(*args,timeout=30,check=True):
+              return subprocess.run(['adb',*map(str,args)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=timeout,check=check).stdout
+          def ui():
+              adb('shell','uiautomator','dump','/sdcard/p2p-lab.xml',timeout=20)
+              raw=adb('exec-out','cat','/sdcard/p2p-lab.xml')
+              (base/'android-last-ui.xml').write_bytes(raw)
+              return list(ET.fromstring(raw).iter('node'))
+          def wait_node(label,match,seconds=30):
+              deadline=time.monotonic()+seconds
+              while time.monotonic()<deadline:
+                  nodes=ui()
+                  found=next((n for n in nodes if match(n)),None)
+                  if found is not None: return found
+                  time.sleep(.7)
+              raise AssertionError(f'Missing UI element: {label}')
+          def text_is(s):
+              return lambda n: s in (n.get('text',''), n.get('content-desc','')) or s in n.get('content-desc','').splitlines()
+          def text_contains(s):
+              return lambda n: s in (n.get('text','')+' '+n.get('content-desc',''))
+          def tap(node):
+              x1,y1,x2,y2=map(int,re.findall(r'\d+',node.get('bounds','')))
+              adb('shell','input','tap',(x1+x2)//2,(y1+y2)//2)
+              time.sleep(.6)
+          def edit(index,value):
+              nodes=[n for n in ui() if n.get('class')=='android.widget.EditText']
+              if len(nodes)<=index: raise AssertionError(f'Missing input {index}; found {len(nodes)}')
+              tap(nodes[index])
+              adb('shell','input','keyevent','123')
+              adb('shell','input','keyevent',*(['67']*64))
+              adb('shell','input','text',value)
+              adb('shell','input','keyevent','4')
+              time.sleep(.5)
+          with tempfile.TemporaryDirectory(prefix='p2p-android-lab-') as d:
+              root=pathlib.Path(d); (root/'archive').mkdir()
+              env=dict(os.environ,ARCHIVE_LISTEN_ADDR=f'127.0.0.1:{port}',ARCHIVE_STORAGE_DIR=str(root/'archive'),ARCHIVE_AUTH_TOKEN=token,ARCHIVE_AUTO_CLEANUP='false')
+              with (base/'android-server.log').open('wb') as log:
+                  server=subprocess.Popen([str(exe)],env=env,cwd=root,stdout=log,stderr=subprocess.STDOUT)
+                  try:
+                      url=f'http://127.0.0.1:{port}'
+                      for _ in range(40):
+                          try:
+                              with urllib.request.urlopen(url+'/api/health',timeout=2) as r:
+                                  assert r.status==200
+                              break
+                          except OSError: time.sleep(.2)
+                      else: raise RuntimeError('Archive server unavailable')
+                      data=b'P2P_LAB_PREVIEW_123'
+                      req=urllib.request.Request(url+'/api/files/upload?path=lab-preview.txt',data=data,headers={'Authorization':'Bearer '+token},method='POST')
+                      with urllib.request.urlopen(req,timeout=10) as r: assert r.status==200
+                      adb('reverse',f'tcp:{port}',f'tcp:{port}')
+                      print(adb('install','-r',str(apk),timeout=120).decode(errors='replace'),flush=True)
+                      activity=adb('shell','cmd','package','resolve-activity','--brief',package).decode().strip().splitlines()[-1]
+                      assert package in activity,activity
+                      adb('shell','am','start','-W','-n',activity)
+                      tap(wait_node('settings',text_is('设置'),45))
+                      wait_node('server config',text_contains('服务器连接设置'))
+                      edit(0,url); edit(1,token)
+                      tap(wait_node('save and connect',text_contains('保存并连接')))
+                      tap(wait_node('cloud library',text_is('文档库')))
+                      entry=wait_node('test document',text_contains('lab-preview.txt'),45)
+                      print('PASS: Android launches, settings connect, and server file appears',flush=True)
+                      tap(entry)
+                      wait_node('preview text',text_contains(data.decode()),45)
+                      wait_node('archive route',text_contains('服务器 10GB 存档'),20)
+                      print('PASS: Android downloads and previews exact fixture via archive fallback',flush=True)
+                      (base/'android-result.json').write_text(json.dumps({'installed':True,'listed':True,'previewed':True}))
+                  finally:
+                      try:
+                          (base/'android-screenshot.png').write_bytes(adb('exec-out','screencap','-p',check=False))
+                          # Only this fresh disposable emulator and test app are inspected.
+                          (base/'android-logcat.txt').write_bytes(adb('logcat','-d','-t','500',check=False))
+                      except Exception: pass
+                      adb('reverse','--remove',f'tcp:{port}',check=False)
+                      server.terminate()
+                      try: server.wait(timeout=5)
+                      except subprocess.TimeoutExpired: server.kill();server.wait()
+          PYTHON
+          emulator -avd p2p_lab -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect -memory 3072 > reports/emulator.log 2>&1 &
+          emulator_pid=$!
+          trap 'adb emu kill >/dev/null 2>&1 || true; kill "$emulator_pid" 2>/dev/null || true' EXIT
+          # Fail immediately if the emulator process exits instead of waiting on adb.
+          for i in $(seq 1 120); do
+            if ! kill -0 "$emulator_pid" 2>/dev/null; then
+              cat reports/emulator.log
+              echo "::error::Android emulator exited before boot"
+              exit 1
+            fi
+            boot="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+            if [ "$boot" = "1" ]; then break; fi
+            sleep 3
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1"
+          adb shell input keyevent 82
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          python3 android_smoke.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-functional-report
+          path: reports/
+          if-no-files-found: warn

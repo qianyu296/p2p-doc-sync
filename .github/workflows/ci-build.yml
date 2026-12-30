@@ -72,7 +72,31 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: '3.50.4'
           cache: true
+
+      # Flutter 3.50.4's default NDK is r28c; keep the toolchain cache
+      # aligned with the version used by the generated Gradle project.
+      - name: Resolve Android SDK cache paths
+        id: android-sdk
+        run: |
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK not found}}"
+          echo "ndk=$sdk/ndk/28.2.13676358" >> "$GITHUB_OUTPUT"
+          echo "cmake=$sdk/cmake/3.22.1" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Android NDK and CMake
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.android-sdk.outputs.ndk }}
+            ${{ steps.android-sdk.outputs.cmake }}
+          key: android-toolchain-${{ runner.os }}-${{ runner.arch }}-ndk-28.2.13676358-cmake-3.22.1-v1
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+          cache-overwrite-existing: true
 
       - name: Setup Rust with Android targets
         uses: dtolnay/rust-toolchain@stable
