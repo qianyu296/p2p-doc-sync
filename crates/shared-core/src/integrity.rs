@@ -133,6 +133,9 @@ mod tests {
         assert_ne!(original, file_snapshot_version("different", &old).unwrap());
         let staged = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         std::fs::write(staged.path(), b"xyz").unwrap();
+        // Windows replacement of a currently open target may be denied.
+        // This test concerns a successfully replaced version, not busy-file semantics.
+        drop(old);
         staged.persist(&path).unwrap();
         let changed = std::fs::File::open(&path).unwrap();
         assert_ne!(
