@@ -391,7 +391,7 @@ impl ResumeCache {
         }
     }
 
-    pub fn publish(self, destination: &Path) -> Result<()> {
+    pub fn publish(&self, destination: &Path) -> Result<()> {
         let destination_parent = destination.parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));

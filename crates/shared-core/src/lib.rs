@@ -1,4 +1,5 @@
 pub mod device_auth;
+pub mod download_cancel;
 pub mod failure_budget;
 pub mod integrity;
 pub mod p2p;
