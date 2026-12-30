@@ -12,6 +12,7 @@ import 'models.dart';
 import 'preview_page.dart';
 import 'qr_scan_page.dart';
 import 'rust_bridge.dart';
+import 'secure_credentials.dart';
 
 void main() {
   runApp(const P2pDocSyncApp());
@@ -66,14 +67,31 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
-    _rustVersion = RustBridge.getVersion();
-    _loadPrefs();
+    _initialize();
+  }
+
+  Future<void> _initialize() async {
+    final version = RustBridge.getVersion();
+    if (version != null) {
+      try {
+        final key = await SecureCredentials.loadNodeKey();
+        try {
+          RustBridge.setNodeKey(key);
+          _rustVersion = version;
+        } finally {
+          key.fillRange(0, key.length, 0);
+        }
+      } catch (_) {
+        _rustVersion = null;
+        _lanError = '受保护设备身份不可用，请修复安全存储后重试';
+      }
+    }
+    if (mounted) await _loadPrefs();
   }
 
   Future<void> _loadPrefs() async {
     final prefs = await SharedPreferences.getInstance();
     final savedUrl = prefs.getString('server_url');
-    final savedToken = prefs.getString('auth_token');
     final savedPair = prefs.getString('paired_pc');
 
     if (savedUrl != null && savedUrl.isNotEmpty) {
@@ -84,22 +102,34 @@ class _HomePageState extends State<HomePage> {
         await prefs.remove('server_url');
       }
     }
-    if (savedToken != null && isValidAccessToken(savedToken)) {
-      _tokenController.text = savedToken;
-    } else if (savedToken != null) {
-      await prefs.remove('auth_token');
+    try {
+      final savedToken = await SecureCredentials.loadArchiveToken(
+          prefs, _serverUrlController.text.trim());
+      if (savedToken != null) _tokenController.text = savedToken;
+    } catch (_) {
+      _cloudError = '安全存储中的存档凭据不可用，请重新配置';
+      _tokenController.clear();
     }
     if (savedPair != null && savedPair.isNotEmpty) {
       try {
-        final pair = LanQrPayload.fromJson(
-            jsonDecode(savedPair) as Map<String, dynamic>);
-        if (!isValidAccessToken(pair.token)) {
+        final metadata = jsonDecode(savedPair) as Map<String, dynamic>;
+        final pair = LanQrPayload.fromJson(metadata);
+        var token = await SecureCredentials.readPeerToken(pair.irohNodeId);
+        if (token == null && isValidAccessToken(pair.token)) {
+          await SecureCredentials.writePeerToken(pair.irohNodeId, pair.token);
+          token = pair.token;
+        }
+        if (token == null || !isValidAccessToken(token)) {
           await prefs.remove('paired_pc');
         } else {
-          _pairedPc = pair;
+          // Store only non-secret metadata in preferences.
+          await prefs.setString('paired_pc',
+              jsonEncode({...pair.toJson(), 'token': ''}));
+          _pairedPc = LanQrPayload.fromJson({...metadata, 'token': token});
         }
       } catch (_) {
-        await prefs.remove('paired_pc');
+        _pairedPc = null;
+        _lanError = '受保护配对信息不可用，请重新配对';
       }
     }
 
@@ -115,11 +145,21 @@ class _HomePageState extends State<HomePage> {
       _showSnack(e.message);
       return;
     }
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('server_url', _serverUrlController.text.trim());
-    await prefs.setString('auth_token', _tokenController.text.trim());
-    _showSnack('服务器配置已保存');
-    await _refreshCloud();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final url = _serverUrlController.text.trim();
+      await SecureCredentials.saveArchiveToken(url, _tokenController.text.trim(), prefs);
+      if (!await prefs.setString('server_url', url)) {
+        throw const FormatException('服务器地址未能保存');
+      }
+      _onlinePeers = const [];
+      _cloudFiles = const [];
+      _quota = null;
+      _showSnack('服务器配置已安全保存');
+      await _refreshCloud();
+    } catch (_) {
+      _showSnack('安全存储保存失败，未确认服务器配置');
+    }
   }
 
   ArchiveApiClient get _api => ArchiveApiClient(
@@ -266,7 +306,11 @@ class _HomePageState extends State<HomePage> {
         throw const FormatException('配对凭据不安全，请在电脑端重新配置后扫描');
       }
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('paired_pc', jsonEncode(payload.toJson()));
+      await SecureCredentials.writePeerToken(payload.irohNodeId, payload.token);
+      if (!await prefs.setString('paired_pc',
+          jsonEncode({...payload.toJson(), 'token': ''}))) {
+        throw const FormatException('配对信息保存失败');
+      }
       if (payload.serverUrl != null && payload.serverUrl!.isNotEmpty) {
         // A LAN pairing need not have a usable archive URL. Never copy a
         // clear-text remote address into the authenticated archive client.

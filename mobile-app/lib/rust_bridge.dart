@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
@@ -12,6 +13,8 @@ typedef _FreeStringDart = void Function(Pointer<Utf8>);
 
 typedef _VersionC = Pointer<Utf8> Function();
 typedef _VersionDart = Pointer<Utf8> Function();
+typedef _SetNodeKeyC = Pointer<Utf8> Function(Pointer<Uint8>, UintPtr);
+typedef _SetNodeKeyDart = Pointer<Utf8> Function(Pointer<Uint8>, int);
 
 typedef _ParseQrC = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _ParseQrDart = Pointer<Utf8> Function(Pointer<Utf8>);
@@ -61,6 +64,28 @@ Map<String, dynamic> _decodeAndFree(
 /// Bridge to the compiled Rust `mobile-core` shared library (`libmobile_core.so`),
 /// reusing `crates/shared-core` (`iroh` QUIC P2P + sandbox + route selection).
 class RustBridge {
+  /// Called once by the app after a successful platform secure-storage read.
+  /// The native core refuses identity replacement during the same process.
+  static void setNodeKey(Uint8List key) {
+    if (key.length != 32) {
+      throw const FormatException('设备身份无效');
+    }
+    final lib = _openLibrary();
+    final fn = lib.lookupFunction<_SetNodeKeyC, _SetNodeKeyDart>(
+        'mobile_core_set_node_key');
+    final buffer = calloc<Uint8>(32);
+    try {
+      buffer.asTypedList(32).setAll(0, key);
+      final response = _decodeAndFree(lib, fn(buffer, 32));
+      if (response['ok'] != true) {
+        throw const FormatException('设备身份初始化失败');
+      }
+    } finally {
+      buffer.asTypedList(32).fillRange(0, 32, 0);
+      calloc.free(buffer);
+    }
+  }
+
   static String? getVersion() {
     try {
       final lib = _openLibrary();
