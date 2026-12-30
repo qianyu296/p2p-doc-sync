@@ -81,7 +81,7 @@ List<DownloadCandidate> planDownloadRoutes({
   return routes;
 }
 
-typedef P2pTransfer = Future<int> Function({
+typedef P2pTransfer = Future<P2pTransferReceipt> Function({
   required String nodeId,
   required List<String> lanAddrs,
   String? relayUrl,
@@ -91,9 +91,29 @@ typedef P2pTransfer = Future<int> Function({
   required String destPath,
 });
 
+class DownloadReceipt {
+  final String route;
+  final int sizeBytes;
+  final int elapsedMs;
+  final List<String> failedRoutes;
+  final P2pTransferReceipt? p2p;
+
+  const DownloadReceipt({
+    required this.route,
+    required this.sizeBytes,
+    required this.elapsedMs,
+    required this.failedRoutes,
+    this.p2p,
+  });
+
+  String get displayLabel =>
+      p2p?.transport.label ??
+      (route == 'ServerArchive' ? '服务器 10GB 存档' : 'P2P（实际路径暂未确认）');
+}
+
 /// Download to a fresh destination. If a route fails, discard its partial
 /// file before trying the next candidate. Only return after success.
-Future<String> downloadWithFallback({
+Future<DownloadReceipt> downloadWithFallback({
   required List<DownloadCandidate> routes,
   required FileEntry file,
   required String destPath,
@@ -103,14 +123,16 @@ Future<String> downloadWithFallback({
 }) async {
   final destination = File(destPath);
   final failures = <String>[];
+  final timer = Stopwatch()..start();
   for (final candidate in routes) {
     onAttempt?.call(candidate.route);
     try {
+      P2pTransferReceipt? transfer;
       if (candidate.nodeId == null) {
         if (archive == null) throw StateError('存档尚未配置');
         await archive.downloadFile(file.relativePath, destPath);
       } else {
-        final copied = await p2pTransfer(
+        transfer = await p2pTransfer(
           nodeId: candidate.nodeId!,
           lanAddrs: candidate.lanAddrs,
           relayUrl: candidate.relayUrl,
@@ -119,11 +141,18 @@ Future<String> downloadWithFallback({
           relativePath: file.relativePath,
           destPath: destPath,
         );
-        if (copied < 0 || await destination.length() != copied) {
+        if (transfer.sizeBytes < 0 ||
+            await destination.length() != transfer.sizeBytes) {
           throw const FileSystemException('P2P 下载大小校验失败');
         }
       }
-      return candidate.route;
+      return DownloadReceipt(
+        route: candidate.route,
+        sizeBytes: await destination.length(),
+        elapsedMs: timer.elapsedMilliseconds,
+        failedRoutes: List.unmodifiable(failures),
+        p2p: transfer,
+      );
     } catch (_) {
       // Retain route names, not underlying exceptions that may contain URLs
       // or connection details. Never show a file from a failed attempt.

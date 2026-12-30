@@ -189,3 +189,68 @@ class ArchiveSession {
   bool get mobileAllowed =>
       !admin && deviceId != null && deviceId!.isNotEmpty && canRead;
 }
+
+/// Samples of the real transport selected by the Rust QUIC connection.
+/// Never infer a successful direct path merely from the attempted route.
+class P2pPathObservation {
+  final String first;
+  final String last;
+  final bool observedDirect;
+  final bool observedRelay;
+  final int samples;
+  final int? lastRttMs;
+
+  const P2pPathObservation({
+    this.first = 'unknown',
+    this.last = 'unknown',
+    this.observedDirect = false,
+    this.observedRelay = false,
+    this.samples = 0,
+    this.lastRttMs,
+  });
+
+  factory P2pPathObservation.fromJson(Map<String, dynamic>? json) =>
+      P2pPathObservation(
+        first: json?['first'] as String? ?? 'unknown',
+        last: json?['last'] as String? ?? 'unknown',
+        observedDirect: json?['observed_direct'] as bool? ?? false,
+        observedRelay: json?['observed_relay'] as bool? ?? false,
+        samples: json?['samples'] as int? ?? 0,
+        lastRttMs: json?['last_rtt_ms'] as int?,
+      );
+
+  String get label {
+    if (observedDirect && observedRelay) return 'P2P（直连与自建中继切换）';
+    if (observedRelay) return '自建中继 P2P';
+    if (observedDirect) return '直接 P2P';
+    return 'P2P（实际路径暂未确认）';
+  }
+}
+
+class P2pTransferReceipt {
+  final int sizeBytes;
+  final int elapsedMs;
+  final int connectMs;
+  final P2pPathObservation transport;
+  const P2pTransferReceipt({
+    required this.sizeBytes,
+    this.elapsedMs = 0,
+    this.connectMs = 0,
+    this.transport = const P2pPathObservation(),
+  });
+  factory P2pTransferReceipt.fromJson(Map<String, dynamic> json) =>
+      P2pTransferReceipt(
+        sizeBytes: (json['size_bytes'] as num).toInt(),
+        elapsedMs: json['elapsed_ms'] as int? ?? 0,
+        connectMs: json['connect_ms'] as int? ?? 0,
+        transport: P2pPathObservation.fromJson(
+          json['transport'] as Map<String, dynamic>?,
+        ),
+      );
+}
+
+class PcListingReceipt {
+  final List<FileEntry> files;
+  final P2pPathObservation transport;
+  const PcListingReceipt(this.files, this.transport);
+}

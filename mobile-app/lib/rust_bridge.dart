@@ -259,7 +259,7 @@ class RustBridge {
     });
   }
 
-  static Future<List<FileEntry>> p2pListFiles({
+  static Future<PcListingReceipt> p2pListFiles({
     required String nodeId,
     required List<String> lanAddrs,
     String? relayUrl,
@@ -284,10 +284,16 @@ class RustBridge {
       try {
         final res = _decodeAndFree(lib, fn(nidPtr, addrsPtr, tokPtr));
         if (res['ok'] == true) {
-          final list = res['data'] as List<dynamic>;
-          return list
-              .map((e) => FileEntry.fromJson(e as Map<String, dynamic>))
-              .toList();
+          final data = res['data'] as Map<String, dynamic>;
+          final list = data['files'] as List<dynamic>;
+          return PcListingReceipt(
+            list
+                .map((e) => FileEntry.fromJson(e as Map<String, dynamic>))
+                .toList(),
+            P2pPathObservation.fromJson(
+              data['transport'] as Map<String, dynamic>?,
+            ),
+          );
         }
         throw Exception(res['error'] ?? 'P2P 获取文件列表失败');
       } finally {
@@ -298,7 +304,7 @@ class RustBridge {
     });
   }
 
-  static Future<int> p2pDownloadFile({
+  static Future<P2pTransferReceipt> p2pDownloadFile({
     required String nodeId,
     required List<String> lanAddrs,
     String? relayUrl,
@@ -331,7 +337,7 @@ class RustBridge {
         );
         if (res['ok'] == true) {
           final data = res['data'] as Map<String, dynamic>;
-          return (data['size_bytes'] as num).toInt();
+          return P2pTransferReceipt.fromJson(data);
         }
         throw Exception(res['error'] ?? 'P2P 下载失败');
       } finally {

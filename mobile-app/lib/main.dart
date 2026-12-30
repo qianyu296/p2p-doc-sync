@@ -75,6 +75,7 @@ class _HomePageState extends State<HomePage> {
   String? _pendingFingerprint;
   bool _claimingPair = false;
   List<FileEntry> _lanFiles = const [];
+  String? _pcListPath;
 
   @override
   void initState() {
@@ -344,10 +345,13 @@ class _HomePageState extends State<HomePage> {
     var previewOpened = false;
     try {
       final api = _api;
+      final peerHints = _pairedPc != null && _rustVersion != null
+          ? await _freshPeerHints()
+          : const <PeerStatus>[];
       final routes = planDownloadRoutes(
         rustAvailable: _rustVersion != null,
         paired: _pairedPc,
-        onlinePeers: _onlinePeers,
+        onlinePeers: peerHints,
       );
       destination = await createPreviewDestination(
         await getTemporaryDirectory(),
@@ -371,7 +375,7 @@ class _HomePageState extends State<HomePage> {
           builder: (_) => PreviewPage(
             title: file.fileName,
             localPath: destPath,
-            routeLabel: _routeLabel(usedRoute),
+            routeLabel: usedRoute.displayLabel,
           ),
         ),
       );
@@ -553,21 +557,25 @@ class _HomePageState extends State<HomePage> {
       _loadingLan = true;
       _lanError = null;
       _lanFiles = const [];
+      _pcListPath = null;
     });
     try {
       final routes = await _currentPcRoutes(pc);
       for (final candidate in routes) {
         try {
-          final files = await RustBridge.p2pListFiles(
+          final listing = await RustBridge.p2pListFiles(
             nodeId: candidate.nodeId!,
             lanAddrs: candidate.lanAddrs,
             relayUrl: candidate.relayUrl,
             useFreshHints: candidate.useFreshHints,
             token: candidate.token,
           );
-          files.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
+          listing.files.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
           if (mounted && _pairedPc?.token == pc.token) {
-            setState(() => _lanFiles = files);
+            setState(() {
+              _lanFiles = listing.files;
+              _pcListPath = listing.transport.label;
+            });
           }
           return;
         } catch (_) {
@@ -615,7 +623,7 @@ class _HomePageState extends State<HomePage> {
           builder: (_) => PreviewPage(
             title: file.fileName,
             localPath: destPath,
-            routeLabel: _routeLabel(usedRoute),
+            routeLabel: usedRoute.displayLabel,
           ),
         ),
       );
@@ -868,6 +876,11 @@ class _HomePageState extends State<HomePage> {
           const Padding(
             padding: EdgeInsets.all(24),
             child: Center(child: CircularProgressIndicator()),
+          ),
+        if (_pcListPath != null && pc != null)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Text('最近访问：${_pcListPath!}'),
           ),
         for (final file in _lanFiles)
           Card(
