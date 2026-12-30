@@ -91,8 +91,16 @@ class SecureCredentials {
   ) async {
     final stored = await _storage.read(key: 'archive_config_v1');
     if (stored != null) {
-      final record = jsonDecode(stored) as Map<String, dynamic>;
-      if (_sameArchiveUrl(record['url'], url) && record['token'] == token) {
+      Object? record;
+      try {
+        record = jsonDecode(stored);
+      } on FormatException {
+        // Corrupt data cannot be proven to match the current credential.
+        // Preserve it and allow the normal explicit reconfiguration path.
+      }
+      if (record is Map<String, dynamic> &&
+          _sameArchiveUrl(record['url'], url) &&
+          record['token'] == token) {
         await _storage.delete(key: 'archive_config_v1');
       }
     }

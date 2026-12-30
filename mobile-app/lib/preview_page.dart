@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:open_filex/open_filex.dart';
 
+import 'preview_text.dart';
+
 class PreviewPage extends StatelessWidget {
   final String title;
   final String localPath;
@@ -26,9 +28,18 @@ class PreviewPage extends StatelessWidget {
 
   bool get _isMarkdown => const {'md', 'markdown'}.contains(_ext);
 
-  bool get _isText =>
-      const {'txt', 'log', 'json', 'csv', 'xml', 'yaml', 'yml', 'toml', 'rs', 'dart'}
-          .contains(_ext);
+  bool get _isText => const {
+    'txt',
+    'log',
+    'json',
+    'csv',
+    'xml',
+    'yaml',
+    'yml',
+    'toml',
+    'rs',
+    'dart',
+  }.contains(_ext);
 
   @override
   Widget build(BuildContext context) {
@@ -63,37 +74,8 @@ class PreviewPage extends StatelessWidget {
       );
     }
 
-    if (_isMarkdown) {
-      return FutureBuilder<String>(
-        future: file.readAsString(),
-        builder: (context, snapshot) {
-          if (!snapshot.hasData) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          return Markdown(data: snapshot.data!);
-        },
-      );
-    }
-
-    if (_isText) {
-      return FutureBuilder<String>(
-        future: file.readAsString(),
-        builder: (context, snapshot) {
-          if (snapshot.hasError) {
-            return Center(child: Text('读取失败: ${snapshot.error}'));
-          }
-          if (!snapshot.hasData) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          return SingleChildScrollView(
-            padding: const EdgeInsets.all(16),
-            child: SelectableText(
-              snapshot.data!,
-              style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
-            ),
-          );
-        },
-      );
+    if (_isMarkdown || _isText) {
+      return _BoundedTextPreview(file: file, markdown: _isMarkdown);
     }
 
     // Office docs (.docx/.xlsx/.pptx), PDFs, and other binaries open via local apps.
@@ -103,7 +85,11 @@ class PreviewPage extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Icon(Icons.description_outlined, size: 64, color: Colors.blue),
+            const Icon(
+              Icons.description_outlined,
+              size: 64,
+              color: Colors.blue,
+            ),
             const SizedBox(height: 16),
             Text(
               title,
@@ -134,4 +120,72 @@ class PreviewPage extends StatelessWidget {
       ),
     );
   }
+}
+
+class _BoundedTextPreview extends StatefulWidget {
+  final File file;
+  final bool markdown;
+  const _BoundedTextPreview({required this.file, required this.markdown});
+  @override
+  State<_BoundedTextPreview> createState() => _BoundedTextPreviewState();
+}
+
+class _BoundedTextPreviewState extends State<_BoundedTextPreview> {
+  late Future<String> _text;
+  @override
+  void initState() {
+    super.initState();
+    _text = readBoundedPreviewText(widget.file);
+  }
+
+  @override
+  void didUpdateWidget(covariant _BoundedTextPreview oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.file.path != widget.file.path)
+      _text = readBoundedPreviewText(widget.file);
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<String>(
+    future: _text,
+    builder: (context, snapshot) {
+      if (snapshot.hasError) {
+        final error = snapshot.error;
+        final message = error is PreviewTextTooLarge
+            ? '文件超过 2 MB，建议使用本地应用预览。'
+            : error is FormatException
+            ? '文件不是有效的 UTF-8 文本，请使用支持该编码的应用打开。'
+            : '无法读取文件，请重新下载或用本地应用打开。';
+        return Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(message, textAlign: TextAlign.center),
+                const SizedBox(height: 16),
+                FilledButton.icon(
+                  icon: const Icon(Icons.open_in_new),
+                  label: const Text('用本地应用打开'),
+                  onPressed: () async {
+                    await OpenFilex.open(widget.file.path);
+                  },
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+      if (!snapshot.hasData)
+        return const Center(child: CircularProgressIndicator());
+      if (widget.markdown) return Markdown(data: snapshot.data!);
+      return SingleChildScrollView(
+        padding: const EdgeInsets.all(16),
+        child: SelectableText(
+          snapshot.data!,
+          style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+        ),
+      );
+    },
+  );
 }
