@@ -29,11 +29,94 @@ const serverFileCount = document.getElementById("serverFileCount");
 
 // The shell renders only confirmed backend state. Navigation never changes grants,
 // sync settings or connection policy.
-const workspaceView = { configured: false, sharedPath: null, localFiles: null, pairedCount: null, pendingCount: null, archive: "unknown" };
+const workspaceView = { configured: false, sharedPath: null, localFiles: null, pairedCount: null, pendingCount: null, archive: "unknown", readOnly: false };
 const el = (id) => document.getElementById(id);
 let recentRendered, localListRequest=0, archiveListRequest=0, archiveConfigVersion=0, serverChanging=false;
+let wizardStarted=false,wizardDismissed=false,wizardDraft=null,pickerBusy=false,sharedChanging=false;
+let navigateWorkspace=()=>{};
 function safeCount(value) { return Number.isSafeInteger(value) && value >= 0 ? String(value) : "—"; }
+function refreshOnboarding() {
+  const shared = !!workspaceView.sharedPath;
+  // An unknown paired-device count is never reported as successful.
+  const paired = Number.isSafeInteger(workspaceView.pairedCount) && workspaceView.pairedCount > 0;
+  if (workspaceView.configured && (!shared || workspaceView.pairedCount === 0)) wizardStarted=true;
+  const show=workspaceView.configured && !wizardDismissed &&
+    (!shared || workspaceView.pairedCount===0 || wizardStarted);
+  el("onboarding").hidden=!show;
+  const step= !shared ? 0 : paired ? 2 : 1;
+  ["stepFolder","stepPair","stepDone"].forEach((id,i)=>{
+    const item=el(id);item.classList.toggle("completed",i<step||(i===2&&paired));
+    if(i===step)item.setAttribute("aria-current","step");
+    else item.removeAttribute("aria-current");
+  });
+  el("wizardFolder").hidden=step!==0;
+  el("wizardPair").hidden=step!==1;
+  el("wizardDone").hidden=step!==2;
+  el("onboardingFinish").hidden=!shared;
+  el("onboardingFinish").textContent=paired?"完成":"稍后配对";
+  el("wizardDraft").hidden=!wizardDraft||step!==0;
+  el("wizardPath").textContent=wizardDraft||"";
+  const locked=workspaceView.readOnly||pickerBusy||sharedChanging;
+  for (const id of ["wizardBrowse","browseDirBtn","saveDirBtn","wizardSave","wizardCancel"]) el(id).disabled=locked;
+  if(workspaceView.readOnly)el("wizardMessage").textContent="配置已锁定，请备份修复后重试。";
+}
+async function browseSharedFolder(wizard=false) {
+  if(!invoke||pickerBusy||sharedChanging||workspaceView.readOnly)return;
+  pickerBusy=true;refreshOnboarding();
+  try {
+    const selected=await invoke("choose_shared_directory");
+    if(selected===null || selected===undefined) {
+      if(wizard)el("wizardMessage").textContent="已取消，未修改共享配置。";
+      return;
+    }
+    if(typeof selected!=="string"||!selected.trim())throw Error("invalid folder");
+    sharedDirInput.value=selected;
+    if(wizard){
+      wizardDraft=selected;el("wizardMessage").textContent="请确认后再共享此文件夹。";
+    } else dirStatus.textContent="已选择文件夹，点击保存共享位置后才生效。";
+  } catch (_) {
+    const message="无法完成系统选择，请重试或手动输入文件夹路径。";
+    if(wizard)el("wizardMessage").textContent=message;
+    else dirStatus.textContent=message;
+  } finally {pickerBusy=false;refreshOnboarding();}
+}
+async function saveSharedFolder(path,wizard=false) {
+  if(!invoke||workspaceView.readOnly||pickerBusy||sharedChanging)return;
+  if(typeof path!=="string"||!path.trim()){
+    if(wizard)el("wizardMessage").textContent="请先选择一个文件夹。";
+    else dirStatus.textContent="请输入或选择要共享的文件夹。";
+    return;
+  }
+  sharedChanging=true;refreshOnboarding();
+  try {
+    const res=await invoke("set_shared_directory",{path:path.trim()});
+    localListRequest++;workspaceView.localFiles=null;fileListBody.replaceChildren();fileCount.textContent="";
+    workspaceView.sharedPath=res;workspaceView.configured=true;wizardDraft=null;
+    sharedDirInput.value=res;
+    dirStatus.textContent=`已启用沙箱隔离目录: ${res}`;
+    el("wizardMessage").textContent="共享位置已保存。";
+    updateOverview();await refreshFileList();
+  }catch(err){
+    dirStatus.textContent=`设置未确认: ${err}`;
+    if(wizard)el("wizardMessage").textContent="保存操作未确认，请检查目录权限。正在重新读取配置。";
+    // The backend may have persisted the new root before watcher startup
+    // failed. Never infer either success or rollback from a generic error.
+    try {
+      const cfg=await invoke("get_config");
+      const current=cfg.shared_dir||null;
+      if(current!==workspaceView.sharedPath){
+        localListRequest++;workspaceView.localFiles=null;
+        fileListBody.replaceChildren();fileCount.textContent="";
+        workspaceView.sharedPath=current;workspaceView.configured=true;workspaceView.readOnly=!!cfg.config_read_only;
+        sharedDirInput.value=current||"";wizardDraft=null;
+        syncLog.textContent="共享位置已更新；请检查实时监听与同步状态。";
+        updateOverview();await refreshFileList();
+      }
+    }catch(_){}
+  }finally{sharedChanging=false;refreshOnboarding();}
+}
 function updateOverview() {
+  refreshOnboarding();
   el("metricFiles").textContent = safeCount(workspaceView.localFiles?.length);
   el("metricDevices").textContent = safeCount(workspaceView.pairedCount);
   el("metricTasks").textContent = safeCount(workspaceView.pendingCount);
@@ -103,9 +186,23 @@ function setupWorkspaceShell() {
     if(id==="devices"&&shouldPoll()) pollDevices();
     if(id==="transfer"&&shouldPoll()) pollQueue();
   }
+  navigateWorkspace=navigate;
   for(const trigger of document.querySelectorAll("[data-page-target]"))trigger.addEventListener("click",()=>navigate(trigger.dataset.pageTarget,trigger));
   el("localFileSearch").addEventListener("input",()=>applyFileFilter(fileListBody,el("localFileSearch")));
   el("archiveFileSearch").addEventListener("input",()=>applyFileFilter(serverFileListBody,el("archiveFileSearch")));
+  el("wizardBrowse").addEventListener("click",()=>browseSharedFolder(true));
+  el("browseDirBtn").addEventListener("click",()=>browseSharedFolder(false));
+  el("wizardSave").addEventListener("click",()=>saveSharedFolder(wizardDraft,true));
+  el("wizardCancel").addEventListener("click",()=>{
+    wizardDraft=null;sharedDirInput.value=workspaceView.sharedPath||"";
+    el("wizardMessage").textContent="已取消，未修改共享配置。";refreshOnboarding();
+  });
+  el("wizardPairBtn").addEventListener("click",()=>{
+    navigateWorkspace("devices",el("wizardPairBtn"));el("genQrBtn").click();
+  });
+  el("onboardingFinish").addEventListener("click",()=>{
+    if(!workspaceView.sharedPath)return;wizardDismissed=true;refreshOnboarding();
+  });
   el("overviewRefresh").addEventListener("click",async()=>{
     if(!invoke)return;
     await Promise.allSettled([refreshFileList(),refreshServerState(),pollQueue(),pollDevices()]);
@@ -339,7 +436,7 @@ async function init() {
   try {
     desktopVisible = await invoke("desktop_window_visible");
     const cfg = await invoke("get_config");
-    workspaceView.configured=true;workspaceView.sharedPath=cfg.shared_dir||null;
+    workspaceView.configured=true;workspaceView.sharedPath=cfg.shared_dir||null;workspaceView.readOnly=!!cfg.config_read_only;
     workspaceView.archive=cfg.server_url&&cfg.has_archive_token?"unknown":"not_configured";updateOverview();
     serverUrlInput.value = cfg.server_url || "";
     authTokenInput.value = "";
@@ -450,18 +547,7 @@ cleanupToggle.addEventListener("change", async () => {
   }
 });
 
-document.getElementById("saveDirBtn").addEventListener("click", async () => {
-  if (!invoke) return;
-  try {
-    const res = await invoke("set_shared_directory", { path: sharedDirInput.value.trim() });
-    localListRequest++;workspaceView.localFiles=null;fileListBody.replaceChildren();fileCount.textContent="";
-    workspaceView.sharedPath=res;workspaceView.configured=true;updateOverview();
-    dirStatus.textContent = `已启用沙箱隔离目录: ${res}`;
-    await refreshFileList();
-  } catch (err) {
-    dirStatus.textContent = `设置失败: ${err}`;
-  }
-});
+el("saveDirBtn").addEventListener("click",()=>saveSharedFolder(sharedDirInput.value));
 
 document.getElementById("refreshFilesBtn").addEventListener("click", refreshFileList);
 

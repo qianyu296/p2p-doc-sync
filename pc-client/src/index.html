@@ -8,6 +8,18 @@
 </defs></svg><div class="app-shell"><aside class="rail"><div class="brand"><span class="logo"><svg><use href="#i-logo"/></svg></span><b>Doc Sync</b></div><div class="workspace-label">个人工作区</div><nav aria-label="应用导航"><button type="button" class="nav" data-page-target="overview" aria-label="概览" aria-current="page"><svg aria-hidden="true"><use href="#i-home"/></svg><span>概览</span></button><button type="button" class="nav" data-page-target="files" aria-label="文件"><svg aria-hidden="true"><use href="#i-folder"/></svg><span>文件</span></button><button type="button" class="nav" data-page-target="transfer" aria-label="传输"><svg aria-hidden="true"><use href="#i-transfer"/></svg><span>传输</span></button><button type="button" class="nav" data-page-target="devices" aria-label="设备"><svg aria-hidden="true"><use href="#i-devices"/></svg><span>设备</span></button><button type="button" class="nav" data-page-target="settings" aria-label="设置"><svg aria-hidden="true"><use href="#i-settings"/></svg><span>设置</span></button></nav><div class="rail-footer"><span id="railState" class="status">工作区未读取</span><label class="sr-only" for="themeMode">外观</label><select id="themeMode" aria-label="外观"><option value="system">跟随系统</option><option value="light">浅色外观</option><option value="dark">深色外观</option></select></div></aside><main class="workspace"><div class="alerts"><p id="configReadOnlyNotice" class="status danger-text" hidden></p><p id="syncLog" class="status event-status" role="status" aria-live="polite">等待同步</p></div><section class="page" id="page-overview" aria-labelledby="title-overview">
   <div class="page-title"><div><h1 id="title-overview">概览</h1><p class="muted">共享文件、可信设备和同步状态</p></div><button class="secondary" id="overviewRefresh">刷新</button></div>
   <div class="card work-status"><div class="work-copy"><span class="work-icon" aria-hidden="true"><svg><use href="#i-devices"/></svg></span><div><h3 id="overviewTitle">正在读取工作区</h3><p id="overviewConnection" class="status" aria-live="polite">正在检查共享配置及存档状态</p></div></div><div class="row"><button data-page-target="files">打开文件</button><button data-page-target="devices" class="secondary">配对设备</button></div></div>
+  <section id="onboarding" class="card onboarding" aria-labelledby="onboardingTitle" hidden>
+    <div class="section-head onboarding-head"><div><h2 id="onboardingTitle">开始使用</h2><p class="status">在同一个局域网即可配对；不需要先配置服务器或中继。</p></div><button id="onboardingFinish" class="secondary" hidden>稍后配对</button></div>
+    <ol class="onboarding-steps" aria-label="首次使用进度"><li id="stepFolder">1. 选择共享位置</li><li id="stepPair">2. 扫码配对</li><li id="stepDone">3. 完成</li></ol>
+    <div id="wizardFolder">
+      <p>只选择希望其他授权设备读取的文件夹。选择之后，还需要确认保存。</p>
+      <div class="row"><button id="wizardBrowse">选择文件夹</button><button data-page-target="settings" class="secondary">手动输入路径</button></div>
+      <div id="wizardDraft" class="path-draft" hidden><p class="status">将共享以下位置</p><strong id="wizardPath"></strong><div class="row"><button id="wizardSave">确认共享此文件夹</button><button id="wizardCancel" class="secondary">取消</button></div></div>
+    </div>
+    <div id="wizardPair" hidden><p>打开手机 Doc Sync，在「我的」选择扫码。电脑核对并批准后，手机才可访问。</p><div class="row"><button id="wizardPairBtn">生成配对二维码</button></div></div>
+    <div id="wizardDone" hidden><p>共享位置已保存，至少一台可信设备已配对。现在可以使用手机读取共享文件；配对不代表设备当前在线。</p></div>
+    <p id="wizardMessage" class="status" role="status" aria-live="polite"></p>
+  </section>
   <div class="metrics">
     <button class="metric" data-page-target="files"><span>本地共享文件</span><strong id="metricFiles">—</strong><small>浏览文件 →</small></button>
     <button class="metric" data-page-target="devices"><span>可信配对设备</span><strong id="metricDevices">—</strong><small>管理设备 →</small></button>
@@ -124,8 +136,8 @@
   <div class="card">
     <h3>共享位置</h3>
     <div class="row">
-      <input type="text" id="sharedDir" aria-label="共享文件夹路径" style="width: 340px;" placeholder="例如 D:\Documents\Share" />
-      <button id="saveDirBtn">保存共享位置</button>
+      <input type="text" id="sharedDir" aria-label="共享文件夹路径" autocomplete="off" style="width: 340px;" placeholder="例如 D:\Documents\Share" />
+      <button id="saveDirBtn">保存共享位置</button><button id="browseDirBtn" class="secondary">浏览文件夹</button>
     </div>
     <p id="dirStatus" class="status">尚未配置共享目录</p>
   </div>
