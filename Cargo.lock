@@ -5086,6 +5086,7 @@ dependencies = [
  "iroh",
  "netdev",
  "rand 0.8.8",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5094,6 +5095,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tracing",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
