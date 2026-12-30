@@ -22,6 +22,10 @@ jobs:
         run: cargo test --locked -p shared-core -p archive-server -p mobile-core
       - name: Real isolated P2P loopback transport test
         run: cargo test --locked -p shared-core trusted_p2p::tests::real_local_quic_pair_read_and_revoke -- --ignored --nocapture
+      - name: Real private HTTPS relay-only integration (allowlist and application authorization)
+        run: cargo test --locked -p shared-core trusted_p2p::tests::real_self_hosted_relay_only_transfer_and_allowlist -- --ignored --nocapture
+      - name: Verify fail-closed relay deployment preflight
+        run: python3 relay_config_check.py --self-test
       - name: Actual archive roles, safe writes and private reachability metadata checks
         run: |
           cargo build --locked -p archive-server
