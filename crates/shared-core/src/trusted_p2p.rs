@@ -1221,6 +1221,97 @@ mod tests {
         assert!(slots.lock().unwrap().is_empty());
     }
 
+    enum LabRoute {
+        Direct(Vec<String>),
+        PrivateRelay(PeerReachability),
+    }
+
+    /// Baseline only: independent QUIC handshakes in a single isolated
+    /// environment. Real cross-NAT statistics require separate networks.
+    async fn sample_local_transfers(
+        phone: &TrustedP2pNode,
+        pc_id: NodeId,
+        token: &str,
+        route: LabRoute,
+        share: &Path,
+        output_directory: &Path,
+    ) {
+        use sha2::{Digest, Sha256};
+        let fixture: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(share.join("benchmark.bin"), &fixture).unwrap();
+        let expected = Sha256::digest(&fixture);
+        let output = output_directory.join("bench-received.bin");
+        let mut connect_ms = Vec::new();
+        let mut transfer_ms = Vec::new();
+        let mut rtts = Vec::new();
+        for _ in 0..10 {
+            let started = Instant::now();
+            let session = match &route {
+                LabRoute::Direct(addresses) => {
+                    phone.connect_by_id(&pc_id.to_string(), addresses).await
+                }
+                LabRoute::PrivateRelay(hints) => {
+                    phone
+                        .connect_by_reachability(&pc_id.to_string(), hints)
+                        .await
+                }
+            }
+            .expect("benchmark connection");
+            connect_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+            let started = Instant::now();
+            let receipt = session
+                .download_with_receipt(token, "benchmark.bin", &output)
+                .await
+                .unwrap();
+            transfer_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+            if let Some(rtt) = receipt.transport.last_rtt_ms {
+                rtts.push(rtt as f64);
+            }
+            assert_eq!(receipt.size_bytes, fixture.len() as u64);
+            assert_eq!(Sha256::digest(std::fs::read(&output).unwrap()), expected);
+            match &route {
+                LabRoute::Direct(_) => {
+                    assert!(receipt.transport.observed_direct);
+                    assert!(!receipt.transport.observed_relay);
+                }
+                LabRoute::PrivateRelay(_) => {
+                    assert!(receipt.transport.observed_relay);
+                    assert!(!receipt.transport.observed_direct);
+                }
+            }
+            std::fs::remove_file(&output).unwrap();
+            session
+                .conn
+                .close(0u32.into(), b"benchmark sample complete");
+            // Give the server's connection slot guard a chance to release.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        std::fs::remove_file(share.join("benchmark.bin")).unwrap();
+        fn percentile(values: &[f64], p: f64) -> f64 {
+            if values.is_empty() {
+                return 0.0;
+            }
+            let mut sorted = values.to_vec();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            sorted[((sorted.len() as f64 * p).ceil() as usize).saturating_sub(1)]
+        }
+        let label = match route {
+            LabRoute::Direct(_) => "local-direct",
+            LabRoute::PrivateRelay(_) => "local-private-relay",
+        };
+        println!(
+            "LAB_METRICS {}",
+            serde_json::json!({
+                "scope":"isolated local transport, not cross-NAT",
+                "route":label,"attempts":10,"successful":10,"bytes_each":fixture.len(),
+                "connect_ms_p50":percentile(&connect_ms,0.5),"connect_ms_p95":percentile(&connect_ms,0.95),
+                "transfer_ms_p50":percentile(&transfer_ms,0.5),"transfer_ms_p95":percentile(&transfer_ms,0.95),
+                "rtt_ms_p50":percentile(&rtts,0.5),
+                "sha256_matches":10,
+            })
+        );
+    }
+
     /// Real local HTTPS relay. No public services, no direct UDP transports,
     /// no disabled certificate validation, no user files. The relay itself
     /// enforces an identity allowlist, independently from application grants.
@@ -1342,7 +1433,7 @@ mod tests {
         let owner = Arc::new(Mutex::new(
             OwnerDeviceState::open(temp.path().join("registry.json")).unwrap(),
         ));
-        let sandbox = Arc::new(RwLock::new(Some(SharedSandbox::new(root).unwrap())));
+        let sandbox = Arc::new(RwLock::new(Some(SharedSandbox::new(&root).unwrap())));
         let serve = tokio::spawn({
             let pc = pc.clone();
             let owner = owner.clone();
@@ -1396,6 +1487,15 @@ mod tests {
             .iter()
             .any(|path| path.is_selected() && path.is_relay()));
         assert!(!session.conn.paths().iter().any(|path| path.is_ip()));
+        sample_local_transfers(
+            &phone,
+            pc_id,
+            &token,
+            LabRoute::PrivateRelay(hints.clone()),
+            &root,
+            temp.path(),
+        )
+        .await;
         // Stop the actual relay while both endpoints and their keys stay alive.
         // There must be no hidden public fallback or false successful response.
         server.shutdown().await.unwrap();
@@ -1692,6 +1792,15 @@ mod tests {
         assert_eq!(receipt.transport.last, SelectedPath::DirectIp);
 
         assert_eq!(std::fs::read(&out).unwrap(), b"trusted fixture");
+        sample_local_transfers(
+            &phone,
+            pc.node_id(),
+            &token,
+            LabRoute::Direct(vec![direct.to_string()]),
+            &root,
+            directory.path(),
+        )
+        .await;
         assert!(phone_session
             .download(&token, "../devices.json", &out)
             .await
