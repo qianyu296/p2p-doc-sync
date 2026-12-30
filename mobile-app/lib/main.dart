@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api_client.dart';
 import 'download_service.dart';
+import 'transfer_failure.dart';
 import 'models.dart';
 import 'preview_page.dart';
 import 'qr_scan_page.dart';
@@ -430,7 +431,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ),
       );
     } catch (e) {
-      _showSnack('下载/打开失败: $e');
+      _showSnack(safeDownloadError(e));
     } finally {
       _activeDownloads.remove(key);
       // Successful previews remain in the app cache for external file viewers.
@@ -678,7 +679,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ),
       );
     } catch (e) {
-      _showSnack('P2P 下载失败: $e');
+      _showSnack(safeDownloadError(e));
     } finally {
       _activeDownloads.remove(key);
       if (!previewOpened && destination != null) {

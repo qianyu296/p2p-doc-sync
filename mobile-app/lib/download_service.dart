@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'api_client.dart';
 import 'models.dart';
+import 'transfer_failure.dart';
 
 /// One candidate connection, in preference order. A P2P route indicates the
 /// addressing strategy we attempted, not proof of the actual QUIC network path.
@@ -149,6 +150,7 @@ Future<DownloadReceipt> downloadWithFallback({
 }) async {
   final destination = File(destPath);
   final failures = <String>[];
+  final reasons = <TransferFailureKind>[];
   final timer = Stopwatch()..start();
   for (final candidate in routes) {
     onAttempt?.call(candidate.route);
@@ -170,7 +172,7 @@ Future<DownloadReceipt> downloadWithFallback({
         if (transfer.sizeBytes < 0 ||
             !RegExp(r'^[0-9a-f]{64}$').hasMatch(transfer.sha256) ||
             await destination.length() != transfer.sizeBytes) {
-          throw const FileSystemException('P2P 文件完整性校验失败');
+          throw const TransferFailure(TransferFailureKind.integrity);
         }
       }
       return DownloadReceipt(
@@ -180,14 +182,15 @@ Future<DownloadReceipt> downloadWithFallback({
         failedRoutes: List.unmodifiable(failures),
         p2p: transfer,
       );
-    } catch (_) {
-      // Retain route names, not underlying exceptions that may contain URLs
-      // or connection details. Never show a file from a failed attempt.
+    } catch (error) {
+      // Preserve only sanitized categories; failures must not expose URLs,
+      // tokens, file paths or native exception strings.
       failures.add(candidate.route);
+      reasons.add(classifyTransferFailure(error).kind);
       if (await destination.exists()) await destination.delete();
     }
   }
-  throw StateError('所有下载链路失败：${failures.join(' → ')}');
+  throw DownloadAttemptsException(List.unmodifiable(reasons));
 }
 
 /// Each preview uses a separate cache directory to avoid same-name collisions.

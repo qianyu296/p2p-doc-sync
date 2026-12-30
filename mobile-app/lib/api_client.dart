@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:crypto/crypto.dart';
 
 import 'models.dart';
+import 'transfer_failure.dart';
 
 /// Keep this bootstrap format in sync with Rust's shared-core protocol.
 bool isValidAccessToken(String token) =>
@@ -236,7 +237,7 @@ class ArchiveApiClient {
           }
           if (resp.statusCode != 200) {
             invalid = [401, 403, 404].contains(resp.statusCode);
-            throw Exception('下载失败: HTTP ${resp.statusCode}');
+            throw TransferFailure.httpStatus(resp.statusCode);
           }
           final expectedSize = int.tryParse(
             resp.headers['x-p2p-file-size'] ?? '',

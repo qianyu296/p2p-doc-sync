@@ -8,6 +8,7 @@ import 'package:ffi/ffi.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'models.dart';
+import 'transfer_failure.dart';
 
 typedef _FreeStringC = Void Function(Pointer<Utf8>);
 typedef _FreeStringDart = void Function(Pointer<Utf8>);
@@ -365,7 +366,7 @@ class RustBridge {
           final data = res['data'] as Map<String, dynamic>;
           return P2pTransferReceipt.fromJson(data);
         }
-        throw Exception(res['error'] ?? 'P2P 下载失败');
+        throw TransferFailure.native(res['error']);
       } finally {
         calloc.free(nidPtr);
         calloc.free(addrsPtr);
