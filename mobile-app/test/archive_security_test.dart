@@ -139,6 +139,8 @@ void main() {
       expect(reader.mobileAllowed, isTrue);
       expect(reader.canDelete, isFalse);
       expect(reader.canUpload, isFalse);
+      expect(reader.canHistoryRead, isFalse);
+      expect(reader.canHistoryRestore, isFalse);
       mode = 1;
       expect((await api.getSession()).mobileAllowed, isFalse);
       mode = 2;
@@ -149,4 +151,49 @@ void main() {
       await server.close(force: true);
     }
   });
+  test('independent history grant and preview-bound restore use device routes', () async {
+    final server=await HttpServer.bind(InternetAddress.loopbackIPv4,0);
+    final id=List.filled(64,'a').join();
+    final snapshot=List.filled(64,'b').join();
+    final digest=List.filled(64,'c').join();
+    final version={'id':id,'relative_path':'folder/doc.txt','size_bytes':3,'saved_at':100,'reason':'delete','sha256':digest};
+    var restored=false;
+    server.listen((request) async {
+      expect(request.headers.value('Authorization'),'Bearer $goodToken');
+      request.response.headers.contentType=ContentType.json;
+      if(request.uri.path=='/api/session'){
+        request.response.write(jsonEncode({'admin':false,'device_id':'device','permissions':{
+          'read':true,'upload':true,'delete':false,'history_read':true,'history_restore':true}}));
+      }else if(request.uri.path=='/api/history'){
+        expect(request.uri.queryParameters['limit'],'30');
+        request.response.write(jsonEncode({'versions':[version],'next_after':null,'history_used_bytes':3,'history_limit_bytes':10,'total_records':1}));
+      }else if(request.uri.path=='/api/history/$id/preview'){
+        request.response.write(jsonEncode({'version':version,'current':{'state':'present','version':snapshot},'current_size_bytes':5}));
+      }else if(request.uri.path=='/api/history/$id/restore'){
+        expect(request.method,'POST');
+        final body=jsonDecode(await utf8.decoder.bind(request).join()) as Map;
+        expect(body['expected_current'],{'state':'present','version':snapshot});
+        restored=true;
+        request.response.write(jsonEncode({'used_bytes':3,'limit_bytes':100,'warning_reached':false,'is_full':false}));
+      }else{
+        request.response.statusCode=403;
+      }
+      await request.response.close();
+    });
+    try{
+      final api=ArchiveApiClient(baseUrl:'http://127.0.0.1:${server.port}',authToken:goodToken);
+      final session=await api.getSession();
+      expect(session.mobileAllowed,isTrue);
+      expect(session.canHistoryRead,isTrue);
+      expect(session.canHistoryRestore,isTrue);
+      final page=await api.listHistory();
+      expect(page.versions.single.id,id);
+      final preview=await api.previewHistory(id);
+      expect(preview.targetExists,isTrue);
+      await api.restoreHistory(preview);
+      expect(restored,isTrue);
+      await expectLater(api.previewHistory('../unsafe'),throwsFormatException);
+    }finally{await server.close(force:true);}
+  });
+
 }
