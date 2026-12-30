@@ -1,0 +1,185 @@
+name: Publish verified release candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: "Successful main Build & Verify run"
+        required: true
+        type: string
+      lab_run_id:
+        description: "Successful Artifact Integration Lab run for this build"
+        required: true
+        type: string
+      expected_sha:
+        description: "Exact main commit used by the build and lab"
+        required: true
+        type: string
+      tag:
+        description: "New prerelease tag (e.g. v0.1.0-rc.1)"
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: publish-verified-candidate
+  cancel-in-progress: false
+
+env:
+  BUILD_RUN_ID: ${{ inputs.build_run_id }}
+  LAB_RUN_ID: ${{ inputs.lab_run_id }}
+  EXPECTED_SHA: ${{ inputs.expected_sha }}
+  RELEASE_TAG: ${{ inputs.tag }}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify exact main build and integration run
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$BUILD_RUN_ID" =~ ^[1-9][0-9]*$ && "$LAB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*$ ]]
+          git merge-base --is-ancestor "$EXPECTED_SHA" "$GITHUB_SHA"
+          git diff --exit-code --no-ext-diff --no-renames "$EXPECTED_SHA" "$GITHUB_SHA" -- . ':(exclude).github/workflows/publish-candidate.yml'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID" > "$RUNNER_TEMP/build.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$LAB_RUN_ID" > "$RUNNER_TEMP/lab.json"
+          attempt="$(python3 artifact_manifest.py verify-run --repository "$GITHUB_REPOSITORY" --sha "$EXPECTED_SHA" --run-id "$BUILD_RUN_ID" --run-json "$RUNNER_TEMP/build.json")"
+          echo "attempt=$attempt" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          temp=Path(os.environ['RUNNER_TEMP'])
+          repository=os.environ['GITHUB_REPOSITORY']
+          build=json.loads((temp/'build.json').read_text())
+          lab=json.loads((temp/'lab.json').read_text())
+          assert build['head_branch']=='main' and build['event'] in ('push','workflow_dispatch')
+          assert lab['id']==int(os.environ['LAB_RUN_ID'])
+          assert lab['head_sha']==os.environ['EXPECTED_SHA'] and lab['head_branch']=='main'
+          assert lab['path']=='.github/workflows/artifact-integration-lab.yml'
+          assert lab['event']=='workflow_dispatch' and lab['status']=='completed' and lab['conclusion']=='success'
+          assert lab['repository']['full_name']==lab['head_repository']['full_name']==repository
+          PY
+          if git ls-remote --exit-code --tags origin "refs/tags/$RELEASE_TAG"; then
+            echo "::error::Release tag already exists; refusing overwrite"
+            exit 1
+          else
+            test "$?" = "2"
+          fi
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "::error::Release already exists; refusing overwrite"
+            exit 1
+          fi
+      - name: Download exact verified build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ env.BUILD_RUN_ID }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: build-artifacts
+      - name: Download exact integration evidence
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ env.LAB_RUN_ID }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: lab-reports
+      - name: Verify manifests and actual test results, assemble release assets
+        env:
+          BUILD_ATTEMPT: ${{ steps.gate.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, shutil, tarfile
+          from pathlib import Path
+          from zipfile import ZipFile, ZIP_DEFLATED
+          from artifact_manifest import EXPECTED, MANIFEST, digest, verify
+          root=Path('build-artifacts')
+          reports=Path('lab-reports')
+          out=Path('release-assets'); out.mkdir()
+          repo=os.environ['GITHUB_REPOSITORY']; sha=os.environ['EXPECTED_SHA']
+          run=int(os.environ['BUILD_RUN_ID']); attempt=int(os.environ['BUILD_ATTEMPT'])
+          assert {p.name for p in root.iterdir()}==set(EXPECTED)
+          manifests={kind:verify(root/kind,repo,sha,run,attempt,kind) for kind in EXPECTED}
+          reports_data={}
+          for platform in ('windows','linux','android'):
+              report=reports/f'{platform}-functional-report'/('server-test-report.json' if platform=='linux' else f'{platform}-result.json')
+              data=json.loads(report.read_text())
+              assert str(data['tested_build_run'])==str(run) and data['commit']==sha
+              reports_data[platform]=data
+          win=reports_data['windows']; lin=reports_data['linux']; android=reports_data['android']
+          assert win['tests']==win['passed']==6 and win['actual_pc_executable'] is True
+          assert len(lin['results'])==12 and all(r['pass'] is True for r in lin['results'])
+          assert all(android[field] is True for field in ('installed','listed','previewed','diagnostic_safe','revocation'))
+          arm=root/'android-apk-arm64-v8a'; x64=root/'android-apk-x86_64'
+          assert (arm/'pubspec.lock').read_bytes()==(x64/'pubspec.lock').read_bytes()
+          shutil.copyfile(arm/'app-arm64-v8a-release.apk',out/'p2p-doc-sync-android-arm64-v8a.apk')
+          shutil.copyfile(x64/'app-x86_64-release.apk',out/'p2p-doc-sync-android-x86_64.apk')
+          windows=root/'windows-binaries'
+          with ZipFile(out/'p2p-doc-sync-windows-x64.zip','w',ZIP_DEFLATED,compresslevel=6) as z:
+              for name in (*EXPECTED['windows-binaries'],MANIFEST):
+                  z.write(windows/name,name)
+          linux=root/'archive-server-linux'
+          (linux/'archive-server').chmod(0o755)
+          with tarfile.open(out/'p2p-doc-sync-server-linux-x64.tar.gz','w:gz') as tar:
+              for name in (*EXPECTED['archive-server-linux'],MANIFEST):
+                  tar.add(linux/name,arcname=name,recursive=False)
+          with ZipFile(out/'artifact-manifests.zip','w',ZIP_DEFLATED) as z:
+              for kind in sorted(EXPECTED):
+                  z.write(root/kind/MANIFEST,f'{kind}/{MANIFEST}')
+              z.write(arm/'pubspec.lock','pubspec.lock')
+          assets=sorted(out.iterdir())
+          (out/'SHA256SUMS.txt').write_text(''.join(f'{digest(p)}  {p.name}\n' for p in assets),encoding='utf-8')
+          for p in sorted(out.iterdir()):
+              print(f'{p.name}: {p.stat().st_size} bytes')
+          PY
+      - name: Create intact GitHub prerelease and publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          ## P2P Doc Sync $RELEASE_TAG · 实机试用候选版
+
+          从 main 提交 \`$EXPECTED_SHA\` 构建。此版本用于安装和真实网络验收，不是正式稳定版或生产部署。
+          
+          ### 下载
+          - **Windows x64**：\`p2p-doc-sync-windows-x64.zip\` 解压，包含 pc-client.exe 和 archive-server.exe。需要 WebView2；尚未进行正式代码签名。
+          - **Android ARM64**：\`p2p-doc-sync-android-arm64-v8a.apk\`，绝大多数现代安卓手机。Android x86_64 APK 适用模拟器及对应设备。两者为 Release 模式测试包，不是生产签名渠道版本。
+          - **Linux x64**：\`p2p-doc-sync-server-linux-x64.tar.gz\` 解压后包含 archive-server。仅按运维手册配置独立随机凭据、回环监听和 HTTPS 反向代理；不要将裸 HTTP 暴露公网。
+          - \`SHA256SUMS.txt\` 校验发布资产；\`artifact-manifests.zip\` 包含原始构建 SHA/运行编号和各文件哈希。
+
+          ### 本次改动
+          可信设备独立授权、私有中继（默认关闭公共中继）、端到端文件完整性、断点续传、冲突保护、历史版本与安全恢复、两端界面和连接诊断、依赖锁及回归门禁。
+
+          ### 验证
+          - [main 完整构建](https://github.com/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID) 全绿。
+          - [精确产物联调](https://github.com/$GITHUB_REPOSITORY/actions/runs/$LAB_RUN_ID) 全绿：Windows 6 项实际程序、Linux 12 项服务、Android 15 x86_64 模拟器安装/连接/预览/授权撤销。
+          - ARM64 已构建及校验，未做实体手机实测；独立真实网络/NAT、自有中继生产部署、正式签名和升级回滚真实验收仍见 #12。升级前备份既有数据与配置；旧客户端需同步升级。参见仓库 README、OPERATIONS_RUNBOOK.md 和 SELF_HOSTED_RELAY.md。
+          EOF
+          gh release create "$RELEASE_TAG" release-assets/* --target "$EXPECTED_SHA" --title "P2P Doc Sync $RELEASE_TAG · 实机试用" --notes-file "$RUNNER_TEMP/notes.md" --prerelease --draft
+          gh release view "$RELEASE_TAG" --json tagName,targetCommitish,isDraft,isPrerelease,assets > "$RUNNER_TEMP/release.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          release=json.loads((Path(os.environ['RUNNER_TEMP'])/'release.json').read_text())
+          expected={p.name:p.stat().st_size for p in Path('release-assets').iterdir()}
+          assert release['tagName']==os.environ['RELEASE_TAG'] and release['targetCommitish']==os.environ['EXPECTED_SHA']
+          assert release['isDraft'] and release['isPrerelease']
+          assert {a['name']:a['size'] for a in release['assets']}==expected
+          PY
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease
+          gh release view "$RELEASE_TAG" --json tagName,isDraft,isPrerelease,url,assets
