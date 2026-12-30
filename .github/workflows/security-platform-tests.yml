@@ -122,7 +122,7 @@ jobs:
         run: flutter analyze lib --no-fatal-infos
       - name: Run targeted Flutter security and download tests
         working-directory: mobile-app
-        run: flutter test test/download_service_test.dart test/archive_security_test.dart test/identity_vault_test.dart test/secure_credentials_test.dart test/preview_text_test.dart
+        run: flutter test test/download_service_test.dart test/archive_security_test.dart test/identity_vault_test.dart test/secure_credentials_test.dart test/preview_text_test.dart test/product_shell_test.dart
 
   android-native-typecheck:
     name: Android ARM64 Rust core type-check (no APK)
@@ -142,3 +142,4 @@ jobs:
           export AR_aarch64_linux_android="$tc/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
           cargo check --locked --target aarch64-linux-android -p mobile-core
+

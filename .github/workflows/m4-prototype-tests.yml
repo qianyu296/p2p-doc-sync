@@ -2,10 +2,10 @@ name: M4 Interface Prototype Tests
 on:
   push:
     branches: [ 'feat/**', 'fix/**', main, master ]
-    paths: [ 'M4_UI_PROTOTYPE.html', 'M4_UI_PROTOTYPE_TEST.cjs', '.github/workflows/m4-prototype-tests.yml' ]
+    paths: [ 'M4_UI_PROTOTYPE.html', 'M4_UI_PROTOTYPE_TEST.cjs', 'pc-client/src/**', 'pc-client/desktop-ui-test.cjs', '.github/workflows/m4-prototype-tests.yml' ]
   pull_request:
     branches: [ main, master ]
-    paths: [ 'M4_UI_PROTOTYPE.html', 'M4_UI_PROTOTYPE_TEST.cjs', '.github/workflows/m4-prototype-tests.yml' ]
+    paths: [ 'M4_UI_PROTOTYPE.html', 'M4_UI_PROTOTYPE_TEST.cjs', 'pc-client/src/**', 'pc-client/desktop-ui-test.cjs', '.github/workflows/m4-prototype-tests.yml' ]
 permissions:
   contents: read
 concurrency:
@@ -33,6 +33,14 @@ jobs:
           fi
           node --check M4_UI_PROTOTYPE_TEST.cjs
           node M4_UI_PROTOTYPE_TEST.cjs
+      - name: Verify actual Tauri frontend with isolated backend fixture
+        env:
+          NODE_PATH: /tmp/doc-sync-ui-lab/node_modules
+        run: |
+          export CHROMIUM_PATH="$(command -v google-chrome || command -v chromium || true)"
+          node --check pc-client/src/main.js
+          node --check pc-client/desktop-ui-test.cjs
+          node pc-client/desktop-ui-test.cjs
       - name: Save mock visual evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -41,4 +49,6 @@ jobs:
           path: |
             /tmp/m4-light.png
             /tmp/m4-dark.png
+            /tmp/desktop-ui-light.png
+            /tmp/desktop-ui-dark.png
           if-no-files-found: ignore
