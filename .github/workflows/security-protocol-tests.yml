@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   trusted-protocol:
-    name: Pairing, authorization, persistence and loopback QUIC
+    name: Iroh 1.7 pairing, migration, authorization and loopback QUIC
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:

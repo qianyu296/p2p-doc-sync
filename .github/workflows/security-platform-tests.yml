@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   windows-dpapi:
-    name: Windows protected identity and archive credential runtime tests (no desktop package)
+    name: Windows protected identity, sandbox and iroh 1.7 desktop check (no package)
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -89,3 +89,22 @@ jobs:
       - name: Run targeted Flutter security and download tests
         working-directory: mobile-app
         run: flutter test test/download_service_test.dart test/archive_security_test.dart test/identity_vault_test.dart test/secure_credentials_test.dart
+
+  android-native-typecheck:
+    name: Android ARM64 Rust core type-check (no APK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Check Android native core with the runner NDK
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_ROOT:-${ANDROID_NDK_LATEST_HOME}}"
+          tc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$tc/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$tc/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          cargo check --locked --target aarch64-linux-android -p mobile-core
