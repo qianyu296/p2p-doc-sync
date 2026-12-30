@@ -170,7 +170,7 @@ async function init() {
     await listen("sync-status", (event) => {
       const { state, message, quota } = event.payload;
       syncLog.textContent = `同步状态: ${message}`;
-      syncLog.className = state === "full" ? "status danger-text" : state === "warning" ? "status warn" : "status";
+      syncLog.className = state === "full" ? "status danger-text" : state === "warning" || state === "conflict" ? "status warn" : "status";
       if (quota) {
         renderQuota(quota);
       }
@@ -483,8 +483,11 @@ async function refreshSyncQueue() {
   try {
     const state = await invoke("sync_queue_status");
     place.textContent = state.available
-      ? `待同步 ${state.pending} · 待重试 ${state.retrying} · 已确认上传 ${state.completed} · ${state.message}`
+      ? `待同步 ${state.pending} · 待重试 ${state.retrying} · 冲突待处理 ${state.conflicts || 0} · 已确认上传 ${state.completed} · ${state.message}`
       : state.message || "同步任务暂不可用";
+    if (state.conflicts > 0 && Array.isArray(state.conflict_paths)) {
+      place.textContent += `；冲突文件：${state.conflict_paths.join("、")}${state.conflicts > state.conflict_paths.length ? " 等" : ""}`;
+    }
     document.getElementById("pauseSyncBtn").textContent = state.paused ? "恢复同步" : "暂停同步";
   } catch (_) { place.textContent = "同步任务正在初始化"; }
 }
