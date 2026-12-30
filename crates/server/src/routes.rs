@@ -36,13 +36,33 @@ use tokio_util::io::ReaderStream;
 pub struct AppState {
     pub config: Arc<RwLock<ServerConfig>>,
     pub sandbox: Arc<SharedSandbox>,
-    pub peers: Arc<RwLock<HashMap<String, PeerStatus>>>,
+    pub peers: Arc<RwLock<HashMap<String, PeerRecord>>>,
     pub archive_auth: Arc<RwLock<ArchiveAuthStore>>,
     pub auth_failures: Arc<Mutex<FailureBudget<IpAddr>>>,
     pub auth_backoff_slots: Arc<Semaphore>,
     pub request_slots: Arc<Semaphore>,
     pub download_slots: Arc<Semaphore>,
     pub write_guard: Arc<Mutex<()>>,
+}
+
+const PEER_ONLINE_TTL: Duration = Duration::from_secs(45);
+const PEER_RECORD_TTL: Duration = Duration::from_secs(24 * 3600);
+
+/// Use monotonic arrival time to decide liveness; a wall-clock adjustment
+/// must not make stale network addresses appear online again.
+pub struct PeerRecord {
+    status: PeerStatus,
+    received: Instant,
+}
+impl PeerRecord {
+    fn fresh_status(&self, now: Instant) -> PeerStatus {
+        let mut status = self.status.clone();
+        status.online = now.saturating_duration_since(self.received) < PEER_ONLINE_TTL;
+        if !status.online {
+            status.reachability = PeerReachability::default();
+        }
+        status
+    }
 }
 
 #[derive(Serialize)]
@@ -561,38 +581,33 @@ async fn peer_heartbeat(
     } else {
         req.iroh_node_id.clone()
     };
-    let now = Utc::now();
+    let now = Instant::now();
     let mut peers = state.peers.write().await;
-    peers.retain(|_, p| (now - p.last_seen).num_hours() < 24);
+    peers.retain(|_, p| now.saturating_duration_since(p.received) < PEER_RECORD_TTL);
     if !peers.contains_key(&identity) && peers.len() >= 128 {
         return StatusCode::SERVICE_UNAVAILABLE;
     }
     peers.insert(
         identity.clone(),
-        PeerStatus {
-            device_id: req.device_id,
-            iroh_node_id: identity,
-            online: true,
-            last_seen: now,
-            reachability: hints,
+        PeerRecord {
+            received: now,
+            status: PeerStatus {
+                device_id: req.device_id,
+                iroh_node_id: identity,
+                online: true,
+                last_seen: Utc::now(),
+                reachability: hints,
+            },
         },
     );
     StatusCode::OK
 }
 
 async fn list_peers(State(state): State<AppState>) -> Json<Vec<PeerStatus>> {
-    let peers = state.peers.read().await;
-    let now = Utc::now();
-    let list = peers
-        .values()
-        .cloned()
-        .map(|mut p| {
-            // Mark peer offline if no heartbeat in the last 45 seconds.
-            p.online = (now - p.last_seen).num_seconds() < 45;
-            p
-        })
-        .collect();
-    Json(list)
+    let mut peers = state.peers.write().await;
+    let now = Instant::now();
+    peers.retain(|_, peer| now.saturating_duration_since(peer.received) < PEER_RECORD_TTL);
+    Json(peers.values().map(|peer| peer.fresh_status(now)).collect())
 }
 
 async fn get_cleanup_settings(State(state): State<AppState>) -> Json<CleanupSettings> {
@@ -616,4 +631,42 @@ async fn update_cleanup_settings(
         auto_cleanup_enabled: cfg.auto_cleanup_enabled,
         retention_days: cfg.retention_days,
     })
+}
+
+#[cfg(test)]
+mod peer_liveness_tests {
+    use super::*;
+    #[test]
+    fn monotonic_heartbeat_expiry_hides_stale_dial_hints() {
+        let received = Instant::now();
+        let record = PeerRecord {
+            received,
+            status: PeerStatus {
+                device_id: "fixture".into(),
+                iroh_node_id: "fixture".into(),
+                online: true,
+                last_seen: Utc::now() + chrono::Duration::days(30), // wall clock deliberately wrong
+                reachability: PeerReachability {
+                    wire: 1,
+                    direct_addrs: vec!["192.168.1.20:4321".into()],
+                    relay_url: Some("https://relay.example.test/".into()),
+                },
+            },
+        };
+        assert!(
+            record
+                .fresh_status(received + Duration::from_secs(44))
+                .online
+        );
+        assert_eq!(
+            record
+                .fresh_status(received + Duration::from_secs(44))
+                .reachability
+                .wire,
+            1
+        );
+        let stale = record.fresh_status(received + Duration::from_secs(45));
+        assert!(!stale.online);
+        assert_eq!(stale.reachability, PeerReachability::default());
+    }
 }
