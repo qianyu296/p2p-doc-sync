@@ -79,6 +79,25 @@ class SecureCredentials {
     await prefs.remove('auth_token');
   }
 
+  // Only remove a credential verified to belong to this exact configuration.
+  static Future<void> removeArchiveTokenIfMatches(
+    String url,
+    String token,
+    SharedPreferences prefs,
+  ) async {
+    final stored = await _storage.read(key: 'archive_config_v1');
+    if (stored != null) {
+      final record = jsonDecode(stored) as Map<String, dynamic>;
+      if (record['url'] == url && record['token'] == token) {
+        await _storage.delete(key: 'archive_config_v1');
+      }
+    }
+    if (prefs.getString('server_url') == url &&
+        prefs.getString('auth_token') == token) {
+      await prefs.remove('auth_token');
+    }
+  }
+
   static String _peerKey(String nodeId) => 'trusted_peer_token_${nodeId}';
 
   static Future<String?> readPeerToken(String nodeId) =>

@@ -79,6 +79,16 @@ class ArchiveApiClient {
     }
   }
 
+  Future<ArchiveSession> getSession() async {
+    final response = await _request('GET', '/api/session');
+    if (response.statusCode != 200) {
+      throw Exception('设备授权验证失败: HTTP ${response.statusCode}');
+    }
+    return ArchiveSession.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
   Future<QuotaStatus> getQuota() async {
     final resp = await _request(
       'GET',

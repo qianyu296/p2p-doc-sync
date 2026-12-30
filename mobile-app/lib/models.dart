@@ -15,7 +15,8 @@ class FileEntry {
     return FileEntry(
       relativePath: json['relative_path'] as String,
       sizeBytes: (json['size_bytes'] as num).toInt(),
-      modifiedAt: DateTime.tryParse(json['modified_at']?.toString() ?? '') ??
+      modifiedAt:
+          DateTime.tryParse(json['modified_at']?.toString() ?? '') ??
           DateTime.now(),
       isDir: json['is_dir'] as bool? ?? false,
     );
@@ -82,7 +83,8 @@ class PeerStatus {
       deviceId: json['device_id'] as String? ?? '',
       irohNodeId: json['iroh_node_id'] as String? ?? '',
       online: json['online'] as bool? ?? false,
-      lastSeen: DateTime.tryParse(json['last_seen']?.toString() ?? '') ??
+      lastSeen:
+          DateTime.tryParse(json['last_seen']?.toString() ?? '') ??
           DateTime.now(),
     );
   }
@@ -119,13 +121,13 @@ class LanQrPayload {
   }
 
   Map<String, dynamic> toJson() => {
-        'version': version,
-        'device_name': deviceName,
-        'iroh_node_id': irohNodeId,
-        'lan_addrs': lanAddrs,
-        'token': token,
-        if (serverUrl != null) 'server_url': serverUrl,
-      };
+    'version': version,
+    'device_name': deviceName,
+    'iroh_node_id': irohNodeId,
+    'lan_addrs': lanAddrs,
+    'token': token,
+    if (serverUrl != null) 'server_url': serverUrl,
+  };
 }
 
 class CleanupSettings {
@@ -143,4 +145,35 @@ class CleanupSettings {
       retentionDays: (json['retention_days'] as num?)?.toInt() ?? 3,
     );
   }
+}
+
+// The archive credential is independent from the PC's P2P device grant.
+class ArchiveSession {
+  final bool admin;
+  final String? deviceId;
+  final bool canRead;
+  final bool canUpload;
+  final bool canDelete;
+
+  const ArchiveSession({
+    required this.admin,
+    this.deviceId,
+    required this.canRead,
+    required this.canUpload,
+    required this.canDelete,
+  });
+
+  factory ArchiveSession.fromJson(Map<String, dynamic> json) {
+    final permissions = json['permissions'] as Map<String, dynamic>;
+    return ArchiveSession(
+      admin: json['admin'] as bool,
+      deviceId: json['device_id'] as String?,
+      canRead: permissions['read'] as bool,
+      canUpload: permissions['upload'] as bool,
+      canDelete: permissions['delete'] as bool,
+    );
+  }
+
+  bool get mobileAllowed =>
+      !admin && deviceId != null && deviceId!.isNotEmpty && canRead;
 }

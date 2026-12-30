@@ -53,6 +53,10 @@ class _HomePageState extends State<HomePage> {
   String? _lanError;
 
   QuotaStatus? _quota;
+  ArchiveSession? _archiveSession;
+  int _cloudGeneration = 0;
+  bool _savingArchiveSettings = false;
+  ArchiveApiClient? _verifiedArchive;
   List<FileEntry> _cloudFiles = const [];
   List<PeerStatus> _onlinePeers = const [];
   PeerStatus? get _onlinePc => selectOnlinePeer(_onlinePeers, _pairedPc);
@@ -106,7 +110,9 @@ class _HomePageState extends State<HomePage> {
     }
     try {
       final savedToken = await SecureCredentials.loadArchiveToken(
-          prefs, _serverUrlController.text.trim());
+        prefs,
+        _serverUrlController.text.trim(),
+      );
       if (savedToken != null) _tokenController.text = savedToken;
     } catch (_) {
       _cloudError = '安全存储中的存档凭据不可用，请重新配置';
@@ -128,8 +134,10 @@ class _HomePageState extends State<HomePage> {
           await prefs.remove('paired_pc');
         } else {
           // Store only non-secret metadata in preferences.
-          await prefs.setString('paired_pc',
-              jsonEncode({...pair.toJson(), 'token': ''}));
+          await prefs.setString(
+            'paired_pc',
+            jsonEncode({...pair.toJson(), 'token': ''}),
+          );
           _pairedPc = LanQrPayload.fromJson({...metadata, 'token': token});
         }
       } catch (_) {
@@ -144,81 +152,111 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _saveSettings() async {
+    if (_savingArchiveSettings) return;
+    _savingArchiveSettings = true;
+    final candidate = ArchiveApiClient(
+      baseUrl: _serverUrlController.text.trim(),
+      authToken: _tokenController.text.trim(),
+    );
     try {
-      validateArchiveSettings(
-        _serverUrlController.text.trim(), _tokenController.text.trim());
-    } on FormatException catch (e) {
-      _showSnack(e.message);
-      return;
-    }
-    try {
+      validateArchiveSettings(candidate.baseUrl, candidate.authToken);
+      final session = await candidate.getSession();
+      if (!session.mobileAllowed) {
+        throw const FormatException('手机须使用电脑签发的独立读取令牌，不能使用管理员 Token');
+      }
       final prefs = await SharedPreferences.getInstance();
-      final url = _serverUrlController.text.trim();
-      await SecureCredentials.saveArchiveToken(url, _tokenController.text.trim(), prefs);
-      if (!await prefs.setString('server_url', url)) {
+      await SecureCredentials.saveArchiveToken(
+        candidate.baseUrl,
+        candidate.authToken,
+        prefs,
+      );
+      if (!await prefs.setString('server_url', candidate.baseUrl)) {
         throw const FormatException('服务器地址未能保存');
       }
-      _onlinePeers = const [];
-      _cloudFiles = const [];
-      _quota = null;
-      _showSnack('服务器配置已安全保存');
+      _showSnack('独立设备凭据已安全保存');
       await _refreshCloud();
-    } catch (_) {
-      _showSnack('安全存储保存失败，未确认服务器配置');
+    } catch (e) {
+      _showSnack('服务器配置未确认: $e');
+    } finally {
+      _savingArchiveSettings = false;
     }
   }
 
-  ArchiveApiClient get _api => ArchiveApiClient(
-        baseUrl: _serverUrlController.text.trim(),
-        authToken: _tokenController.text.trim(),
-      );
+  ArchiveApiClient get _api =>
+      _verifiedArchive ?? (throw const FormatException('请先连接并验证独立设备凭据'));
 
   Future<void> _refreshCloud() async {
+    if (!mounted) return;
+    final generation = ++_cloudGeneration;
+    final candidate = ArchiveApiClient(
+      baseUrl: _serverUrlController.text.trim(),
+      authToken: _tokenController.text.trim(),
+    );
     setState(() {
       _loadingCloud = true;
       _cloudError = null;
+      _verifiedArchive = null;
+      _archiveSession = null;
+      _onlinePeers = const [];
+      _cloudFiles = const [];
+      _quota = null;
     });
     try {
+      final session = await candidate.getSession();
+      if (!mounted || generation != _cloudGeneration) return;
+      if (session.admin) {
+        final prefs = await SharedPreferences.getInstance();
+        await SecureCredentials.removeArchiveTokenIfMatches(
+          candidate.baseUrl,
+          candidate.authToken,
+          prefs,
+        );
+        if (mounted && _tokenController.text.trim() == candidate.authToken) {
+          _tokenController.clear();
+        }
+        throw const FormatException('管理员 Token 不能在手机使用；请在电脑签发独立设备令牌');
+      }
+      if (!session.mobileAllowed) {
+        throw const FormatException('此设备没有存档读取权限');
+      }
       final results = await Future.wait([
-        _api.getQuota(),
-        _api.listFiles(),
-        _api.listPeers(),
-        _api.getCleanupSettings(),
+        candidate.getQuota(),
+        candidate.listFiles(),
+        candidate.listPeers(),
+        candidate.getCleanupSettings(),
       ]);
+      if (!mounted || generation != _cloudGeneration) return;
       final peers = results[2] as List<PeerStatus>;
-      final online = peers.where((p) => p.online).toList();
       final cleanup = results[3] as CleanupSettings;
       setState(() {
+        _verifiedArchive = candidate;
+        _archiveSession = session;
         _quota = results[0] as QuotaStatus;
         _cloudFiles = results[1] as List<FileEntry>;
-        _onlinePeers = online;
+        _onlinePeers = peers.where((p) => p.online).toList();
         _autoCleanup = cleanup.autoCleanupEnabled;
       });
     } catch (e) {
-      if (mounted) {
+      if (mounted && generation == _cloudGeneration)
         setState(() {
           _cloudError = e.toString();
+          _verifiedArchive = null;
+          _archiveSession = null;
           _onlinePeers = const [];
+          _cloudFiles = const [];
+          _quota = null;
         });
-      }
     } finally {
-      if (mounted) setState(() => _loadingCloud = false);
-    }
-  }
-
-  Future<void> _toggleCleanup(bool enabled) async {
-    try {
-      final res = await _api.setCleanupSettings(enabled: enabled);
-      setState(() => _autoCleanup = res.autoCleanupEnabled);
-      _showSnack(res.autoCleanupEnabled
-          ? '已开启自动清理 3 天前文档（按 mtime）'
-          : '已关闭自动清理（默认永久存档）');
-    } catch (e) {
-      _showSnack('更新失败: $e');
+      if (mounted && generation == _cloudGeneration)
+        setState(() => _loadingCloud = false);
     }
   }
 
   Future<void> _deleteCloudFile(FileEntry file) async {
+    if (_archiveSession?.canDelete != true) {
+      _showSnack('此设备没有删除存档权限');
+      return;
+    }
     try {
       final updated = await _api.deleteFile(file.relativePath);
       setState(() {
@@ -244,8 +282,10 @@ class _HomePageState extends State<HomePage> {
         paired: _pairedPc,
         onlinePeers: _onlinePeers,
       );
-      destination =
-          await createPreviewDestination(await getTemporaryDirectory(), file.fileName);
+      destination = await createPreviewDestination(
+        await getTemporaryDirectory(),
+        file.fileName,
+      );
       final destPath = destination.path;
       final usedRoute = await downloadWithFallback(
         routes: routes,
@@ -306,18 +346,26 @@ class _HomePageState extends State<HomePage> {
     if (raw == null || raw.isEmpty || !mounted) return;
     try {
       final payload = RustBridge.parseQr(raw);
-      if (payload.version != 2 || !isValidAccessToken(payload.token) ||
-          payload.irohNodeId.isEmpty || payload.lanAddrs.isEmpty) {
+      if (payload.version != 2 ||
+          !isValidAccessToken(payload.token) ||
+          payload.irohNodeId.isEmpty ||
+          payload.lanAddrs.isEmpty) {
         throw const FormatException('请使用电脑端新版一次性配对二维码');
       }
       // The QR token is an invite, not a credential. The server URL/Token are
       // independent and must never be overwritten by a QR scan.
       final response = await RustBridge.requestDevicePairing(
-        nodeId: payload.irohNodeId, lanAddrs: payload.lanAddrs,
-        invite: payload.token, label: 'Android 手机');
+        nodeId: payload.irohNodeId,
+        lanAddrs: payload.lanAddrs,
+        invite: payload.token,
+        label: 'Android 手机',
+      );
       if (!mounted) return;
       setState(() {
-        _pendingPair = LanQrPayload.fromJson({...payload.toJson(), 'token': ''});
+        _pendingPair = LanQrPayload.fromJson({
+          ...payload.toJson(),
+          'token': '',
+        });
         _pendingRequestId = response['request_id'] as String;
         _pendingFingerprint = response['device_node_id'] as String;
         _lanError = null;
@@ -335,29 +383,37 @@ class _HomePageState extends State<HomePage> {
     setState(() => _claimingPair = true);
     try {
       final response = await RustBridge.claimDevicePairing(
-        nodeId: pending.irohNodeId, lanAddrs: pending.lanAddrs,
-        requestId: request);
+        nodeId: pending.irohNodeId,
+        lanAddrs: pending.lanAddrs,
+        requestId: request,
+      );
       if (response['status'] == 'waiting') {
         _showSnack('等待电脑端批准');
         return;
       }
       final token = response['token'];
-      if (response['status'] != 'granted' || token is! String ||
+      if (response['status'] != 'granted' ||
+          token is! String ||
           !isValidAccessToken(token) ||
           response['device_node_id'] != _pendingFingerprint) {
         throw const FormatException('授权响应不匹配');
       }
       final prefs = await SharedPreferences.getInstance();
       await SecureCredentials.writePeerToken(pending.irohNodeId, token);
-      if (!await prefs.setString('paired_pc',
-          jsonEncode({...pending.toJson(), 'token': ''}))) {
+      if (!await prefs.setString(
+        'paired_pc',
+        jsonEncode({...pending.toJson(), 'token': ''}),
+      )) {
         await SecureCredentials.deletePeerToken(pending.irohNodeId);
         throw const FormatException('配对元数据保存失败，请在电脑端撤销旧申请后重试');
       }
       if (!mounted) return;
       final previous = _pairedPc;
       setState(() {
-        _pairedPc = LanQrPayload.fromJson({...pending.toJson(), 'token': token});
+        _pairedPc = LanQrPayload.fromJson({
+          ...pending.toJson(),
+          'token': token,
+        });
         _pendingPair = null;
         _pendingRequestId = null;
         _pendingFingerprint = null;
@@ -410,10 +466,11 @@ class _HomePageState extends State<HomePage> {
       files.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
       if (mounted) setState(() => _lanFiles = files);
     } catch (e) {
-      if (mounted) setState(() {
-        _lanFiles = const [];
-        _lanError = e.toString();
-      });
+      if (mounted)
+        setState(() {
+          _lanFiles = const [];
+          _lanError = e.toString();
+        });
     } finally {
       if (mounted) setState(() => _loadingLan = false);
     }
@@ -426,8 +483,10 @@ class _HomePageState extends State<HomePage> {
     File? destination;
     var previewOpened = false;
     try {
-      destination =
-          await createPreviewDestination(await getTemporaryDirectory(), file.fileName);
+      destination = await createPreviewDestination(
+        await getTemporaryDirectory(),
+        file.fileName,
+      );
       final destPath = destination.path;
       _showSnack('正在通过局域网 P2P 下载...');
       final bytes = await RustBridge.p2pDownloadFile(
@@ -498,20 +557,20 @@ class _HomePageState extends State<HomePage> {
       ),
       body: IndexedStack(
         index: _tabIndex,
-        children: [
-          _buildCloudTab(),
-          _buildLanTab(),
-          _buildSettingsTab(),
-        ],
+        children: [_buildCloudTab(), _buildLanTab(), _buildSettingsTab()],
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tabIndex,
         onDestinationSelected: (idx) => setState(() => _tabIndex = idx),
         destinations: const [
           NavigationDestination(
-              icon: Icon(Icons.cloud_done_outlined), label: '文档库'),
+            icon: Icon(Icons.cloud_done_outlined),
+            label: '文档库',
+          ),
           NavigationDestination(
-              icon: Icon(Icons.qr_code_scanner), label: '局域网'),
+            icon: Icon(Icons.qr_code_scanner),
+            label: '局域网',
+          ),
           NavigationDestination(icon: Icon(Icons.settings), label: '设置'),
         ],
       ),
@@ -523,10 +582,10 @@ class _HomePageState extends State<HomePage> {
     final barColor = quota == null
         ? Colors.blue
         : quota.isFull
-            ? Colors.red
-            : quota.warningReached
-                ? Colors.amber
-                : Colors.green;
+        ? Colors.red
+        : quota.warningReached
+        ? Colors.amber
+        : Colors.green;
 
     return RefreshIndicator(
       onRefresh: _refreshCloud,
@@ -552,8 +611,8 @@ class _HomePageState extends State<HomePage> {
                           _onlinePc != null
                               ? '电脑在线 (${_onlinePc!.deviceId}) · 优先走 P2P'
                               : _onlinePeers.isNotEmpty
-                                  ? '未匹配到唯一电脑 · 从服务器存档下载'
-                                  : '电脑离线 · 从 10GB 服务器存档下载',
+                              ? '未匹配到唯一电脑 · 从服务器存档下载'
+                              : '电脑离线 · 从 10GB 服务器存档下载',
                           style: const TextStyle(fontWeight: FontWeight.w600),
                         ),
                       ),
@@ -570,7 +629,11 @@ class _HomePageState extends State<HomePage> {
                     const SizedBox(height: 6),
                     Text(
                       '服务器空间: ${(quota.usedBytes / (1024 * 1024)).toStringAsFixed(2)} MB / ${(quota.limitBytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB'
-                      '${quota.isFull ? '（已满）' : quota.warningReached ? '（超过 90%）' : ''}',
+                      '${quota.isFull
+                          ? '（已满）'
+                          : quota.warningReached
+                          ? '（超过 90%）'
+                          : ''}',
                       style: TextStyle(fontSize: 12, color: barColor),
                     ),
                   ],
@@ -581,8 +644,10 @@ class _HomePageState extends State<HomePage> {
           if (_cloudError != null)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 12),
-              child: Text('连接服务器失败: $_cloudError',
-                  style: const TextStyle(color: Colors.red)),
+              child: Text(
+                '连接服务器失败: $_cloudError',
+                style: const TextStyle(color: Colors.red),
+              ),
             ),
           if (_loadingCloud && _cloudFiles.isEmpty)
             const Padding(
@@ -602,7 +667,9 @@ class _HomePageState extends State<HomePage> {
                 subtitle: Text('${file.relativePath} · ${file.formattedSize}'),
                 trailing: IconButton(
                   icon: const Icon(Icons.delete_outline, color: Colors.red),
-                  onPressed: () => _deleteCloudFile(file),
+                  onPressed: _archiveSession?.canDelete == true
+                      ? () => _deleteCloudFile(file)
+                      : null,
                 ),
                 onTap: () => _openCloudFile(file),
               ),
@@ -626,7 +693,9 @@ class _HomePageState extends State<HomePage> {
                 Text(
                   pc == null ? '未配对电脑（无网局域网模式）' : '已配对: ${pc.deviceName}',
                   style: const TextStyle(
-                      fontSize: 16, fontWeight: FontWeight.w600),
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
                 const SizedBox(height: 6),
                 if (pc != null)
@@ -637,8 +706,10 @@ class _HomePageState extends State<HomePage> {
                 if (_pendingPair != null)
                   SelectableText('待审批设备指纹：${_pendingFingerprint ?? ""}'),
                 if (pc != null)
-                  const Text('只读授权：文件回传待安全写入能力验证后开放',
-                      style: TextStyle(color: Colors.grey, fontSize: 12)),
+                  const Text(
+                    '只读授权：文件回传待安全写入能力验证后开放',
+                    style: TextStyle(color: Colors.grey, fontSize: 12),
+                  ),
                 const SizedBox(height: 12),
                 Wrap(
                   spacing: 8,
@@ -661,11 +732,13 @@ class _HomePageState extends State<HomePage> {
                       ),
                     if (_pendingPair != null)
                       OutlinedButton(
-                        onPressed: _claimingPair ? null : () => setState(() {
-                          _pendingPair = null;
-                          _pendingRequestId = null;
-                          _pendingFingerprint = null;
-                        }),
+                        onPressed: _claimingPair
+                            ? null
+                            : () => setState(() {
+                                _pendingPair = null;
+                                _pendingRequestId = null;
+                                _pendingFingerprint = null;
+                              }),
                         child: const Text('取消申请'),
                       ),
                   ],
@@ -677,8 +750,10 @@ class _HomePageState extends State<HomePage> {
         if (_lanError != null)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 12),
-            child: Text('P2P 错误: $_lanError',
-                style: const TextStyle(color: Colors.red)),
+            child: Text(
+              'P2P 错误: $_lanError',
+              style: const TextStyle(color: Colors.red),
+            ),
           ),
         if (_loadingLan)
           const Padding(
@@ -709,9 +784,10 @@ class _HomePageState extends State<HomePage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('服务器连接设置',
-                    style:
-                        TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                const Text(
+                  '服务器连接设置',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                ),
                 const SizedBox(height: 12),
                 TextField(
                   controller: _serverUrlController,
@@ -726,7 +802,8 @@ class _HomePageState extends State<HomePage> {
                   controller: _tokenController,
                   obscureText: true,
                   decoration: const InputDecoration(
-                    labelText: '访问 Token',
+                    labelText: '独立设备访问 Token',
+                    helperText: '请在电脑端签发独立读取凭据，不能使用管理员 Token',
                     border: OutlineInputBorder(),
                   ),
                 ),
@@ -743,9 +820,9 @@ class _HomePageState extends State<HomePage> {
         Card(
           child: SwitchListTile(
             title: const Text('自动清理 3 天前文档'),
-            subtitle: const Text('按文件最后修改时间 (mtime) 清理服务器存档，不动电脑本地'),
+            subtitle: const Text('此设置由管理员在电脑端修改，手机仅可查看'),
             value: _autoCleanup,
-            onChanged: _toggleCleanup,
+            onChanged: null,
           ),
         ),
         const SizedBox(height: 12),
