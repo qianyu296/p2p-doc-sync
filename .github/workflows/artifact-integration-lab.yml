@@ -49,7 +49,7 @@ jobs:
                   tmp=pathlib.Path(d); root=tmp/'archive'; root.mkdir()
                   with socket.socket() as sock:
                       sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
-                  token=secrets.token_hex(24)
+                  token=secrets.token_hex(32)
                   env=dict(os.environ,ARCHIVE_LISTEN_ADDR=f'127.0.0.1:{port}',ARCHIVE_STORAGE_DIR=str(root),ARCHIVE_AUTH_TOKEN=token,ARCHIVE_AUTO_CLEANUP='false')
                   with (tmp/'server.log').open('w+') as log:
                       p=subprocess.Popen([str(EXE)],env=env,cwd=tmp,stdout=log,stderr=subprocess.STDOUT)
@@ -184,7 +184,7 @@ jobs:
           with tempfile.TemporaryDirectory(prefix='p2p-windows-lab-') as d:
               root=pathlib.Path(d); archive=root/'archive'; share=root/'share'; config=root/'appdata'/'p2p-doc-sync'
               archive.mkdir(); share.mkdir(); config.mkdir(parents=True)
-              token=secrets.token_hex(24)
+              token=secrets.token_hex(32)
               with socket.socket() as sock:
                   sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
               url=f'http://127.0.0.1:{port}'
@@ -301,7 +301,7 @@ jobs:
           apk=pathlib.Path('artifacts/android/app-x86_64-release.apk').resolve()
           exe=pathlib.Path('artifacts/server/archive-server').resolve()
           package='com.local.p2p_doc_sync_mobile'
-          token='lab'+secrets.token_hex(8)
+          token=secrets.token_hex(32)
           port=18080
           def adb(*args,timeout=30,check=True):
               return subprocess.run(['adb',*map(str,args)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=timeout,check=check).stdout
