@@ -301,6 +301,8 @@ void main() {
         expect(req.uri.pathSegments.last, '中文 空格.bin');
         expect(req.uri.pathSegments[2], 'download-verified');
         req.response.headers.set('X-P2P-Integrity', 'sha256-trailer-v1');
+        req.response.headers.set('X-P2P-File-Offset', '0');
+        req.response.headers.set('X-P2P-Version', paired.token);
         req.response.headers.set('X-P2P-File-Size', expected.length.toString());
         req.response.contentLength = expected.length + 32;
         for (var i = 0; i < 24; i++) {
@@ -330,40 +332,37 @@ void main() {
     },
   );
 
-  test(
-    'HTTP failed and incomplete responses leave no partial destination',
-    () async {
-      final root = await Directory.systemTemp.createTemp('p2p-http-test-');
-      addTearDown(() => root.delete(recursive: true));
-      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      addTearDown(() => server.close(force: true));
-      server.listen((req) async {
-        if (req.uri.path.endsWith('missing.txt')) {
-          req.response.statusCode = 404;
-          await req.response.close();
-        } else {
-          final socket = await req.response.detachSocket(writeHeaders: false);
-          socket.add(
-            'HTTP/1.1 200 OK\r\nX-P2P-Integrity: sha256-trailer-v1\r\nX-P2P-File-Size: 30\r\nContent-Length: 62\r\nConnection: close\r\n\r\nshort'
-                .codeUnits,
-          );
-          await socket.flush();
-          await socket.close();
-        }
-      });
-      final api = ArchiveApiClient(
-        baseUrl: 'http://127.0.0.1:${server.port}',
-        authToken:
-            'a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3',
-      );
-      for (final name in ['missing.txt', 'truncated.txt']) {
-        final path = '${root.path}/$name';
-        await expectLater(api.downloadFile(name, path), throwsA(anything));
-        expect(await File(path).exists(), isFalse);
+  test('HTTP failed and incomplete responses leave no partial destination', () async {
+    final root = await Directory.systemTemp.createTemp('p2p-http-test-');
+    addTearDown(() => root.delete(recursive: true));
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((req) async {
+      if (req.uri.path.endsWith('missing.txt')) {
+        req.response.statusCode = 404;
+        await req.response.close();
+      } else {
+        final socket = await req.response.detachSocket(writeHeaders: false);
+        socket.add(
+          'HTTP/1.1 200 OK\r\nX-P2P-Integrity: sha256-trailer-v1\r\nX-P2P-File-Size: 30\r\nX-P2P-File-Offset: 0\r\nX-P2P-Version: ${paired.token}\r\nContent-Length: 62\r\nConnection: close\r\n\r\nshort'
+              .codeUnits,
+        );
+        await socket.flush();
+        await socket.close();
       }
-      expect(await root.list().toList(), isEmpty);
-    },
-  );
+    });
+    final api = ArchiveApiClient(
+      baseUrl: 'http://127.0.0.1:${server.port}',
+      authToken:
+          'a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3',
+    );
+    for (final name in ['missing.txt', 'truncated.txt']) {
+      final path = '${root.path}/$name';
+      await expectLater(api.downloadFile(name, path), throwsA(anything));
+      expect(await File(path).exists(), isFalse);
+    }
+    expect(await root.list().toList(), isEmpty);
+  });
 
   test('archive rejects missing or wrong SHA-256 without overwriting old file; zero-byte verifies', () async {
     final root = await Directory.systemTemp.createTemp('p2p-http-integrity-');
@@ -378,6 +377,8 @@ void main() {
           .bytes;
       if (name != 'legacy') {
         req.response.headers.set('X-P2P-Integrity', 'sha256-trailer-v1');
+        req.response.headers.set('X-P2P-File-Offset', '0');
+        req.response.headers.set('X-P2P-Version', paired.token);
         req.response.headers.set('X-P2P-File-Size', body.length.toString());
         req.response.contentLength = body.length + 32;
       } else {
@@ -404,4 +405,109 @@ void main() {
     expect(await empty.length(), 0);
     expect(await root.list().length, 2);
   });
+
+  for (final scenario in [
+    'resume',
+    'replacement',
+    'digest-only',
+    'corrupt-prefix',
+    'credential-change',
+  ]) {
+    final changeVersion = scenario == 'replacement';
+    final digestOnly = scenario == 'digest-only';
+    final corruptPrefix = scenario == 'corrupt-prefix';
+    final credentialChange = scenario == 'credential-change';
+    test('durable interrupted download: $scenario', () async {
+      final root = await Directory.systemTemp.createTemp('p2p-resume-test-');
+      addTearDown(() => root.delete(recursive: true));
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final body = List<int>.generate(128 * 1024, (i) => i % 251);
+      final newer = List<int>.generate(body.length, (i) => (i + 1) % 251);
+      final version = sha256.convert(body).toString();
+      final newVersion = sha256.convert(newer).toString();
+      final calls = <int>[];
+      final versions = <String?>[];
+      server.listen((req) async {
+        final offset = int.parse(
+          req.headers.value('X-P2P-Resume-Offset') ?? '0',
+        );
+        calls.add(offset);
+        versions.add(req.headers.value('X-P2P-Resume-Version'));
+        if (calls.length == 1) {
+          final socket = await req.response.detachSocket(writeHeaders: false);
+          socket.add(
+            ('HTTP/1.1 200 OK\r\n'
+                    'X-P2P-Integrity: sha256-trailer-v1\r\n'
+                    'X-P2P-File-Size: ${body.length}\r\n'
+                    'X-P2P-File-Offset: 0\r\nX-P2P-Version: $version\r\n'
+                    'Content-Length: ${body.length + 32}\r\nConnection: close\r\n\r\n')
+                .codeUnits,
+          );
+          socket.add(body.sublist(0, digestOnly ? body.length : 65536));
+          await socket.flush();
+          // Give the receiver time to persist bytes before simulating loss.
+          await Future<void>.delayed(const Duration(milliseconds: 150));
+          await socket.close();
+          return;
+        }
+        if (changeVersion && offset > 0) {
+          req.response.statusCode = 409;
+          await req.response.close();
+          return;
+        }
+        final selected = changeVersion ? newer : body;
+        req.response.headers.set('X-P2P-Integrity', 'sha256-trailer-v1');
+        req.response.headers.set('X-P2P-File-Size', '${selected.length}');
+        req.response.headers.set('X-P2P-File-Offset', '$offset');
+        req.response.headers.set(
+          'X-P2P-Version',
+          changeVersion ? newVersion : version,
+        );
+        req.response.contentLength = selected.length - offset + 32;
+        req.response.add(selected.sublist(offset));
+        req.response.add(sha256.convert(selected).bytes);
+        await req.response.close();
+      });
+      final cache = Directory('${root.path}/cache');
+      ArchiveApiClient client({String? token}) => ArchiveApiClient(
+        baseUrl: 'http://127.0.0.1:${server.port}',
+        authToken: token ?? paired.token,
+        resumeRoot: cache,
+      );
+      final old = File('${root.path}/old.txt');
+      await old.writeAsString('previous valid file');
+      await expectLater(
+        client().downloadFile('doc', old.path),
+        throwsA(anything),
+      );
+      expect(await old.readAsString(), 'previous valid file');
+      final partial = (await cache.list().toList())
+          .whereType<File>()
+          .singleWhere((x) => x.path.endsWith('.part'));
+      final expectedOffset = digestOnly ? body.length : 65536;
+      expect(await partial.length(), expectedOffset);
+      if (corruptPrefix) {
+        await partial.writeAsBytes(
+          List<int>.filled(expectedOffset, 255),
+          flush: true,
+        );
+      }
+      final dest = '${root.path}/new.txt';
+      final result = await client(token: credentialChange ? newVersion : null)
+          .downloadFile('doc', dest);
+      expect(await result.readAsBytes(), changeVersion ? newer : body);
+      expect(
+        calls,
+        credentialChange
+            ? [0, 0]
+            : changeVersion || corruptPrefix
+            ? [0, expectedOffset, 0]
+            : [0, expectedOffset],
+      );
+      expect(versions[1], credentialChange ? null : version);
+      expect(await partial.exists(), credentialChange);
+      expect(await old.readAsString(), 'previous valid file');
+    });
+  }
 }
