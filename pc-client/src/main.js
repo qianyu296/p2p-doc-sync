@@ -167,12 +167,32 @@ async function init() {
         pollQueue(); pollDevices(); refreshFileList(); refreshServerFiles();
       }
     });
+    await listen("upload-progress", (event) => {
+      const p=event.payload;
+      const total=Math.max(0,Number(p.total_bytes)||0);
+      const ack=Math.min(total,Math.max(0,Number(p.acknowledged_bytes)||0));
+      const resumed=Math.max(0,Number(p.resumed_bytes)||0);
+      const area=document.getElementById("transferProgressArea");
+      const bar=document.getElementById("transferProgressBar");
+      area.hidden=false;
+      area.dataset.phase=p.phase;
+      bar.max=Math.max(1,total);
+      bar.value=total===0 && p.phase==="complete" ? 1 : ack;
+      const mib=(v)=>(v/1048576).toFixed(1)+" MB";
+      const phase=p.phase==="complete" ? "已提交" : p.phase==="verifying" ? "服务器校验并提交中" : "已确认分块";
+      document.getElementById("transferProgressText").textContent=`${p.relative_path} · ${phase} ${mib(ack)} / ${mib(total)}${resumed>0 ? " · 断点恢复 "+mib(resumed):""}`;
+    });
     await listen("sync-status", (event) => {
       const { state, message, quota } = event.payload;
       syncLog.textContent = `同步状态: ${message}`;
       syncLog.className = state === "full" ? "status danger-text" : state === "warning" || state === "conflict" ? "status warn" : "status";
       if (quota) {
         renderQuota(quota);
+      }
+      if (["error","offline","conflict","full"].includes(state)) {
+        const progress=document.getElementById("transferProgressText");
+        const area=document.getElementById("transferProgressArea");
+        if (!area.hidden && area.dataset.phase !== "complete" && !progress.textContent.endsWith(" · 当前任务暂停/待重试")) progress.textContent += " · 当前任务暂停/待重试";
       }
       if (state === "synced" && shouldPoll()) {
         refreshFileList();

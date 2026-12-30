@@ -55,6 +55,10 @@
     <p id="dirStatus" class="status">尚未配置共享目录</p>
     <p id="configReadOnlyNotice" class="status danger-text" hidden></p>
     <p id="syncLog" class="status">同步状态：待命中</p>
+    <div id="transferProgressArea" hidden>
+      <progress id="transferProgressBar" value="0" max="1" style="width:100%;"></progress>
+      <p id="transferProgressText" class="status"></p>
+    </div>
     <div class="row" style="margin-top: 10px;">
       <span id="syncQueueStatus" class="status">同步任务正在加载</span>
       <button id="pauseSyncBtn" class="secondary">暂停同步</button>
