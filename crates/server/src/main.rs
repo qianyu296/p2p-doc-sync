@@ -19,7 +19,7 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter("info")
         .init();
 
-    let config = ServerConfig::default();
+    let config = ServerConfig::from_env()?;
     std::fs::create_dir_all(&config.storage_dir)?;
 
     let sandbox = Arc::new(SharedSandbox::new(&config.storage_dir)?);
@@ -47,7 +47,7 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let app = build_router(state).layer(CorsLayer::permissive());
-    let listener = tokio::net::TcpListener::bind(&config.listen_addr).await?;
+    let listener = tokio::net::TcpListener::bind(config.listen_addr).await?;
     info!("archive-server listening on {}", config.listen_addr);
     axum::serve(listener, app).await?;
     Ok(())

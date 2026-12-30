@@ -85,7 +85,7 @@ async fn require_auth(
     let Some(token) = auth_header.and_then(|v| v.strip_prefix("Bearer ")) else {
         return Err(StatusCode::UNAUTHORIZED);
     };
-    if token != expected {
+    if !shared_core::protocol::is_valid_access_token(&expected) || token != expected {
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(next.run(req).await)
