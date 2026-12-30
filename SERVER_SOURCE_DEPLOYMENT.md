@@ -29,7 +29,7 @@ sudo install -d -m 0755 -o "$(id -un)" /opt/p2p-doc-sync/releases/"$TAG"
 git clone --depth 1 --branch "$TAG" https://github.com/qianyu296/p2p-doc-sync.git /opt/p2p-doc-sync/releases/"$TAG"
 cd /opt/p2p-doc-sync/releases/"$TAG"
 git rev-parse HEAD   # 与该版本 Releases 页面公布的提交逐字核对
-CARGO_BUILD_JOBS=1 ./deploy/archive/build-source.sh
+CARGO_BUILD_JOBS=1 sh ./deploy/archive/build-source.sh
 ```
 
 构建脚本调用 `cargo build --locked --release -p archive-server`，不升级依赖或改动 Git，也拒绝在有 `ARCHIVE_AUTH_TOKEN` 的环境中构建。源代码产生的本机 `target/release/archive-server` 仅在服务器本地运行；不必把它上传为客户端发布附件。生产服务采用 `run-source.sh`，启动前检查凭据格式和私有路径，再执行已构建程序（不在含生产令牌的环境中执行 Cargo build script）。同一 tag/提交用新的干净 checkout 构建，不覆盖运行中的 checkout。首次构建可能下载 Cargo.lock 锁定依赖；之后 systemd 运行不需要联网下载或构建。
@@ -80,7 +80,7 @@ sudo systemctl status p2p-doc-sync-archive --no-pager
 python3 deploy/archive/preflight.py --probe http://127.0.0.1:8080
 ```
 
-如果 `current` 已存在，不能覆盖正在运行的版本链接；先按升级流程。单元以专用账号运行且源代码与本机程序只读，数据目录可写。构建和部署账户与服务账号应分离；服务账号不应有修改源码、安装脚本、二进制、Nginx 配置或凭据文件的权限。单机排查可以在独立测试目录使用 `ARCHIVE_*` 环境变量运行 `./deploy/archive/run-source.sh`，必须由拥有私有目录的非 root 账号执行，不要在 shell 历史中写令牌。预检脚本拒绝空/弱令牌、非回环地址、相互包含或不安全的私有目录。
+如果 `current` 已存在，不能覆盖正在运行的版本链接；先按升级流程。单元以专用账号运行且源代码与本机程序只读，数据目录可写。构建和部署账户与服务账号应分离；服务账号不应有修改源码、安装脚本、二进制、Nginx 配置或凭据文件的权限。单机排查可以在独立测试目录使用 `ARCHIVE_*` 环境变量运行 `sh ./deploy/archive/run-source.sh`，必须由拥有私有目录的非 root 账号执行，不要在 shell 历史中写令牌。预检脚本拒绝空/弱令牌、非回环地址、相互包含或不安全的私有目录。
 
 ## 5. Nginx HTTPS 反代（域名或 IP）
 
