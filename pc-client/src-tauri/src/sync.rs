@@ -1,4 +1,5 @@
 use crate::config::PcConfig;
+use crate::sync_admission::{self, Admission, WorkerBusy};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use shared_core::sync_journal::{
@@ -29,6 +30,8 @@ pub struct SyncQueueStatus {
     pub conflict_actions: Vec<ConflictInfo>,
     pub paused: bool,
     pub available: bool,
+    /// True during actual scan/hash/upload/conflict activity.
+    pub worker_busy: bool,
     pub message: String,
 }
 impl SyncQueueStatus {
@@ -48,6 +51,7 @@ impl SyncQueueStatus {
             conflict_actions: Vec::new(),
             paused,
             available,
+            worker_busy: false,
             message: message.into(),
         }
     }
@@ -73,6 +77,9 @@ enum RemotePreview {
     Present { version: String, sha256: String, size_bytes: u64 },
 }
 impl RemotePreview {
+    fn expects_absence(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
     fn valid(&self) -> bool {
         match self {
             Self::Absent => true,
@@ -122,6 +129,8 @@ struct DeferAction {
     copy: bool,
     overwrite: Option<OverwriteIntent>,
     created: Instant,
+    admission: Arc<Admission>,
+    started: oneshot::Sender<()>,
     reply: oneshot::Sender<Result<Option<String>, String>>,
 }
 
@@ -134,6 +143,7 @@ pub struct SyncManager {
     force_scan: Arc<AtomicBool>,
     retry_requested: Arc<AtomicBool>,
     status: Arc<RwLock<SyncQueueStatus>>,
+    worker_busy: Arc<AtomicBool>,
     overwrite_intent: Mutex<Option<OverwriteIntent>>,
 }
 
@@ -152,6 +162,7 @@ impl SyncManager {
         let force_scan = Arc::new(AtomicBool::new(false));
         let retry_requested = Arc::new(AtomicBool::new(false));
         let status = Arc::new(RwLock::new(SyncQueueStatus::default()));
+        let worker_busy = Arc::new(AtomicBool::new(false));
         tauri::async_runtime::spawn(run_sync_worker(
             app.clone(),
             config.clone(),
@@ -162,6 +173,7 @@ impl SyncManager {
             force_scan.clone(),
             retry_requested.clone(),
             status.clone(),
+            worker_busy.clone(),
         ));
 
         // Background heartbeat loop so the server knows PC is online for WAN P2P
@@ -212,6 +224,7 @@ impl SyncManager {
             force_scan,
             retry_requested,
             status,
+            worker_busy,
             overwrite_intent: Mutex::new(None),
         })
     }
@@ -255,8 +268,15 @@ impl SyncManager {
         if path.len() > 4096 || !shared_core::integrity::is_valid_sha256(&action_id) {
             return Err("无效冲突任务".into());
         }
-        let long_action = copy || overwrite.is_some();
+        if self.worker_busy.load(Ordering::Acquire) {
+            return Err(sync_admission::BUSY_MESSAGE.into());
+        }
+        if !self.status.read().await.available {
+            return Err("同步任务暂不可用，请刷新".into());
+        }
+        let admission = Arc::new(Admission::default());
         let (reply, rx) = oneshot::channel();
+        let (started, started_rx) = oneshot::channel();
         self.defer_tx
             .try_send(DeferAction {
                 path,
@@ -264,18 +284,14 @@ impl SyncManager {
                 copy,
                 overwrite,
                 created: Instant::now(),
+                admission: admission.clone(),
+                started,
                 reply,
             })
-            .map_err(|_| "同步任务繁忙，请稍后重试".to_string())?;
-        let wait = if long_action {
-            Duration::from_secs(4 * 3600 + 180)
-        } else {
-            Duration::from_secs(30)
-        };
-        tokio::time::timeout(wait, rx)
-            .await
-            .map_err(|_| "等待处理超时，请刷新状态后重试".to_string())?
-            .map_err(|_| "同步任务暂不可用".to_string())?
+            .map_err(|_| sync_admission::BUSY_MESSAGE.to_string())?;
+        sync_admission::wait_for_result(
+            &admission, started_rx, rx, Duration::from_secs(3),
+        ).await
     }
     pub async fn keep_remote(&self, path: String, action_id: String) -> Result<(), String> {
         self.conflict_choice(path, action_id, false, None)
@@ -298,6 +314,9 @@ impl SyncManager {
         &self, sb: SharedSandbox, path: String, action_id: String,
     ) -> Result<OverwritePreviewView, String> {
         *self.overwrite_intent.lock().await = None;
+        if self.worker_busy.load(Ordering::Acquire) {
+            return Err(sync_admission::BUSY_MESSAGE.into());
+        }
         if !self.still_conflict(&path, &action_id).await {
             return Err("冲突任务已变化，请刷新".into());
         }
@@ -368,7 +387,9 @@ impl SyncManager {
     }
 
     pub async fn queue_status(&self) -> SyncQueueStatus {
-        self.status.read().await.clone()
+        let mut view = self.status.read().await.clone();
+        view.worker_busy = self.worker_busy.load(Ordering::Acquire);
+        view
     }
 
     pub async fn toggle_pause(&self) -> Result<bool, String> {
@@ -476,11 +497,19 @@ async fn run_sync_worker(
     force_scan: Arc<AtomicBool>,
     retry_requested: Arc<AtomicBool>,
     status: Arc<RwLock<SyncQueueStatus>>,
+    worker_busy: Arc<AtomicBool>,
 ) {
     let client = match crate::config::archive_upload_client() {
         Ok(client) => client,
         Err(_) => {
             set_queue_status(&status, None, false, false, "同步客户端暂不可用").await;
+            return;
+        }
+    };
+    let chunk_client = match crate::config::archive_upload_chunk_client() {
+        Ok(client) => client,
+        Err(_) => {
+            set_queue_status(&status, None, false, false, "同步分块客户端暂不可用").await;
             return;
         }
     };
@@ -575,6 +604,7 @@ async fn run_sync_worker(
         let force = force_scan.swap(false, Ordering::AcqRel);
         let should_scan = scan_requested.swap(false, Ordering::AcqRel) || force || verify_startup;
         if should_scan {
+            let _busy = WorkerBusy::enter(&worker_busy);
             if let Err(_) = reconcile_current(&sb, j, force, verify_startup, now).await {
                 // Keep the durable queue intact until a complete scan succeeds.
                 last_scan = Instant::now();
@@ -636,6 +666,13 @@ async fn run_sync_worker(
                     .send(Err("任务等待过久，请重新确认操作".into()));
                 continue;
             }
+            if !action.admission.try_start() {
+                // UI already reported that this action was not admitted.
+                // Never perform a delayed change after that outcome.
+                continue;
+            }
+            let _busy = WorkerBusy::enter(&worker_busy);
+            let _ = action.started.send(());
             let result = async {
                 let stamp = j
                     .conflict_stamp(&action.path, &action.action_id)
@@ -668,9 +705,10 @@ async fn run_sync_worker(
                             return Err("覆盖预览过期或同步范围变化，请重新确认".into());
                         }
                     }
-                    upload_single_file(&app, &client, &cfg, file, &action.path,
+                    upload_single_file(&app, &client, &chunk_client, &cfg, file, &action.path,
                         UploadGuard { base_sha256: intent.remote.baseline(),
                             base_version: intent.remote.version(),
+                            base_absent: intent.remote.expects_absence(),
                             local_sha256: Some(&intent.local_sha256) })
                         .await.map_err(|failure| failure.message)?
                 } else if let Some(target) = destination.as_deref() {
@@ -686,7 +724,7 @@ async fn run_sync_worker(
                     }
                     // Guarded upload without any remote baseline: a different
                     // existing destination is a conflict, never an overwrite.
-                    upload_single_file(&app, &client, &cfg, file, target, UploadGuard::default())
+                    upload_single_file(&app, &client, &chunk_client, &cfg, file, target, UploadGuard::default())
                         .await
                         .map_err(|failure| failure.message)?
                 } else {
@@ -822,9 +860,11 @@ async fn run_sync_worker(
         let baseline = j
             .last_confirmed_digest(&task.relative_path)
             .map(str::to_owned);
+        let _busy = WorkerBusy::enter(&worker_busy);
         match upload_single_file(
             &app,
             &client,
+            &chunk_client,
             &cfg,
             opened,
             &task.relative_path,
@@ -939,12 +979,14 @@ fn relative_watch_path(root: &Path, path: &Path) -> Option<String> {
 struct UploadGuard<'a> {
     base_sha256: Option<&'a str>,
     base_version: Option<&'a str>,
+    base_absent: bool,
     local_sha256: Option<&'a str>,
 }
 
 async fn upload_single_file(
     app: &AppHandle,
     client: &reqwest::Client,
+    chunk_client: &reqwest::Client,
     cfg: &PcConfig,
     opened: std::fs::File,
     rel_path: &str,
@@ -976,6 +1018,7 @@ async fn upload_single_file(
     use crate::archive_upload::UploadTransferError;
     let result = crate::archive_upload::upload(
         client,
+        chunk_client,
         &cfg.server_url,
         &cfg.auth_token,
         &mut file,
@@ -984,6 +1027,7 @@ async fn upload_single_file(
         &digest,
         guard.base_sha256,
         guard.base_version,
+        guard.base_absent,
         |progress| {
             let _ = app.emit(
                 "upload-progress",
@@ -1097,3 +1141,4 @@ mod tests {
         ));
     }
 }
+

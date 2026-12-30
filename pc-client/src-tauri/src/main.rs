@@ -8,6 +8,7 @@ mod folder_picker;
 mod history_client;
 mod identity;
 mod sync;
+mod sync_admission;
 
 use config::{
     archive_client, archive_file_url, load_config, save_config, validate_archive_settings, PcConfig,
@@ -37,6 +38,7 @@ struct PcState {
     sync_manager: RwLock<Option<Arc<SyncManager>>>,
     shared_root_update: Mutex<()>,
     history_restore: Mutex<Option<history_client::Intent>>,
+    history_purge: Mutex<Option<history_client::PurgeIntent>>,
 }
 
 #[derive(Serialize)]
@@ -121,6 +123,7 @@ async fn save_server_settings(
     save_config(&next).map_err(|_| "安全凭据保存失败，现有配置未更改".to_string())?;
     *cfg = next;
     *state.history_restore.lock().await = None;
+    *state.history_purge.lock().await = None;
     Ok(())
 }
 
@@ -449,6 +452,7 @@ async fn preview_history_restore(
     if current.server_url != cfg.server_url || current.auth_token != cfg.auth_token {
         return Err("服务器配置已变化，请重新预览".into());
     }
+    *state.history_purge.lock().await = None;
     *state.history_restore.lock().await = Some(intent);
     Ok(view)
 }
@@ -472,7 +476,38 @@ async fn restore_history_version(
 #[tauri::command]
 async fn cancel_history_restore(state: tauri::State<'_, Arc<PcState>>) -> Result<(), String> {
     *state.history_restore.lock().await = None;
+    *state.history_purge.lock().await = None;
     Ok(())
+}
+
+#[tauri::command]
+async fn preview_history_purge(
+    id: String,
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<history_client::PurgePreviewView, String> {
+    let cfg = state.config.read().await.clone();
+    let (view, intent) = history_client::preview_purge(&cfg, id).await?;
+    let current = state.config.read().await;
+    if current.server_url != cfg.server_url || current.auth_token != cfg.auth_token {
+        return Err("服务器配置已变化，请重新预览".into());
+    }
+    *state.history_restore.lock().await = None;
+    *state.history_purge.lock().await = Some(intent);
+    Ok(view)
+}
+
+#[tauri::command]
+async fn purge_history_version(
+    nonce: String,
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<history_client::PurgeStatus, String> {
+    let cfg = state.config.read().await.clone();
+    let intent = state.history_purge.lock().await.take()
+        .ok_or_else(|| "历史删除预览已失效，请重新预览".to_string())?;
+    if !intent.matches(&nonce, &cfg) {
+        return Err("历史删除预览已失效，请重新预览".into());
+    }
+    history_client::purge(&cfg, intent).await
 }
 
 #[tauri::command]
@@ -925,6 +960,7 @@ fn main() {
         sync_manager: RwLock::new(None),
         shared_root_update: Mutex::new(()),
         history_restore: Mutex::new(None),
+        history_purge: Mutex::new(None),
     });
 
     let silent_launch = std::env::args().any(|a| a == "--silent");
@@ -1039,6 +1075,8 @@ fn main() {
             preview_history_restore,
             restore_history_version,
             cancel_history_restore,
+            preview_history_purge,
+            purge_history_version,
             get_server_cleanup_settings,
             set_server_cleanup_settings,
             list_archive_devices,

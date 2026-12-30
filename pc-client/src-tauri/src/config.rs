@@ -277,19 +277,51 @@ pub fn archive_client() -> Result<reqwest::Client, reqwest::Error> {
     Ok(CLIENT.get().cloned().unwrap_or(built))
 }
 
-/// Long final verification may read the full staged file from disk. Give
-/// the upload worker a separate pool with explicit per-request budgets
-/// instead of aborting a legitimate disk commit after 30 idle seconds.
+fn build_upload_http_client(
+    read_timeout: std::time::Duration,
+    total_timeout: std::time::Duration,
+) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .tcp_keepalive(std::time::Duration::from_secs(30))
+        .tcp_keepalive_interval(std::time::Duration::from_secs(10))
+        .tcp_keepalive_retries(3)
+        .read_timeout(read_timeout)
+        .timeout(total_timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+/// Full-file verification can be silent while hashing and preserving
+/// history, and the remote version may differ greatly in size from the
+/// current source. Use a generous finite budget rather than deriving it from
+/// the local size. TCP keepalive detects dead sockets much sooner; HTTP read
+/// and total budgets still bound a live but stalled proxy/server.
 pub fn archive_upload_client() -> Result<reqwest::Client, reqwest::Error> {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     if let Some(client) = CLIENT.get() {
         return Ok(client.clone());
     }
-    let built = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(4 * 3600))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let built = build_upload_http_client(
+        std::time::Duration::from_secs(25 * 60),
+        std::time::Duration::from_secs(30 * 60),
+    )?;
+    let _ = CLIENT.set(built.clone());
+    Ok(CLIENT.get().cloned().unwrap_or(built))
+}
+
+/// Chunk transfers send at most 4 MiB and need not wait for full-file
+/// verification. A separate pool applies an appropriately shorter read cap
+/// (the server permits 60 s to receive a chunk).
+pub fn archive_upload_chunk_client() -> Result<reqwest::Client, reqwest::Error> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = build_upload_http_client(
+        std::time::Duration::from_secs(75),
+        std::time::Duration::from_secs(120),
+    )?;
     let _ = CLIENT.set(built.clone());
     Ok(CLIENT.get().cloned().unwrap_or(built))
 }
@@ -405,3 +437,4 @@ mod tests {
         assert!(!fs::read_to_string(&path).unwrap().contains(TOKEN));
     }
 }
+

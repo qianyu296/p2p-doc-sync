@@ -6,6 +6,11 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const CHUNK_BYTES: usize = 4 * 1024 * 1024;
+// Start and finish may hash up to the entire archive quota and preserve a
+// previous version. A generous finite HTTP budget is distinct from the
+// quicker TCP keepalive dead-connection detection in archive_upload_client.
+const VERIFY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const CHUNK_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum UploadTransferError {
     Http(u16),
@@ -45,6 +50,14 @@ pub(crate) struct Outcome {
     pub resumed_bytes: u64,
 }
 
+fn receipt_error(error: reqwest::Error) -> UploadTransferError {
+    if error.is_timeout() || error.is_connect() || error.is_body() {
+        UploadTransferError::Network
+    } else {
+        UploadTransferError::Protocol
+    }
+}
+
 async fn checked(response: reqwest::Response) -> Result<reqwest::Response, UploadTransferError> {
     if response.status().is_success() {
         Ok(response)
@@ -53,9 +66,33 @@ async fn checked(response: reqwest::Response) -> Result<reqwest::Response, Uploa
     }
 }
 
+fn start_body(
+    path: &str,
+    size: u64,
+    digest: &str,
+    base_sha256: Option<&str>,
+    expected_base_version: Option<&str>,
+    expected_base_absent: bool,
+) -> Result<serde_json::Value, UploadTransferError> {
+    // Explicit absent and present expectations are mutually exclusive. Never
+    // infer an admin confirmation solely from a missing journal baseline.
+    if expected_base_absent && (base_sha256.is_some() || expected_base_version.is_some()) {
+        return Err(UploadTransferError::Protocol);
+    }
+    let mut body = serde_json::json!({"path":path,"size_bytes":size,"sha256":digest,"guarded":true,"base_sha256":base_sha256});
+    if let Some(version) = expected_base_version {
+        body["expected_base_version"] = serde_json::Value::String(version.into());
+    }
+    if expected_base_absent {
+        body["expected_base_absent"] = serde_json::Value::Bool(true);
+    }
+    Ok(body)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn upload(
     client: &reqwest::Client,
+    chunk_client: &reqwest::Client,
     base: &str,
     token: &str,
     file: &mut tokio::fs::File,
@@ -64,19 +101,24 @@ pub(crate) async fn upload(
     digest: &str,
     base_sha256: Option<&str>,
     expected_base_version: Option<&str>,
+    expected_base_absent: bool,
     mut report: impl FnMut(UploadProgress) + Send,
 ) -> Result<Outcome, UploadTransferError> {
     let root = format!("{}/api/files/upload-resume", base.trim_end_matches('/'));
-    let mut body = serde_json::json!({"path":path,"size_bytes":size,"sha256":digest,"guarded":true,"base_sha256":base_sha256});
-    // Leave the new field absent for normal uploads to preserve old-server compatibility.
-    if let Some(version) = expected_base_version {
-        body["expected_base_version"] = serde_json::Value::String(version.into());
-    }
+    let body = start_body(
+        path, size, digest, base_sha256, expected_base_version, expected_base_absent,
+    )?;
+    report(UploadProgress {
+        acknowledged_bytes: 0,
+        total_bytes: size,
+        resumed_bytes: 0,
+        phase: "starting",
+    });
     let start = client
         .post(format!("{root}/start"))
         .bearer_auth(token)
         .json(&body)
-        .timeout(Duration::from_secs(4 * 3600))
+        .timeout(VERIFY_REQUEST_TIMEOUT)
         .send()
         .await
         .map_err(|_| UploadTransferError::Network)?;
@@ -87,7 +129,7 @@ pub(crate) async fn upload(
         .await?
         .json::<Progress>()
         .await
-        .map_err(|_| UploadTransferError::Protocol)?;
+        .map_err(receipt_error)?;
     if !progress.valid(size, None, None) {
         return Err(UploadTransferError::Protocol);
     }
@@ -125,22 +167,23 @@ pub(crate) async fn upload(
     file.seek(std::io::SeekFrom::Start(offset))
         .await
         .map_err(|_| UploadTransferError::SourceChanged)?;
-    let mut buffer = vec![0u8; CHUNK_BYTES];
     while offset < size {
         let count = (size - offset).min(CHUNK_BYTES as u64) as usize;
-        file.read_exact(&mut buffer[..count])
+        // The request owns this chunk until send completes, so read directly
+        // into its exact-size allocation instead of copying a 4 MiB buffer.
+        let mut bytes = vec![0u8; count];
+        file.read_exact(&mut bytes)
             .await
             .map_err(|_| UploadTransferError::SourceChanged)?;
-        let bytes = buffer[..count].to_vec();
         let block_digest = sha256_bytes(&bytes);
-        let response = client
+        let response = chunk_client
             .post(format!("{root}/chunk/{id}"))
             .bearer_auth(token)
             .query(&[("offset", offset)])
             .header("Content-Length", count)
             .header("X-P2P-SHA256", block_digest)
             .body(bytes)
-            .timeout(Duration::from_secs(120))
+            .timeout(CHUNK_REQUEST_TIMEOUT)
             .send()
             .await
             .map_err(|_| UploadTransferError::Network)?;
@@ -148,7 +191,7 @@ pub(crate) async fn upload(
             .await?
             .json::<Progress>()
             .await
-            .map_err(|_| UploadTransferError::Protocol)?;
+            .map_err(receipt_error)?;
         let expected = offset
             .checked_add(count as u64)
             .ok_or(UploadTransferError::Protocol)?;
@@ -183,7 +226,7 @@ pub(crate) async fn upload(
     let response = client
         .post(format!("{root}/finish/{id}"))
         .bearer_auth(token)
-        .timeout(Duration::from_secs(4 * 3600))
+        .timeout(VERIFY_REQUEST_TIMEOUT)
         .send()
         .await
         .map_err(|_| UploadTransferError::Network)?;
@@ -207,6 +250,57 @@ pub(crate) async fn upload(
 mod tests {
     use super::*;
     #[test]
+    fn admin_absent_confirmation_is_never_inferred_from_an_empty_baseline() {
+        let digest = "a".repeat(64);
+        let version = "b".repeat(64);
+        let baseline = "c".repeat(64);
+        let ordinary = start_body("doc.txt", 10, &digest, None, None, false).unwrap();
+        assert_eq!(ordinary["base_sha256"], serde_json::Value::Null);
+        assert!(ordinary.get("expected_base_absent").is_none());
+        assert!(ordinary.get("expected_base_version").is_none());
+        let absent = start_body("doc.txt", 10, &digest, None, None, true).unwrap();
+        assert_eq!(absent["expected_base_absent"], true);
+        assert!(absent.get("expected_base_version").is_none());
+        let existing = start_body("doc.txt", 10, &digest, Some(&baseline), Some(&version), false).unwrap();
+        assert_eq!(existing["expected_base_version"], version.as_str());
+        assert!(existing.get("expected_base_absent").is_none());
+        assert!(start_body("doc.txt", 10, &digest, Some(&baseline), Some(&version), true).is_err());
+    }
+
+    #[tokio::test]
+    async fn stalled_start_response_is_network_failure_without_acknowledgement() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 2048];
+            let _ = socket.read(&mut request).await.unwrap();
+            // Partial HTTP response holds the connection open without a
+            // complete receipt; it must not be acknowledged as committed.
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{").await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        });
+        let source = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(source.path(), b"x").unwrap();
+        let mut file = tokio::fs::File::open(source.path()).await.unwrap();
+        let client = reqwest::Client::builder()
+            .read_timeout(Duration::from_millis(250))
+            .redirect(reqwest::redirect::Policy::none())
+            .build().unwrap();
+        let mut events = Vec::new();
+        let result = tokio::time::timeout(Duration::from_secs(2), upload(
+            &client, &client, &url, "fixture", &mut file, "demo.txt", 1,
+            &sha256_bytes(b"x"), None, None, false, |event| events.push(event),
+        )).await.expect("bounded read timeout");
+        assert!(matches!(result, Err(UploadTransferError::Network)));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].phase, "starting");
+        assert_eq!(events[0].acknowledged_bytes, 0);
+        server.abort();
+    }
+
+    #[test]
     fn untrusted_receipt_cannot_advance_or_switch_session() {
         let id = "a".repeat(64);
         let good = Progress {
@@ -225,3 +319,4 @@ mod tests {
         .valid(10, None, None));
     }
 }
+

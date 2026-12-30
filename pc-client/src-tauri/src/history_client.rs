@@ -203,3 +203,89 @@ pub async fn restore(cfg: &PcConfig, intent: Intent) -> Result<QuotaStatus, Stri
         .map_err(|_| "恢复请求中断，先刷新存档再重试".to_string())?;
     bounded_json(response, 64 * 1024).await
 }
+
+
+#[derive(Deserialize)]
+struct ServerPurgePreview {
+    version: HistoryVersion,
+    confirmation: String,
+}
+#[derive(Serialize)]
+pub struct PurgePreviewView {
+    nonce: String,
+    version: HistoryVersion,
+}
+pub struct PurgeIntent {
+    nonce: String,
+    url: String,
+    token: String,
+    id: String,
+    confirmation: String,
+    created: Instant,
+}
+impl PurgeIntent {
+    pub fn matches(&self, nonce: &str, cfg: &PcConfig) -> bool {
+        self.nonce == nonce
+            && self.url == cfg.server_url
+            && self.token == cfg.auth_token
+            && self.created.elapsed() <= Duration::from_secs(120)
+    }
+}
+#[derive(Serialize, Deserialize)]
+pub struct PurgeStatus {
+    pub history_used_bytes: u64,
+    pub history_limit_bytes: u64,
+    pub total_records: usize,
+}
+pub async fn preview_purge(
+    cfg: &PcConfig,
+    id: String,
+) -> Result<(PurgePreviewView, PurgeIntent), String> {
+    if !is_valid_sha256(&id) {
+        return Err("无效历史版本".into());
+    }
+    let response = archive_client()
+        .map_err(|_| "历史客户端暂不可用".to_string())?
+        .get(format!("{}/{id}/purge-preview", root(cfg)?))
+        .bearer_auth(&cfg.auth_token)
+        .send()
+        .await
+        .map_err(|_| "无法连接归档服务".to_string())?;
+    let preview: ServerPurgePreview = bounded_json(response, 64 * 1024).await?;
+    preview.version.validate()?;
+    if preview.version.id != id || !is_valid_sha256(&preview.confirmation) {
+        return Err("历史删除预览与所选版本不匹配".into());
+    }
+    let nonce = sha256_hex(&rand::random::<[u8; 32]>());
+    let view = PurgePreviewView {
+        nonce: nonce.clone(),
+        version: preview.version,
+    };
+    let intent = PurgeIntent {
+        nonce,
+        url: cfg.server_url.clone(),
+        token: cfg.auth_token.clone(),
+        confirmation: preview.confirmation,
+        id,
+        created: Instant::now(),
+    };
+    Ok((view, intent))
+}
+pub async fn purge(cfg: &PcConfig, intent: PurgeIntent) -> Result<PurgeStatus, String> {
+    let response = archive_client()
+        .map_err(|_| "历史客户端暂不可用".to_string())?
+        .post(format!("{}/{}/purge", root(cfg)?, intent.id))
+        .bearer_auth(&cfg.auth_token)
+        .json(&serde_json::json!({"confirmation": intent.confirmation}))
+        .send()
+        .await
+        .map_err(|_| "历史删除请求中断，请先刷新历史再确认".to_string())?;
+    if response.status().as_u16() == 409 {
+        return Err("历史版本已变化，请刷新历史并重新预览删除".into());
+    }
+    let status: PurgeStatus = bounded_json(response, 64 * 1024).await?;
+    if status.total_records > 10_000 {
+        return Err("历史容量响应不符合预期".into());
+    }
+    Ok(status)
+}
