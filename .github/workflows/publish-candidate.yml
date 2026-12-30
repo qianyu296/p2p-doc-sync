@@ -1,4 +1,4 @@
-name: Publish verified release candidate
+name: Publish verified client installers
 
 on:
   workflow_dispatch:
@@ -16,7 +16,7 @@ on:
         required: true
         type: string
       tag:
-        description: "New prerelease tag (e.g. v0.1.0-rc.1)"
+        description: "New stable version tag matching all client manifests (e.g. v0.1.1)"
         required: true
         type: string
 
@@ -25,7 +25,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: publish-verified-candidate
+  group: publish-verified-installers
   cancel-in-progress: false
 
 env:
@@ -37,7 +37,8 @@ env:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+    environment: release-signing
     permissions:
       actions: read
       contents: write
@@ -54,7 +55,9 @@ jobs:
           test "$GITHUB_REF" = refs/heads/main
           [[ "$BUILD_RUN_ID" =~ ^[1-9][0-9]*$ && "$LAB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
           [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*$ ]]
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version="$(python3 product_release.py version)"
+          test "$RELEASE_TAG" = "v${version%+*}"
           git merge-base --is-ancestor "$EXPECTED_SHA" "$GITHUB_SHA"
           git diff --exit-code --no-ext-diff --no-renames "$EXPECTED_SHA" "$GITHUB_SHA" -- . ':(exclude).github/workflows/publish-candidate.yml'
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID" > "$RUNNER_TEMP/build.json"
@@ -68,13 +71,37 @@ jobs:
           repository=os.environ['GITHUB_REPOSITORY']
           build=json.loads((temp/'build.json').read_text())
           lab=json.loads((temp/'lab.json').read_text())
-          assert build['head_branch']=='main' and build['event'] in ('push','workflow_dispatch')
+          assert build['head_branch']=='main' and build['event']=='workflow_dispatch'
           assert lab['id']==int(os.environ['LAB_RUN_ID'])
           assert lab['head_sha']==os.environ['EXPECTED_SHA'] and lab['head_branch']=='main'
           assert lab['path']=='.github/workflows/artifact-integration-lab.yml'
           assert lab['event']=='workflow_dispatch' and lab['status']=='completed' and lab['conclusion']=='success'
           assert lab['repository']['full_name']==lab['head_repository']['full_name']==repository
           PY
+          # Do not replace the update channel with an older or equal version.
+          # GitHub does not return prereleases for /releases/latest.
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/previous-releases.json"
+          previous="$(python3 - <<'PYTHON'
+          import json, os, re
+          from pathlib import Path
+          pages=json.loads((Path(os.environ["RUNNER_TEMP"])/"previous-releases.json").read_text())
+          stable=[r["tag_name"] for page in pages for r in page if not r["draft"] and not r["prerelease"]]
+          assert all(re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag) for tag in stable)
+          if stable: print(max(stable,key=lambda tag: tuple(map(int,tag[1:].split(".")))))
+          PYTHON
+          )"
+          if [[ -n "$previous" ]]; then
+            gh release download "$previous" --pattern android-update.json --dir "$RUNNER_TEMP/previous"
+            python3 - <<'PYTHON'
+          import json, os
+          from pathlib import Path
+          from product_release import product_version
+          current,code=product_version(".")
+          previous=json.loads((Path(os.environ["RUNNER_TEMP"])/"previous/android-update.json").read_text())
+          assert tuple(map(int,current.split("."))) > tuple(map(int,previous["version"].split(".")))
+          assert code > previous["version_code"]
+          PYTHON
+          fi
           if git ls-remote --exit-code --tags origin "refs/tags/$RELEASE_TAG"; then
             echo "::error::Release tag already exists; refusing overwrite"
             exit 1
@@ -97,89 +124,74 @@ jobs:
           run-id: ${{ env.LAB_RUN_ID }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: lab-reports
-      - name: Verify manifests and actual test results, assemble release assets
+      - name: Install public-signature verifier
+        run: sudo apt-get update && sudo apt-get install -y minisign
+      - name: Verify manifests, exact integration evidence and protected signing identities
         env:
           BUILD_ATTEMPT: ${{ steps.gate.outputs.attempt }}
+          DOC_SYNC_UPDATER_PUBKEY: ${{ vars.P2P_TAURI_UPDATER_PUBKEY }}
+          ANDROID_CERT_SHA256: ${{ vars.P2P_ANDROID_CERT_SHA256 }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import json, os, shutil, tarfile
+          python3 - <<'PYTHON'
+          import json, os
           from pathlib import Path
-          from zipfile import ZipFile, ZIP_DEFLATED
-          from artifact_manifest import EXPECTED, MANIFEST, digest, verify
-          root=Path('build-artifacts')
           reports=Path('lab-reports')
-          out=Path('release-assets'); out.mkdir()
-          repo=os.environ['GITHUB_REPOSITORY']; sha=os.environ['EXPECTED_SHA']
-          run=int(os.environ['BUILD_RUN_ID']); attempt=int(os.environ['BUILD_ATTEMPT'])
-          assert {p.name for p in root.iterdir()}==set(EXPECTED)
-          manifests={kind:verify(root/kind,repo,sha,run,attempt,kind) for kind in EXPECTED}
-          reports_data={}
-          for platform in ('windows','linux','android'):
-              report=reports/f'{platform}-functional-report'/('server-test-report.json' if platform=='linux' else f'{platform}-result.json')
-              data=json.loads(report.read_text())
-              assert str(data['tested_build_run'])==str(run) and data['commit']==sha
-              reports_data[platform]=data
-          win=reports_data['windows']; lin=reports_data['linux']; android=reports_data['android']
-          assert win['tests']==win['passed']==6 and win['actual_pc_executable'] is True
-          assert len(lin['results'])==12 and all(r['pass'] is True for r in lin['results'])
-          assert all(android[field] is True for field in ('installed','listed','previewed','diagnostic_safe','revocation'))
-          arm=root/'android-apk-arm64-v8a'; x64=root/'android-apk-x86_64'
-          assert (arm/'pubspec.lock').read_bytes()==(x64/'pubspec.lock').read_bytes()
-          shutil.copyfile(arm/'app-arm64-v8a-release.apk',out/'p2p-doc-sync-android-arm64-v8a.apk')
-          shutil.copyfile(x64/'app-x86_64-release.apk',out/'p2p-doc-sync-android-x86_64.apk')
-          windows=root/'windows-binaries'
-          with ZipFile(out/'p2p-doc-sync-windows-x64.zip','w',ZIP_DEFLATED,compresslevel=6) as z:
-              for name in (*EXPECTED['windows-binaries'],MANIFEST):
-                  z.write(windows/name,name)
-          linux=root/'archive-server-linux'
-          (linux/'archive-server').chmod(0o755)
-          with tarfile.open(out/'p2p-doc-sync-server-linux-x64.tar.gz','w:gz') as tar:
-              for name in (*EXPECTED['archive-server-linux'],MANIFEST):
-                  tar.add(linux/name,arcname=name,recursive=False)
-          with ZipFile(out/'artifact-manifests.zip','w',ZIP_DEFLATED) as z:
-              for kind in sorted(EXPECTED):
-                  z.write(root/kind/MANIFEST,f'{kind}/{MANIFEST}')
-              z.write(arm/'pubspec.lock','pubspec.lock')
-          assets=sorted(out.iterdir())
-          (out/'SHA256SUMS.txt').write_text(''.join(f'{digest(p)}  {p.name}\n' for p in assets),encoding='utf-8')
-          for p in sorted(out.iterdir()):
-              print(f'{p.name}: {p.stat().st_size} bytes')
-          PY
-      - name: Create intact GitHub prerelease and publish
+          for platform,name in (('windows','windows-result.json'),('linux','server-test-report.json'),('android','android-result.json')):
+              report=json.loads((reports/f'{platform}-functional-report'/name).read_text())
+              assert str(report['tested_build_run'])==os.environ['BUILD_RUN_ID'] and report['commit']==os.environ['EXPECTED_SHA']
+              if platform=='windows':
+                  assert report['tests']==report['passed']==6 and report['actual_pc_executable'] is True and report['actual_nsis_installer'] is True
+              if platform=='linux':
+                  assert len(report['results'])==12 and all(item['pass'] is True for item in report['results'])
+              if platform=='android':
+                  assert all(report[field] is True for field in ('installed','listed','previewed','diagnostic_safe','revocation','same_signature_reinstall'))
+          PYTHON
+          python3 product_release.py assemble --directory build-artifacts --output release-assets --mode release
+          # Independently verify the already uploaded APK signatures, package
+          # identity and version on the publication runner. Do not trust a
+          # receipt alone or sign anything with the publication job token.
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK unavailable}}"
+          mapfile -t tools < <(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V)
+          bt="${tools[-1]}"
+          version="$(python3 product_release.py version)"
+          code="${version#*+}"; version="${version%+*}"
+          for abi in arm64-v8a x86_64; do
+            apk="release-assets/p2p-doc-sync-android-$abi.apk"
+            result="$("$bt/apksigner" verify --verbose --print-certs "$apk")"
+            cert="$(printf '%s\n' "$result" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | tr '[:upper:]' '[:lower:]')"
+            [[ "$cert" = "${ANDROID_CERT_SHA256,,}" ]]
+            [[ "$(printf '%s\n' "$result" | grep -c 'certificate SHA-256 digest:')" = 1 ]]
+            "$bt/aapt" dump badging "$apk" | grep -F "package: name='com.local.p2p_doc_sync_mobile' versionCode='$code' versionName='$version'" >/dev/null
+          done
+      - name: Create intact product release after exact verification
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/notes.md" <<EOF
-          ## P2P Doc Sync $RELEASE_TAG · 实机试用候选版
+          ## P2P Doc Sync $RELEASE_TAG
 
-          从 main 提交 \`$EXPECTED_SHA\` 构建。此版本用于安装和真实网络验收，不是正式稳定版或生产部署。
-          
-          ### 下载
-          - **Windows x64**：\`p2p-doc-sync-windows-x64.zip\` 解压，包含 pc-client.exe 和 archive-server.exe。需要 WebView2；尚未进行正式代码签名。
-          - **Android ARM64**：\`p2p-doc-sync-android-arm64-v8a.apk\`，绝大多数现代安卓手机。Android x86_64 APK 适用模拟器及对应设备。两者为 Release 模式测试包，不是生产签名渠道版本。
-          - **Linux x64**：\`p2p-doc-sync-server-linux-x64.tar.gz\` 解压后包含 archive-server。仅按运维手册配置独立随机凭据、回环监听和 HTTPS 反向代理；不要将裸 HTTP 暴露公网。
-          - \`SHA256SUMS.txt\` 校验发布资产；\`artifact-manifests.zip\` 包含原始构建 SHA/运行编号和各文件哈希。
+          Windows：下载 p2p-doc-sync-windows-x64-setup.exe 安装。软件启动后检查 GitHub Releases，新版本提示红点；点击更新后验证签名并安装。Android：下载匹配架构的 APK，后续同签名覆盖安装，保留应用数据。Android 系统会要求确认安装。旧测试候选的签名可能不同，不要为了升级贸然卸载。
 
-          ### 本次改动
-          可信设备独立授权、私有中继（默认关闭公共中继）、端到端文件完整性、断点续传、冲突保护、历史版本与安全恢复、两端界面和连接诊断、依赖锁及回归门禁。
+          服务端：不再提供裸 EXE 或 Linux 二进制发布附件。使用本 tag 的源码，按 SERVER_SOURCE_DEPLOYMENT.md 部署，原生 HTTP 保持回环，仅通过可信 HTTPS 入口提供远程访问。
 
-          ### 验证
-          - [main 完整构建](https://github.com/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID) 全绿。
-          - [精确产物联调](https://github.com/$GITHUB_REPOSITORY/actions/runs/$LAB_RUN_ID) 全绿：Windows 6 项实际程序、Linux 12 项服务、Android 15 x86_64 模拟器安装/连接/预览/授权撤销。
-          - ARM64 已构建及校验，未做实体手机实测；独立真实网络/NAT、自有中继生产部署、正式签名和升级回滚真实验收仍见 #12。升级前备份既有数据与配置；旧客户端需同步升级。参见仓库 README、OPERATIONS_RUNBOOK.md 和 SELF_HOSTED_RELAY.md。
+          更新清单 latest.json / android-update.json 供应用使用，SHA256SUMS.txt 与 artifact-manifests.zip 供人工核验。
+
+          已验证 [完整构建](https://github.com/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID) 与 [实际产物联调](https://github.com/$GITHUB_REPOSITORY/actions/runs/$LAB_RUN_ID)。Windows 更新签名与 Authenticode 系统代码签名并非同一概念；真实实体设备、实际 WAN 与生产部署仍按 #12 验收。不要将隔离测试误认为真实设备和网络验收。
           EOF
-          gh release create "$RELEASE_TAG" release-assets/* --target "$EXPECTED_SHA" --title "P2P Doc Sync $RELEASE_TAG · 实机试用" --notes-file "$RUNNER_TEMP/notes.md" --prerelease --draft
+          gh release create "$RELEASE_TAG" release-assets/* --target "$EXPECTED_SHA" --title "P2P Doc Sync $RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes.md" --draft --latest=false
           gh release view "$RELEASE_TAG" --json tagName,targetCommitish,isDraft,isPrerelease,assets > "$RUNNER_TEMP/release.json"
-          python3 - <<'PY'
+          python3 - <<'PYTHON'
           import json, os
           from pathlib import Path
+          from artifact_manifest import digest
           release=json.loads((Path(os.environ['RUNNER_TEMP'])/'release.json').read_text())
-          expected={p.name:p.stat().st_size for p in Path('release-assets').iterdir()}
+          expected={p.name:(p.stat().st_size,'sha256:'+digest(p)) for p in Path('release-assets').iterdir()}
           assert release['tagName']==os.environ['RELEASE_TAG'] and release['targetCommitish']==os.environ['EXPECTED_SHA']
-          assert release['isDraft'] and release['isPrerelease']
-          assert {a['name']:a['size'] for a in release['assets']}==expected
-          PY
-          gh release edit "$RELEASE_TAG" --draft=false --prerelease
+          assert release['isDraft'] and not release['isPrerelease']
+          assert {a['name']:(a['size'],a['digest']) for a in release['assets']}==expected
+          assert all(a['state']=='uploaded' for a in release['assets'])
+          PYTHON
+          gh release edit "$RELEASE_TAG" --draft=false --latest
           gh release view "$RELEASE_TAG" --json tagName,isDraft,isPrerelease,url,assets

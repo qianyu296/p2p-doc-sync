@@ -2,10 +2,10 @@ name: Release Candidate Preflight (no build)
 on:
   push:
     branches: [main, master, 'feat/**', 'fix/**']
-    paths: ['artifact_manifest.py', 'test_artifact_manifest.py', 'test_release_workflows.py', 'RELEASE_READINESS.md', '.github/workflows/ci-build.yml', '.github/workflows/artifact-integration-lab.yml', '.github/workflows/release-preflight.yml']
+    paths: ['artifact_manifest.py', 'test_artifact_manifest.py', 'test_release_workflows.py', 'product_release.py', 'test_product_release.py', 'scripts/**', 'deploy/**', 'mobile-app/*overlay.py', 'mobile-app/android-overlay/**', '.github/workflows/publish-candidate.yml', 'RELEASE_READINESS.md', '.github/workflows/ci-build.yml', '.github/workflows/artifact-integration-lab.yml', '.github/workflows/release-preflight.yml']
   pull_request:
     branches: [main, master]
-    paths: ['artifact_manifest.py', 'test_artifact_manifest.py', 'test_release_workflows.py', 'RELEASE_READINESS.md', '.github/workflows/ci-build.yml', '.github/workflows/artifact-integration-lab.yml', '.github/workflows/release-preflight.yml']
+    paths: ['artifact_manifest.py', 'test_artifact_manifest.py', 'test_release_workflows.py', 'product_release.py', 'test_product_release.py', 'scripts/**', 'deploy/**', 'mobile-app/*overlay.py', 'mobile-app/android-overlay/**', '.github/workflows/publish-candidate.yml', 'RELEASE_READINESS.md', '.github/workflows/ci-build.yml', '.github/workflows/artifact-integration-lab.yml', '.github/workflows/release-preflight.yml']
 permissions:
   contents: read
 jobs:
@@ -20,4 +20,8 @@ jobs:
       - name: Install YAML parser for static workflow review
         run: python -m pip install PyYAML==6.0.3
       - name: Verify artifact identity, integrity, ABI and workflow wiring
-        run: python -m unittest -v test_artifact_manifest test_release_workflows
+        run: |
+          python -m unittest -v test_artifact_manifest test_release_workflows test_product_release
+          python -m unittest discover -s deploy/archive -v
+          python -m unittest discover -s mobile-app -p test_android_update_overlay.py -v
+          bash -n scripts/sign-android-apks.sh
