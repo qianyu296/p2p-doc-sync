@@ -181,8 +181,8 @@ pub(crate) fn desktop_update_status(manager: State<'_, UpdateManager>) -> Update
 pub(crate) async fn check_desktop_update(
     app: AppHandle,
     manager: State<'_, UpdateManager>,
-) -> UpdateStatus {
-    check(&app, &manager).await
+) -> Result<UpdateStatus, String> {
+    Ok(check(&app, &manager).await)
 }
 
 // The plugin's `download` buffers without an application-level size limit.
