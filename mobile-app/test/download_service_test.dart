@@ -1,3 +1,4 @@
+import 'package:p2p_doc_sync_mobile/download_job.dart';
 import 'dart:io';
 import 'dart:isolate';
 
@@ -59,6 +60,7 @@ class FakeArchive extends ArchiveApiClient {
   Future<File> downloadFileWithProgress(String relativePath, String destPath, {
     void Function(DownloadProgress progress)? onProgress,
     void Function(String digest)? onVerifiedDigest,
+    DownloadJob? job,
   }) async {
     calls++;
     final f = File(destPath);
@@ -400,10 +402,7 @@ void main() {
             final partial = File(destPath);
             expect(await partial.exists(), isFalse);
             await partial.writeAsString('short');
-            return P2pTransferReceipt(
-              sizeBytes: 100,
-              sha256: paired.token,
-            ); // wrong byte count must not be treated as success
+            throw const TransferFailure(TransferFailureKind.integrity); // no publication receipt
           },
     );
     expect(route.route, 'ServerArchive');
