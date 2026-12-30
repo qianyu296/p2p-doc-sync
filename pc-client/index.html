@@ -34,7 +34,7 @@
     <h3>1. 服务器配置（10GB 存档）</h3>
     <div class="row">
       <input type="text" id="serverUrl" placeholder="HTTPS 服务器地址（本机测试 http://127.0.0.1:8080）" />
-      <input type="password" id="authToken" placeholder="访问 Token" />
+      <input type="password" id="authToken" placeholder="管理员 Token（不要发给手机）" />
       <button id="saveServerBtn">保存服务器配置</button>
       <button id="refreshServerBtn" class="secondary">刷新状态</button>
     </div>
@@ -112,6 +112,25 @@
     <div id="pendingPair"></div>
     <h4>已授权设备（只读）</h4>
     <div id="trustedDeviceList" class="status">尚无已配对设备</div>
+  </div>
+
+  <div class="card">
+    <h3>7. 归档设备权限（与 P2P 独立）</h3>
+    <p class="status">先保存归档服务器的管理员配置。为每台手机签发独立凭据，默认只读。撤销单台设备不会影响其他设备。</p>
+    <div class="row" style="margin-top: 10px;">
+      <input id="archiveDeviceLabel" type="text" maxlength="64" placeholder="设备名称，例如 我的手机" />
+      <label><input type="checkbox" id="archiveRead" checked /> 读取</label>
+      <label><input type="checkbox" id="archiveUpload" /> 上传</label>
+      <label><input type="checkbox" id="archiveDelete" /> 删除</label>
+      <button id="issueArchiveBtn">签发独立凭据</button>
+      <button id="refreshArchiveBtn" class="secondary">刷新授权</button>
+    </div>
+    <div id="archiveIssued" hidden>
+      <p class="status warn">此凭据只显示一次，120 秒后隐藏。请安全传给对应设备，不要公开。</p>
+      <div class="row"><input id="archiveIssuedToken" type="password" readonly autocomplete="off" style="width: 340px;" /><button id="revealArchiveBtn" class="secondary">显示</button><button id="clearArchiveBtn" class="secondary">立即隐藏</button></div>
+    </div>
+    <p id="archiveDeviceStatus" class="status">请刷新授权列表</p>
+    <div id="archiveDeviceList"></div>
   </div>
 
   <script type="module" src="/src/main.js"></script>
