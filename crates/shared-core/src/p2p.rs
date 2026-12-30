@@ -1,7 +1,7 @@
 use crate::protocol::{DownloadRoute, FileEntry, PeerStatus};
 use crate::sandbox::SharedSandbox;
 use anyhow::{anyhow, Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use iroh::{Endpoint, NodeAddr, NodeId};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -36,19 +36,10 @@ pub enum P2pRequest {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum P2pResponse {
-    FileList {
-        files: Vec<FileEntry>,
-    },
-    FileData {
-        size_bytes: u64,
-    },
-    UploadOk {
-        saved_path: String,
-        size_bytes: u64,
-    },
-    Error {
-        message: String,
-    },
+    FileList { files: Vec<FileEntry> },
+    FileData { size_bytes: u64 },
+    UploadOk { saved_path: String, size_bytes: u64 },
+    Error { message: String },
 }
 
 /// Wrapper around `iroh::Endpoint` shared by both the Windows PC client
@@ -255,7 +246,11 @@ impl P2pSession {
 /// Check the byte count declared in the P2P response, not the potentially
 /// stale archive listing. Incomplete streams must fail so the client can try
 /// its next route instead of opening a truncated file.
-pub(crate) async fn copy_download_body<R, W>(reader: &mut R, writer: &mut W, size_bytes: u64) -> Result<u64>
+pub(crate) async fn copy_download_body<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    size_bytes: u64,
+) -> Result<u64>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -332,7 +327,7 @@ where
             write_frame(send, &P2pResponse::FileList { files }).await?;
         }
         P2pRequest::DownloadFile { relative_path, .. } => {
-            let Ok(resolved) = sb.resolve_read(&relative_path) else {
+            let Ok(opened) = sb.open_read(&relative_path) else {
                 write_frame(
                     send,
                     &P2pResponse::Error {
@@ -342,7 +337,7 @@ where
                 .await?;
                 return Ok(());
             };
-            let meta = tokio::fs::metadata(&resolved).await?;
+            let meta = opened.metadata()?;
             write_frame(
                 send,
                 &P2pResponse::FileData {
@@ -350,7 +345,7 @@ where
                 },
             )
             .await?;
-            let mut file = tokio::fs::File::open(&resolved).await?;
+            let mut file = tokio::fs::File::from_std(opened);
             tokio::io::copy(&mut file, send).await?;
         }
         P2pRequest::UploadToMobileDir {
@@ -389,33 +384,23 @@ where
 }
 
 pub fn list_sandbox_files(root: &Path) -> Result<Vec<FileEntry>> {
+    let sb = SharedSandbox::new(root)?;
     let mut entries = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for item in std::fs::read_dir(&dir)? {
-            let item = item?;
-            let path = item.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.is_file() {
-                let Ok(rel) = path.strip_prefix(root) else {
-                    continue;
-                };
-                let Ok(meta) = std::fs::metadata(&path) else {
-                    continue;
-                };
-                let modified_at: DateTime<Utc> = meta
-                    .modified()
-                    .map(Into::into)
-                    .unwrap_or_else(|_| Utc::now());
-                entries.push(FileEntry {
-                    relative_path: rel.to_string_lossy().replace('\\', "/"),
-                    size_bytes: meta.len(),
-                    modified_at,
-                    is_dir: false,
-                });
-            }
-        }
+    for path in sb.walk_files(10_000)? {
+        let rel = path
+            .strip_prefix(sb.root())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let meta = sb.open_read(&rel)?.metadata()?;
+        entries.push(FileEntry {
+            relative_path: rel,
+            size_bytes: meta.len(),
+            modified_at: meta
+                .modified()
+                .map(Into::into)
+                .unwrap_or_else(|_| Utc::now()),
+            is_dir: false,
+        });
     }
     Ok(entries)
 }
@@ -455,11 +440,7 @@ pub fn enumerate_lan_ipv4() -> Vec<String> {
 
     for iface in netdev::get_interfaces() {
         let name_lower = iface.name.to_lowercase();
-        let desc_lower = iface
-            .friendly_name
-            .as_deref()
-            .unwrap_or("")
-            .to_lowercase();
+        let desc_lower = iface.friendly_name.as_deref().unwrap_or("").to_lowercase();
         let is_virtual = name_lower.contains("vmware")
             || name_lower.contains("vethernet")
             || name_lower.contains("virtual")
@@ -509,7 +490,6 @@ pub fn select_download_route(has_lan_peer: bool, pc_status: Option<&PeerStatus>)
     DownloadRoute::ServerArchive
 }
 
-
 #[cfg(test)]
 mod download_tests {
     use super::*;
@@ -526,8 +506,17 @@ mod download_tests {
         ] {
             let (mut client, server) = tokio::io::duplex(4096);
             let (mut recv, mut send) = tokio::io::split(server);
-            write_frame(&mut client, &P2pRequest::ListFiles { token: supplied.to_string() }).await.unwrap();
-            handle_stream(&mut send, &mut recv, &sandbox, expected).await.unwrap();
+            write_frame(
+                &mut client,
+                &P2pRequest::ListFiles {
+                    token: supplied.to_string(),
+                },
+            )
+            .await
+            .unwrap();
+            handle_stream(&mut send, &mut recv, &sandbox, expected)
+                .await
+                .unwrap();
             let response: P2pResponse = read_frame(&mut client).await.unwrap();
             match response {
                 P2pResponse::Error { message } => {
@@ -542,7 +531,12 @@ mod download_tests {
     async fn complete_body_uses_declared_length() {
         let mut input: &[u8] = b"hello";
         let mut output = Vec::new();
-        assert_eq!(copy_download_body(&mut input, &mut output, 5).await.unwrap(), 5);
+        assert_eq!(
+            copy_download_body(&mut input, &mut output, 5)
+                .await
+                .unwrap(),
+            5
+        );
         assert_eq!(&output, b"hello");
     }
 
@@ -551,14 +545,22 @@ mod download_tests {
         let mut input: &[u8] = b"short";
         let mut output = Vec::new();
         let result = copy_download_body(&mut input, &mut output, 10).await;
-        assert!(result.unwrap_err().to_string().contains("incomplete P2P download"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("incomplete P2P download"));
     }
 
     #[tokio::test]
     async fn zero_byte_document_is_valid() {
         let mut input: &[u8] = b"";
         let mut output = Vec::new();
-        assert_eq!(copy_download_body(&mut input, &mut output, 0).await.unwrap(), 0);
+        assert_eq!(
+            copy_download_body(&mut input, &mut output, 0)
+                .await
+                .unwrap(),
+            0
+        );
         assert!(output.is_empty());
     }
 }

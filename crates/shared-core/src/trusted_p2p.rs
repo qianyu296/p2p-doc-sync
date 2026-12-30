@@ -11,7 +11,6 @@ use crate::{
     sandbox::SharedSandbox,
 };
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::{DateTime, Utc};
 use iroh::{Endpoint, NodeAddr, NodeId, SecretKey};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
@@ -476,26 +475,15 @@ async fn handle<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
             {
                 response
             } else if let Some(sb) = sandbox.read().await.as_ref().cloned() {
-                let path = match sb.resolve_read(&relative_path) {
-                    Ok(path) => path,
+                let file = match sb.open_read(&relative_path) {
+                    Ok(file) => tokio::fs::File::from_std(file),
                     Err(_) => {
                         return write_frame(
                             send,
                             &error("file not found or forbidden"),
                             RESPONSE_LIMIT,
                         )
-                        .await
-                    }
-                };
-                let file = match tokio::fs::File::open(path).await {
-                    Ok(file) => file,
-                    Err(_) => {
-                        return write_frame(
-                            send,
-                            &error("file not found or forbidden"),
-                            RESPONSE_LIMIT,
-                        )
-                        .await
+                        .await;
                     }
                 };
                 let metadata = file.metadata().await?;
@@ -588,47 +576,9 @@ async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
 }
 
 fn list_safely(sb: &SharedSandbox) -> Result<Vec<FileEntry>> {
-    let mut stack = vec![sb.root().to_path_buf()];
-    let mut entries = Vec::new();
-    let mut seen = 0;
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            seen += 1;
-            if seen > MAX_LIST_ENTRIES {
-                bail!("shared directory listing limit reached");
-            }
-            let ty = entry.file_type()?;
-            // Do not follow symlink/junction targets or list outside the root.
-            if ty.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            let relative = path
-                .strip_prefix(sb.root())?
-                .to_string_lossy()
-                .replace('\\', "/");
-            let Ok(canonical) = sb.resolve_read(&relative) else {
-                continue;
-            };
-            if ty.is_dir() {
-                // A redirected directory (junction, alias) is not traversed.
-                if canonical == path {
-                    stack.push(path);
-                }
-            } else if ty.is_file() && canonical == path {
-                let meta = entry.metadata()?;
-                entries.push(FileEntry {
-                    relative_path: relative,
-                    size_bytes: meta.len(),
-                    modified_at: meta
-                        .modified()
-                        .map(DateTime::<Utc>::from)
-                        .unwrap_or_else(|_| Utc::now()),
-                    is_dir: false,
-                });
-            }
-        }
+    let mut entries = crate::p2p::list_sandbox_files(sb.root())?;
+    if entries.len() > MAX_LIST_ENTRIES {
+        bail!("shared directory listing limit reached");
     }
     entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     Ok(entries)
