@@ -229,6 +229,7 @@ class P2pPathObservation {
 
 class P2pTransferReceipt {
   final int sizeBytes;
+  final int resumedBytes;
   final String sha256;
   final int elapsedMs;
   final int connectMs;
@@ -236,6 +237,7 @@ class P2pTransferReceipt {
   const P2pTransferReceipt({
     required this.sizeBytes,
     required this.sha256,
+    this.resumedBytes = 0,
     this.elapsedMs = 0,
     this.connectMs = 0,
     this.transport = const P2pPathObservation(),
@@ -245,8 +247,18 @@ class P2pTransferReceipt {
     if (digest is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(digest)) {
       throw const FormatException('P2P 文件完整性证明缺失');
     }
+    final size = json['size_bytes'];
+    final resumed = json['resumed_bytes'] ?? 0;
+    if (size is! int ||
+        size < 0 ||
+        resumed is! int ||
+        resumed < 0 ||
+        resumed > size) {
+      throw const FormatException('P2P 文件传输字节数无效');
+    }
     return P2pTransferReceipt(
-      sizeBytes: (json['size_bytes'] as num).toInt(),
+      sizeBytes: size,
+      resumedBytes: resumed,
       sha256: digest,
       elapsedMs: json['elapsed_ms'] as int? ?? 0,
       connectMs: json['connect_ms'] as int? ?? 0,

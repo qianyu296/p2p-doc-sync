@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'models.dart';
 
@@ -49,8 +50,10 @@ typedef _DownloadFileC = Pointer<Utf8> Function(
   Pointer<Utf8>,
   Pointer<Utf8>,
   Pointer<Utf8>,
+  Pointer<Utf8>,
 );
 typedef _DownloadFileDart = Pointer<Utf8> Function(
+  Pointer<Utf8>,
   Pointer<Utf8>,
   Pointer<Utf8>,
   Pointer<Utf8>,
@@ -331,7 +334,10 @@ class RustBridge {
     required String token,
     required String relativePath,
     required String destPath,
-  }) {
+  }) async {
+    // Named independently from HTTP archive partials; cache survives process
+    // restart unless Android evicts app cache.
+    final cachePath = '${(await getTemporaryDirectory()).path}/p2p-resume';
     final addrsJson = useFreshHints
         ? jsonEncode({
             'wire': 1,
@@ -342,17 +348,18 @@ class RustBridge {
     return Isolate.run(() {
       final lib = _openLibrary();
       final fn = lib.lookupFunction<_DownloadFileC, _DownloadFileDart>(
-        'mobile_core_p2p_download_file',
+        'mobile_core_p2p_download_resumable',
       );
       final nidPtr = nodeId.toNativeUtf8();
       final addrsPtr = addrsJson.toNativeUtf8();
       final tokPtr = token.toNativeUtf8();
       final relPtr = relativePath.toNativeUtf8();
       final destPtr = destPath.toNativeUtf8();
+      final cachePtr = cachePath.toNativeUtf8();
       try {
         final res = _decodeAndFree(
           lib,
-          fn(nidPtr, addrsPtr, tokPtr, relPtr, destPtr),
+          fn(nidPtr, addrsPtr, tokPtr, relPtr, destPtr, cachePtr),
         );
         if (res['ok'] == true) {
           final data = res['data'] as Map<String, dynamic>;
@@ -365,6 +372,7 @@ class RustBridge {
         calloc.free(tokPtr);
         calloc.free(relPtr);
         calloc.free(destPtr);
+        calloc.free(cachePtr);
       }
     });
   }

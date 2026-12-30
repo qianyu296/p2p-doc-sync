@@ -129,9 +129,12 @@ class DownloadReceipt {
     this.p2p,
   });
 
-  String get displayLabel =>
-      p2p?.transport.label ??
-      (route == 'ServerArchive' ? '服务器 10GB 存档' : 'P2P（实际路径暂未确认）');
+  String get displayLabel {
+    final label =
+        p2p?.transport.label ??
+        (route == 'ServerArchive' ? '服务器 10GB 存档' : 'P2P（实际路径暂未确认）');
+    return (p2p?.resumedBytes ?? 0) > 0 ? '$label · 断点续传' : label;
+  }
 }
 
 /// Download to a fresh destination. If a route fails, discard its partial
