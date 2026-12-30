@@ -28,6 +28,9 @@ const http = require('node:http');
     await page.addInitScript(()=>{
       const calls=[],listeners={},files=[{relative_path:'产品路线图.pdf',size_bytes:24680,modified_at:'2026-12-30T11:00:00Z'},{relative_path:'nested/会议纪要.docx',size_bytes:1024,modified_at:'2026-12-29T10:00:00Z'}];
       let paused=false,deleted=false,serverFailed=false,listFailed=false,relayOnline=false,workerBusy=false,showConflict=false;
+      let updateState={phase:'current',current_version:'0.1.1',latest_version:null,downloaded_bytes:0,total_bytes:null,message:'已是当前正式版本'}, finishUpdate;
+      function emitUpdate(patch){updateState={...updateState,...patch};listeners['desktop-update-status']?.({payload:updateState});}
+
       const conflict={relative_path:'fixture-conflict.txt',action_id:'synthetic-review-action',copy_path:'fixture-conflict-copy.txt'};
       const fresh = new URLSearchParams(location.search).has("fresh");
       const readOnly = new URLSearchParams(location.search).has("readonly");
@@ -38,6 +41,16 @@ const http = require('node:http');
       const historyQuota=()=>({total_records:historyPurged?0:1,history_used_bytes:historyPurged?0:42,history_limit_bytes:10737418240});
       const data={
         desktop_window_visible:()=>true,
+        desktop_update_status:()=>updateState,
+        check_desktop_update:()=>{emitUpdate({phase:'available',latest_version:'0.1.2',message:'发现新版本，可下载安装并自动重启'});return updateState;},
+        install_desktop_update:({expectedVersion})=>{
+          if(updateState.phase!=='available'||expectedVersion!==updateState.latest_version)throw Error('version changed');
+          emitUpdate({phase:'downloading',downloaded_bytes:1024,total_bytes:4096,message:'正在下载安装包…'});
+          return new Promise((_,reject)=>{finishUpdate=()=>{
+            emitUpdate({phase:'available',downloaded_bytes:0,total_bytes:null,message:'安装包签名或版本验证失败，未安装'});
+            reject(Error('verification failed'));
+          };});
+        },
         get_config:()=>({shared_dir:sharedPath,server_url:fresh?'':'https://mock.invalid',has_archive_token:!fresh,config_read_only:readOnly,autostart_enabled:false,relay_url:''}),
         choose_shared_directory:()=>++pickerCalls===1?null:'D:/fixture/NewDocs',
         set_shared_directory:(args)=>{if(readOnly)throw Error('locked');sharedPath=args.path;return sharedPath;},
@@ -69,7 +82,7 @@ const http = require('node:http');
           purgeNonce=null;historyPurged=true;return historyQuota();
         },
       };
-      window.__fixture={calls, emit:(event,payload)=>listeners[event]?.({payload}),
+      window.__fixture={calls, emit:(event,payload)=>listeners[event]?.({payload}), emitUpdate, failUpdate:()=>finishUpdate?.(),
         fail:()=>{serverFailed=true;listFailed=true;relayOnline=false;}, relayConnected:()=>{relayOnline=true;}, approve:()=>{paired=true;}, reviewConflict:(busy)=>{showConflict=true;workerBusy=busy;}};
       window.__TAURI__={core:{invoke:async(cmd,args)=>{calls.push({cmd,args});if(!(cmd in data))throw Error('unexpected fixture command: '+cmd);return data[cmd](args);}},
         event:{listen:async(event,fn)=>{listeners[event]=fn;return ()=>delete listeners[event];}}};
@@ -163,6 +176,31 @@ const http = require('node:http');
     assert.equal(await page.locator('#qrPayload').isVisible(),false);
     await page.getByRole('navigation',{name:'应用导航'}).getByRole('button',{name:'设置',exact:true}).click();
     assert.equal(await page.locator('#serverUrl').isVisible(),false);
+    // The native checker owns state, including first-run updates. Seeing a red
+    // dot does not download or install, and no URL goes into the install IPC.
+    await page.locator('#desktopUpdateStatus').filter({hasText:'已是当前正式版本'}).waitFor();
+    assert.equal(await page.locator('#settingsUpdateDot').isVisible(),false);
+    await page.evaluate(()=>window.__fixture.emitUpdate({phase:'available',latest_version:'0.1.2',message:'发现新版本，可下载安装并自动重启'}));
+    await page.locator('#settingsUpdateDot').waitFor();
+    await page.locator('#desktopUpdateLatest').filter({hasText:'0.1.2'}).waitFor();
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(x=>x.cmd==='install_desktop_update').length),0);
+    await page.locator('#desktopUpdateCheck').click();
+    await page.locator('#desktopUpdateInstall:enabled').waitFor();
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(x=>x.cmd==='install_desktop_update').length),0);
+    await page.locator('#desktopUpdateInstall').click();
+    await page.locator('#desktopUpdateProgress').waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.calls.filter(x=>x.cmd==='install_desktop_update')), [{cmd:'install_desktop_update',args:{expectedVersion:'0.1.2'}}]);
+    assert.equal(await page.locator('#desktopUpdateBar').evaluate(e=>e.value/e.max),.25);
+    assert.equal(await page.locator('#desktopUpdateCheck').isEnabled(),false);
+    assert.equal(await page.locator('#desktopUpdateInstall').isVisible(),false);
+    await page.evaluate(()=>window.__fixture.failUpdate());
+    await page.locator('#desktopUpdateStatus').filter({hasText:'签名或版本验证失败'}).waitFor();
+    await page.locator('#desktopUpdateInstall:enabled').waitFor();
+    await page.evaluate(()=>window.__fixture.emitUpdate({phase:'disabled',latest_version:null,message:'当前构建未配置更新签名公钥'}));
+    await page.locator('#settingsUpdateDot').waitFor({state:'hidden'});
+    assert.equal(await page.locator('#desktopUpdateInstall').isVisible(),false);
+    assert.equal(await page.locator('#desktopUpdateCheck').isEnabled(),false);
+    console.log('PASS desktop update: native red dot, explicit exact-version install only, download progress, signature rejection and unsigned build disabled');
     const diagnostic=page.locator('#diagnosticText');
     await page.locator('#diagnosticRefresh').click();
     await page.waitForFunction(()=>document.getElementById('diagnosticText').value.includes('已配置，最近检查未连通'));
