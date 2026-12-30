@@ -77,6 +77,10 @@ impl P2pNode {
         Ok(Self { endpoint })
     }
 
+    pub async fn bind_with_secret_bytes(bytes: &[u8; 32]) -> Result<Self> {
+        Self::bind_with_secret_key(iroh::SecretKey::from_bytes(bytes)).await
+    }
+
     pub fn node_id_string(&self) -> String {
         self.endpoint.node_id().to_string()
     }

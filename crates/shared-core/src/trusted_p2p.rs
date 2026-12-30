@@ -14,7 +14,6 @@ use chrono::{DateTime, Utc};
 use iroh::{Endpoint, NodeAddr, NodeId, SecretKey};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
-    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -496,6 +495,7 @@ fn list_safely(sb: &SharedSandbox) -> Result<Vec<FileEntry>> {
 mod tests {
     use super::*;
     use iroh::RelayMode;
+    use std::net::SocketAddr;
 
     async fn local_node(seed: u8) -> TrustedP2pNode {
         let endpoint = Endpoint::builder()
