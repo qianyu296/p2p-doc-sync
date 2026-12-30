@@ -130,6 +130,13 @@ enum DialHints {
     Fresh(PeerReachability),
 }
 
+fn dial_timeout(hints: &DialHints) -> std::time::Duration {
+    std::time::Duration::from_secs(match hints {
+        DialHints::Lan(_) => 2,
+        DialHints::Fresh(_) => 10,
+    })
+}
+
 async fn dial_node(
     node: &TrustedP2pNode,
     id: &str,
@@ -405,12 +412,10 @@ pub unsafe extern "C" fn mobile_core_p2p_list_files(
         };
 
         let result = runtime().block_on(async {
-            let session = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                dial_node(&node, &node_id, &addrs),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("P2P 连接超时"))??;
+            let session =
+                tokio::time::timeout(dial_timeout(&addrs), dial_node(&node, &node_id, &addrs))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("P2P 连接超时"))??;
             session.list_with_observation(&token).await
         });
 
@@ -458,12 +463,10 @@ pub unsafe extern "C" fn mobile_core_p2p_download_file(
 
         let result = runtime().block_on(async {
             let connect_started = std::time::Instant::now();
-            let session = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                dial_node(&node, &node_id, &addrs),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("P2P 连接超时"))??;
+            let session =
+                tokio::time::timeout(dial_timeout(&addrs), dial_node(&node, &node_id, &addrs))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("P2P 连接超时"))??;
             let connect_ms = connect_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             let receipt = session
                 .download_with_receipt(&token, &relative_path, Path::new(&dest_path))
@@ -526,6 +529,15 @@ mod tests {
         ));
         assert!(
             serde_json::from_str::<DialHints>(r#"{"wire":1,"token":"not an address"}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn stale_lan_probe_is_bounded_without_shortening_fresh_connect_budget() {
+        assert_eq!(dial_timeout(&DialHints::Lan(vec![])).as_secs(), 2);
+        assert_eq!(
+            dial_timeout(&DialHints::Fresh(PeerReachability::default())).as_secs(),
+            10
         );
     }
 
