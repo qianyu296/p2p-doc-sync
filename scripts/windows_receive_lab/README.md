@@ -108,6 +108,19 @@ testing the corrected path, without a weaker-share retry. NTSTATUS and
 syscall-step diagnostics identify the exact failed operation without
 exposing any source/target path, identity, or credential.
 
+Second Windows run 52804035712 (job 163448576558): 9/10 tests passed.
+The old explicit-parent control returned `0xC0000043`, and same-parent
+NULL RootDirectory publication succeeded. The remaining failure was the
+test fixture's ordinary `fs::hard_link` creation *after* the restrictive
+directory chain opened, at source line 767, with Win32 ERROR_SHARING_VIOLATION
+32. This is a fixture preparation error, not a receive/publish failure:
+the temp destination parent denied the internal write-access directory
+open. The corrected test creates the synthetic pre-existing hard link
+before acquisition of the restrictive chain, then validates alias and
+original file identity/link counts both before and after guarded no-clobber
+publication. Same guard held during all receive/publish/cleanup work.
+No production safety setting changed. Third native test run pending.
+
 ## Security boundary and remaining blockers
 
 This is a *candidate* for verification. The documented contract for
