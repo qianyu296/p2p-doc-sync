@@ -778,19 +778,20 @@ impl TrustedSession {
         let started = Instant::now();
         let mut transport = PathObservation::new();
         transport.sample(&self.conn);
-        let root = private_cache.to_path_buf();
-        let node = self.conn.remote_id().to_string();
-        let credential = token.to_owned();
-        let path = relative_path.to_owned();
-        let mut cache = tokio::task::spawn_blocking(move || {
-            ResumeCache::open(&root, &node, &credential, &path)
-        })
-        .await??;
         let directory = destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         tokio::fs::create_dir_all(directory).await?;
+        let destination_parent = directory.to_path_buf();
+        let root = private_cache.to_path_buf();
+        let node = self.conn.remote_id().to_string();
+        let credential = token.to_owned();
+        let path = relative_path.to_owned();
+        let mut cache = tokio::task::spawn_blocking(move || {
+            ResumeCache::open_for_download(&root, &node, &credential, &path, &destination_parent)
+        })
+        .await??;
         for attempt in 0..2 {
             let (loaded, offset, previous) = tokio::task::spawn_blocking(move || {
                 let (offset, previous) = cache.load()?;
