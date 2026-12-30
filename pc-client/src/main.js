@@ -499,7 +499,7 @@ async function refreshArchiveDevices() {
       row.className = "row";
       const label = document.createElement("span");
       const perms = device.permissions;
-      label.textContent = `${device.label} · ${[perms.read && "读取", perms.upload && "上传", perms.delete && "删除"].filter(Boolean).join(" / ")}`;
+      label.textContent = `${device.label} · ${[perms.read && "读取", perms.upload && "上传", perms.delete && "删除", perms.history_read && "查看历史", perms.history_restore && "恢复历史"].filter(Boolean).join(" / ")}`;
       const revoke = document.createElement("button");
       revoke.className = "danger";
       revoke.textContent = "撤销";
@@ -538,12 +538,18 @@ document.getElementById("issueArchiveBtn").addEventListener("click", async (even
     read: document.getElementById("archiveRead").checked,
     upload: document.getElementById("archiveUpload").checked,
     delete: document.getElementById("archiveDelete").checked,
+    history_read: document.getElementById("archiveHistoryRead").checked,
+    history_restore: document.getElementById("archiveHistoryRestore").checked,
   };
   if (!label || !Object.values(permissions).some(Boolean)) {
     archiveDeviceStatus.textContent = "请输入设备名称并选择至少一个权限";
     return;
   }
-  if ((permissions.upload || permissions.delete) && !window.confirm("此设备将获得写入或删除权限，确认签发？")) return;
+  if (permissions.history_read && !permissions.read || permissions.history_restore && !(permissions.read && permissions.upload && permissions.history_read)) {
+    archiveDeviceStatus.textContent = "查看历史需要读取权限；恢复历史还需要上传和查看历史权限";
+    return;
+  }
+  if ((permissions.upload || permissions.delete || permissions.history_read || permissions.history_restore) && !window.confirm("此设备将获得写入、删除或历史访问权限。历史可能包含已删除的文件，确认签发？")) return;
   event.target.disabled = true;
   const generation = archiveGeneration;
   try {

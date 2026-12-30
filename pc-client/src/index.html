@@ -145,12 +145,14 @@
 
   <div class="card">
     <h3>7. 归档设备权限（与 P2P 独立）</h3>
-    <p class="status">先保存归档服务器的管理员配置。为每台手机签发独立凭据，默认只读。撤销单台设备不会影响其他设备。</p>
+    <p class="status">先保存归档服务器的管理员配置。为每台手机签发独立凭据，默认只读。历史包含已删除文件，须单独授权；恢复历史还需要上传权限。撤销单台设备不会影响其他设备。</p>
     <div class="row" style="margin-top: 10px;">
       <input id="archiveDeviceLabel" type="text" maxlength="64" placeholder="设备名称，例如 我的手机" />
       <label><input type="checkbox" id="archiveRead" checked /> 读取</label>
       <label><input type="checkbox" id="archiveUpload" /> 上传</label>
       <label><input type="checkbox" id="archiveDelete" /> 删除</label>
+      <label><input type="checkbox" id="archiveHistoryRead" /> 查看历史</label>
+      <label><input type="checkbox" id="archiveHistoryRestore" /> 恢复历史</label>
       <button id="issueArchiveBtn">签发独立凭据</button>
       <button id="refreshArchiveBtn" class="secondary">刷新授权</button>
     </div>
