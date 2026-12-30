@@ -9,8 +9,10 @@ use config::{archive_client, load_config, save_config, validate_archive_settings
 use qrcode::{render::svg, QrCode};
 use serde::{Deserialize, Serialize};
 use shared_core::{
-    p2p::{list_sandbox_files, P2pNode},
-    FileEntry, LanQrPayload, QuotaStatus, SharedSandbox,
+    device_auth::DevicePermissions,
+    p2p::list_sandbox_files,
+    trusted_p2p::{OwnerDeviceState, TrustedP2pNode},
+    FileEntry, LanQrPayload, NodeId, QuotaStatus, SharedSandbox,
 };
 use std::sync::Arc;
 use sync::SyncManager;
@@ -19,13 +21,13 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Emitter, Manager, WindowEvent,
 };
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 struct PcState {
     config: Arc<RwLock<PcConfig>>,
     sandbox: Arc<RwLock<Option<SharedSandbox>>>,
-    p2p: Arc<RwLock<Option<Arc<P2pNode>>>>,
-    p2p_token: Arc<RwLock<String>>,
+    p2p: Arc<RwLock<Option<Arc<TrustedP2pNode>>>>,
+    owner_devices: RwLock<Option<Arc<Mutex<OwnerDeviceState>>>>,
     sync_manager: RwLock<Option<Arc<SyncManager>>>,
 }
 
@@ -63,7 +65,6 @@ async fn save_server_settings(
         save_config(&next).map_err(|e| e.to_string())?;
         *cfg = next;
     }
-    *state.p2p_token.write().await = auth_token;
     Ok(())
 }
 
@@ -115,7 +116,9 @@ async fn sync_now(state: tauri::State<'_, Arc<PcState>>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn list_shared_files(state: tauri::State<'_, Arc<PcState>>) -> Result<Vec<FileEntry>, String> {
+async fn list_shared_files(
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<Vec<FileEntry>, String> {
     let sb = state
         .sandbox
         .read()
@@ -132,7 +135,8 @@ async fn fetch_server_quota(state: tauri::State<'_, Arc<PcState>>) -> Result<Quo
     let cfg = state.config.read().await.clone();
     let url = format!("{}/api/quota", cfg.server_url.trim_end_matches('/'));
     validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
-    let resp = archive_client().map_err(|e| e.to_string())?
+    let resp = archive_client()
+        .map_err(|e| e.to_string())?
         .get(&url)
         .bearer_auth(&cfg.auth_token)
         .send()
@@ -145,11 +149,14 @@ async fn fetch_server_quota(state: tauri::State<'_, Arc<PcState>>) -> Result<Quo
 }
 
 #[tauri::command]
-async fn list_server_files(state: tauri::State<'_, Arc<PcState>>) -> Result<Vec<FileEntry>, String> {
+async fn list_server_files(
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<Vec<FileEntry>, String> {
     let cfg = state.config.read().await.clone();
     let url = format!("{}/api/files", cfg.server_url.trim_end_matches('/'));
     validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
-    let resp = archive_client().map_err(|e| e.to_string())?
+    let resp = archive_client()
+        .map_err(|e| e.to_string())?
         .get(&url)
         .bearer_auth(&cfg.auth_token)
         .send()
@@ -158,7 +165,10 @@ async fn list_server_files(state: tauri::State<'_, Arc<PcState>>) -> Result<Vec<
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    let mut files = resp.json::<Vec<FileEntry>>().await.map_err(|e| e.to_string())?;
+    let mut files = resp
+        .json::<Vec<FileEntry>>()
+        .await
+        .map_err(|e| e.to_string())?;
     files.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
     Ok(files)
 }
@@ -172,7 +182,8 @@ async fn delete_server_file(
     let clean = path.trim_start_matches('/');
     let url = format!("{}/api/files/{clean}", cfg.server_url.trim_end_matches('/'));
     validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
-    let resp = archive_client().map_err(|e| e.to_string())?
+    let resp = archive_client()
+        .map_err(|e| e.to_string())?
         .delete(&url)
         .bearer_auth(&cfg.auth_token)
         .send()
@@ -194,7 +205,8 @@ async fn get_server_cleanup_settings(
         cfg.server_url.trim_end_matches('/')
     );
     validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
-    let resp = archive_client().map_err(|e| e.to_string())?
+    let resp = archive_client()
+        .map_err(|e| e.to_string())?
         .get(&url)
         .bearer_auth(&cfg.auth_token)
         .send()
@@ -220,7 +232,8 @@ async fn set_server_cleanup_settings(
         cfg.server_url.trim_end_matches('/')
     );
     validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
-    let resp = archive_client().map_err(|e| e.to_string())?
+    let resp = archive_client()
+        .map_err(|e| e.to_string())?
         .post(&url)
         .bearer_auth(&cfg.auth_token)
         .json(&CleanupSettings {
@@ -247,33 +260,163 @@ async fn generate_lan_qr(state: tauri::State<'_, Arc<PcState>>) -> Result<QrResp
         .clone()
         .ok_or_else(|| "P2P 节点正在初始化，请稍后再试".to_string())?;
     let cfg = state.config.read().await.clone();
-    let token = state.p2p_token.read().await.clone();
-    if !shared_core::protocol::is_valid_access_token(&token) {
-        return Err("请先设置安全 Token，再生成配对二维码".to_string());
+    let owner = state
+        .owner_devices
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "可信设备注册表尚不可用".to_string())?;
+    let addresses = p2p.local_addrs();
+    if addresses.is_empty() {
+        return Err("尚无可用局域网地址，请连接网络后重试".to_string());
     }
+    let invite = owner
+        .lock()
+        .await
+        .issue_invite()
+        .map_err(|e| e.to_string())?;
 
     let payload = LanQrPayload {
-        version: 1,
+        version: 2,
         device_name: cfg.device_id,
-        iroh_node_id: p2p.node_id_string(),
-        lan_addrs: p2p.local_addrs(),
-        token,
-        server_url: Some(cfg.server_url),
+        iroh_node_id: p2p.node_id().to_string(),
+        lan_addrs: addresses,
+        // v2 QR carries only a one-time invitation. Never the archive token.
+        token: invite.code,
+        server_url: None,
     };
 
     let json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     let code = QrCode::new(json.as_bytes()).map_err(|e| e.to_string())?;
-    let svg = code
-        .render::<svg::Color>()
-        .min_dimensions(220, 220)
-        .build();
+    let svg = code.render::<svg::Color>().min_dimensions(220, 220).build();
 
     Ok(QrResponse { svg, payload })
 }
 
+#[derive(Serialize)]
+struct PendingDeviceView {
+    request_id: String,
+    node_id: String,
+    label: String,
+    approved: bool,
+}
+
+#[tauri::command]
+async fn pending_device_pairing(
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<Option<PendingDeviceView>, String> {
+    let owner = state
+        .owner_devices
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "可信设备注册表尚不可用".to_string())?;
+    let owner = owner.lock().await;
+    Ok(owner.pending().map(|request| PendingDeviceView {
+        approved: owner.is_approved(&request.request_id),
+        request_id: request.request_id,
+        node_id: request.node_id.to_string(),
+        label: request.label,
+    }))
+}
+
+#[tauri::command]
+async fn approve_device_pairing(
+    request_id: String,
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<(), String> {
+    let owner = state
+        .owner_devices
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "可信设备注册表尚不可用".to_string())?;
+    let result = owner
+        .lock()
+        .await
+        .approve(&request_id, DevicePermissions::READ_ONLY)
+        .map_err(|e| e.to_string());
+    result
+}
+
+#[tauri::command]
+async fn deny_device_pairing(
+    request_id: String,
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<(), String> {
+    let owner = state
+        .owner_devices
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "可信设备注册表尚不可用".to_string())?;
+    if owner.lock().await.deny(&request_id) {
+        Ok(())
+    } else {
+        Err("申请已过期或不存在".to_string())
+    }
+}
+
+#[derive(Serialize)]
+struct TrustedDeviceView {
+    node_id: String,
+    label: String,
+    list: bool,
+    download: bool,
+    upload: bool,
+}
+
+#[tauri::command]
+async fn trusted_devices(
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<Vec<TrustedDeviceView>, String> {
+    let owner = state
+        .owner_devices
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "可信设备注册表尚不可用".to_string())?;
+    let devices = owner.lock().await.devices();
+    Ok(devices
+        .into_iter()
+        .map(|d| TrustedDeviceView {
+            node_id: d.node_id.to_string(),
+            label: d.label,
+            list: d.permissions.list,
+            download: d.permissions.download,
+            upload: d.permissions.upload,
+        })
+        .collect())
+}
+
+#[tauri::command]
+async fn revoke_trusted_device(
+    node_id: String,
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<(), String> {
+    let node_id: NodeId = node_id.parse().map_err(|_| "无效设备身份".to_string())?;
+    let owner = state
+        .owner_devices
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "可信设备注册表尚不可用".to_string())?;
+    let result = owner
+        .lock()
+        .await
+        .revoke(node_id)
+        .map_err(|e| e.to_string())?;
+    if result {
+        Ok(())
+    } else {
+        Err("设备不存在或已撤销".to_string())
+    }
+}
+
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
-    let pause_item = MenuItem::with_id(app, "toggle_pause", "暂停/恢复静默同步", true, None::<&str>)?;
+    let pause_item =
+        MenuItem::with_id(app, "toggle_pause", "暂停/恢复静默同步", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show_item, &pause_item, &quit_item])?;
 
@@ -341,13 +484,12 @@ fn main() {
         .shared_dir
         .as_deref()
         .and_then(|p| SharedSandbox::new(p).ok());
-    let p2p_token = Arc::new(RwLock::new(initial_cfg.auth_token.clone()));
 
     let state = Arc::new(PcState {
         config: Arc::new(RwLock::new(initial_cfg)),
         sandbox: Arc::new(RwLock::new(initial_sandbox.clone())),
         p2p: Arc::new(RwLock::new(None)),
-        p2p_token: p2p_token.clone(),
+        owner_devices: RwLock::new(None),
         sync_manager: RwLock::new(None),
     });
 
@@ -369,22 +511,28 @@ fn main() {
             let app_handle = app.handle().clone();
             let state_init = state.clone();
             let sb_init = initial_sandbox.clone();
-            let tok_init = p2p_token.clone();
             tauri::async_runtime::spawn(async move {
                 let result = async {
                     let key = identity::load_or_create_identity()?;
-                    P2pNode::bind_with_secret_bytes(&key).await
-                }.await;
+                    let owner = OwnerDeviceState::open(
+                        identity::identity_directory()?.join("trusted-devices.json"),
+                    )?;
+                    let node = TrustedP2pNode::bind_from_bytes(&key).await?;
+                    Ok::<_, anyhow::Error>((node, owner))
+                }
+                .await;
                 match result {
-                    Ok(node) => {
+                    Ok((node, owner)) => {
                         let node = Arc::new(node);
-                        let node_id = node.node_id_string();
+                        let owner = Arc::new(Mutex::new(owner));
+                        let node_id = node.node_id().to_string();
+                        *state_init.owner_devices.write().await = Some(owner.clone());
                         *state_init.p2p.write().await = Some(node.clone());
 
                         let p2p_serve = node.clone();
                         let sb_serve = state_init.sandbox.clone();
                         tauri::async_runtime::spawn(async move {
-                            p2p_serve.serve(sb_serve, tok_init).await;
+                            p2p_serve.serve(sb_serve, owner).await;
                         });
 
                         let mgr = SyncManager::start(
@@ -432,7 +580,12 @@ fn main() {
             delete_server_file,
             get_server_cleanup_settings,
             set_server_cleanup_settings,
-            generate_lan_qr
+            generate_lan_qr,
+            pending_device_pairing,
+            approve_device_pairing,
+            deny_device_pairing,
+            trusted_devices,
+            revoke_trusted_device
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

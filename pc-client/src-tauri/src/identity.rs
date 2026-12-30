@@ -16,11 +16,15 @@ use windows_sys::Win32::{
 
 const MAX_BLOB: u64 = 16 * 1024;
 
-pub fn load_or_create_identity() -> Result<[u8; 32]> {
+pub fn identity_directory() -> Result<PathBuf> {
     let root = std::env::var_os("APPDATA")
         .filter(|v| !v.is_empty())
         .ok_or_else(|| anyhow!("APPDATA unavailable; identity initialization disabled"))?;
-    load_or_create_at(&PathBuf::from(root).join("p2p-doc-sync"))
+    Ok(PathBuf::from(root).join("p2p-doc-sync"))
+}
+
+pub fn load_or_create_identity() -> Result<[u8; 32]> {
+    load_or_create_at(&identity_directory()?)
 }
 
 fn load_or_create_at(dir: &Path) -> Result<[u8; 32]> {
