@@ -58,6 +58,11 @@ struct PcConfigView {
 }
 
 #[tauri::command]
+fn desktop_window_visible(window: tauri::WebviewWindow) -> Result<bool, String> {
+    window.is_visible().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn get_config(state: tauri::State<'_, Arc<PcState>>) -> Result<PcConfigView, String> {
     let cfg = state.config.read().await;
     Ok(PcConfigView {
@@ -679,6 +684,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.show();
                     let _ = w.set_focus();
+                    let _ = w.emit("desktop-visibility", true);
                 }
             }
             "toggle_pause" => {
@@ -730,6 +736,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 if let Some(w) = tray.app_handle().get_webview_window("main") {
                     let _ = w.show();
                     let _ = w.set_focus();
+                    let _ = w.emit("desktop-visibility", true);
                 }
             }
         });
@@ -784,6 +791,7 @@ fn main() {
             if silent_launch {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.hide();
+                    let _ = w.emit("desktop-visibility", false);
                 }
             }
 
@@ -856,10 +864,12 @@ fn main() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
+                let _ = window.emit("desktop-visibility", false);
             }
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
+            desktop_window_visible,
             save_server_settings,
             get_relay_state,
             save_relay_settings,
