@@ -182,7 +182,7 @@ jobs:
         run: |
           flutter pub get
           flutter analyze lib --no-fatal-infos
-          flutter test test/download_service_test.dart test/archive_security_test.dart test/identity_vault_test.dart test/secure_credentials_test.dart
+          flutter test test/download_service_test.dart test/archive_security_test.dart test/identity_vault_test.dart test/secure_credentials_test.dart test/preview_text_test.dart
           flutter build apk --release --split-per-abi --target-platform android-arm64,android-x64
 
       - name: Verify split APKs
