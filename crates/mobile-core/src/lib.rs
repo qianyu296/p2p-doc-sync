@@ -73,8 +73,11 @@ fn normalized_relay(raw: &str) -> Result<Option<String>, String> {
         .map_err(|_| "请输入自建 HTTPS 中继地址，禁止内置公共中继".to_string())
 }
 
+/// # Safety
+/// Every non-null string pointer must refer to a valid, readable,
+/// NUL-terminated string for the duration of this call.
 #[no_mangle]
-pub extern "C" fn mobile_core_validate_relay_url(value: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn mobile_core_validate_relay_url(value: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(
         || match read_c_str(value).and_then(|raw| normalized_relay(&raw)) {
             Ok(relay) => ok_json(relay.unwrap_or_default()),
@@ -84,8 +87,11 @@ pub extern "C" fn mobile_core_validate_relay_url(value: *const c_char) -> *mut c
     .unwrap_or_else(|_| err_json("invalid relay configuration"))
 }
 
+/// # Safety
+/// Every non-null string pointer must refer to a valid, readable,
+/// NUL-terminated string for the duration of this call.
 #[no_mangle]
-pub extern "C" fn mobile_core_set_relay_url(value: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn mobile_core_set_relay_url(value: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let relay = match read_c_str(value).and_then(|raw| normalized_relay(&raw)) {
             Ok(value) => value,
@@ -97,6 +103,12 @@ pub extern "C" fn mobile_core_set_relay_url(value: *const c_char) -> *mut c_char
         ok_json(relay.unwrap_or_default())
     })
     .unwrap_or_else(|_| err_json("relay initialization failed"))
+}
+
+/// Return the effective process-level configuration after Activity recreation.
+#[no_mangle]
+pub extern "C" fn mobile_core_active_relay_url() -> *mut c_char {
+    ok_json(NODE_RELAY.get().cloned().flatten().unwrap_or_default())
 }
 
 #[no_mangle]
@@ -200,8 +212,11 @@ pub extern "C" fn mobile_core_network_changed() -> *mut c_char {
 }
 
 /// Frees a C string previously returned by any `mobile_core_*` function.
+///
+/// # Safety
+/// Pointer must be null or an unfreed Rust-owned result from this library.
 #[no_mangle]
-pub extern "C" fn mobile_core_free_string(ptr: *mut c_char) {
+pub unsafe extern "C" fn mobile_core_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe {
             let _ = CString::from_raw(ptr);
@@ -219,8 +234,11 @@ pub extern "C" fn mobile_core_version() -> *mut c_char {
 }
 
 /// Validates and parses a LAN pairing QR code JSON payload using `shared_core::LanQrPayload`.
+/// # Safety
+/// Every non-null string pointer must refer to a valid, readable,
+/// NUL-terminated string for the duration of this call.
 #[no_mangle]
-pub extern "C" fn mobile_core_parse_qr(qr_json: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn mobile_core_parse_qr(qr_json: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let raw = match read_c_str(qr_json) {
             Ok(s) => s,
@@ -235,8 +253,11 @@ pub extern "C" fn mobile_core_parse_qr(qr_json: *const c_char) -> *mut c_char {
 }
 
 /// Computes the preferred download route (`LanDirect` | `WanP2p` | `ServerArchive`).
+/// # Safety
+/// Every non-null string pointer must refer to a valid, readable,
+/// NUL-terminated string for the duration of this call.
 #[no_mangle]
-pub extern "C" fn mobile_core_select_route(
+pub unsafe extern "C" fn mobile_core_select_route(
     has_lan_peer: bool,
     pc_online: bool,
     device_id: *const c_char,
@@ -264,8 +285,11 @@ pub extern "C" fn mobile_core_select_route(
 
 /// Present a one-time v2 invite. The desktop owner must confirm the
 /// authenticated phone NodeId before any long-lived credential is created.
+/// # Safety
+/// Every non-null string pointer must refer to a valid, readable,
+/// NUL-terminated string for the duration of this call.
 #[no_mangle]
-pub extern "C" fn mobile_core_request_device_pairing(
+pub unsafe extern "C" fn mobile_core_request_device_pairing(
     node_id: *const c_char,
     lan_addrs_json: *const c_char,
     invite: *const c_char,
@@ -304,8 +328,11 @@ pub extern "C" fn mobile_core_request_device_pairing(
     .unwrap_or_else(|_| err_json("pairing request failed"))
 }
 
+/// # Safety
+/// Every non-null string pointer must refer to a valid, readable,
+/// NUL-terminated string for the duration of this call.
 #[no_mangle]
-pub extern "C" fn mobile_core_claim_device_pairing(
+pub unsafe extern "C" fn mobile_core_claim_device_pairing(
     node_id: *const c_char,
     lan_addrs_json: *const c_char,
     request_id: *const c_char,
@@ -345,8 +372,11 @@ pub extern "C" fn mobile_core_claim_device_pairing(
 }
 
 /// Lists files inside the PC's shared sandbox via `iroh` QUIC P2P.
+/// # Safety
+/// Every non-null string pointer must refer to a valid, readable,
+/// NUL-terminated string for the duration of this call.
 #[no_mangle]
-pub extern "C" fn mobile_core_p2p_list_files(
+pub unsafe extern "C" fn mobile_core_p2p_list_files(
     node_id: *const c_char,
     lan_addrs_json: *const c_char,
     token: *const c_char,
@@ -395,8 +425,11 @@ pub extern "C" fn mobile_core_p2p_list_files(
 }
 
 /// Downloads a file from the PC via `iroh` QUIC P2P directly to `dest_path`.
+/// # Safety
+/// Every non-null string pointer must refer to a valid, readable,
+/// NUL-terminated string for the duration of this call.
 #[no_mangle]
-pub extern "C" fn mobile_core_p2p_download_file(
+pub unsafe extern "C" fn mobile_core_p2p_download_file(
     node_id: *const c_char,
     lan_addrs_json: *const c_char,
     token: *const c_char,
@@ -455,8 +488,11 @@ pub extern "C" fn mobile_core_p2p_download_file(
 
 /// Existing ABI callers receive an explicit fail-closed error until secure,
 /// atomic upload and directory-race protections are implemented for v2.
+/// # Safety
+/// Every non-null string pointer must refer to a valid, readable,
+/// NUL-terminated string for the duration of this call.
 #[no_mangle]
-pub extern "C" fn mobile_core_p2p_upload_file(
+pub unsafe extern "C" fn mobile_core_p2p_upload_file(
     _node_id: *const c_char,
     _lan_addrs_json: *const c_char,
     _token: *const c_char,
@@ -494,6 +530,24 @@ mod tests {
     }
 
     #[test]
+    fn native_relay_configuration_survives_activity_recreation() {
+        let original = CString::new("https://relay.example.test").unwrap();
+        let changed = CString::new("https://new-relay.example.test").unwrap();
+        for (value, success) in [(&original, true), (&original, true), (&changed, false)] {
+            let ptr = unsafe { mobile_core_set_relay_url(value.as_ptr()) };
+            let payload: serde_json::Value =
+                serde_json::from_str(unsafe { CStr::from_ptr(ptr) }.to_str().unwrap()).unwrap();
+            assert_eq!(payload["ok"], success);
+            unsafe { mobile_core_free_string(ptr) };
+        }
+        let ptr = mobile_core_active_relay_url();
+        let payload: serde_json::Value =
+            serde_json::from_str(unsafe { CStr::from_ptr(ptr) }.to_str().unwrap()).unwrap();
+        assert_eq!(payload["data"], "https://relay.example.test/");
+        unsafe { mobile_core_free_string(ptr) };
+    }
+
+    #[test]
     fn node_key_ffi_refuses_invalid_length_and_identity_replacement() {
         assert!(configure_node_key([11u8; 32]).is_ok());
         assert!(configure_node_key([11u8; 32]).is_ok());
@@ -501,7 +555,7 @@ mod tests {
         let bad = unsafe { mobile_core_set_node_key(std::ptr::null(), 31) };
         let text = unsafe { std::ffi::CStr::from_ptr(bad) }.to_str().unwrap();
         assert!(text.contains("invalid device identity buffer"));
-        mobile_core_free_string(bad);
+        unsafe { mobile_core_free_string(bad) };
     }
 
     #[test]
@@ -511,7 +565,7 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string();
-        mobile_core_free_string(ver_ptr);
+        unsafe { mobile_core_free_string(ver_ptr) };
         assert!(ver.contains("\"ok\":true"));
         assert!(ver.contains("mobile-core"));
 
@@ -519,12 +573,12 @@ mod tests {
             r#"{"version":1,"device_name":"PC","iroh_node_id":"abc","lan_addrs":["192.168.1.6:4433"],"token":"tok"}"#,
         )
         .unwrap();
-        let out_ptr = mobile_core_parse_qr(sample.as_ptr());
+        let out_ptr = unsafe { mobile_core_parse_qr(sample.as_ptr()) };
         let out = unsafe { CStr::from_ptr(out_ptr) }
             .to_str()
             .unwrap()
             .to_string();
-        mobile_core_free_string(out_ptr);
+        unsafe { mobile_core_free_string(out_ptr) };
         assert!(out.contains("\"ok\":true"));
         assert!(out.contains("192.168.1.6:4433"));
     }
@@ -534,19 +588,19 @@ mod tests {
         let dev = CString::new("PC").unwrap();
         let nid = CString::new("node123").unwrap();
 
-        let r1 = mobile_core_select_route(true, true, dev.as_ptr(), nid.as_ptr());
+        let r1 = unsafe { mobile_core_select_route(true, true, dev.as_ptr(), nid.as_ptr()) };
         let s1 = unsafe { CStr::from_ptr(r1) }.to_str().unwrap().to_string();
-        mobile_core_free_string(r1);
+        unsafe { mobile_core_free_string(r1) };
         assert!(s1.contains("LanDirect"));
 
-        let r2 = mobile_core_select_route(false, true, dev.as_ptr(), nid.as_ptr());
+        let r2 = unsafe { mobile_core_select_route(false, true, dev.as_ptr(), nid.as_ptr()) };
         let s2 = unsafe { CStr::from_ptr(r2) }.to_str().unwrap().to_string();
-        mobile_core_free_string(r2);
+        unsafe { mobile_core_free_string(r2) };
         assert!(s2.contains("WanP2p"));
 
-        let r3 = mobile_core_select_route(false, false, dev.as_ptr(), nid.as_ptr());
+        let r3 = unsafe { mobile_core_select_route(false, false, dev.as_ptr(), nid.as_ptr()) };
         let s3 = unsafe { CStr::from_ptr(r3) }.to_str().unwrap().to_string();
-        mobile_core_free_string(r3);
+        unsafe { mobile_core_free_string(r3) };
         assert!(s3.contains("ServerArchive"));
     }
 }
