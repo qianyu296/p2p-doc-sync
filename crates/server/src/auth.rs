@@ -132,6 +132,10 @@ pub enum MutationError {
 }
 
 impl ArchiveAuthStore {
+    pub fn state_directory(&self) -> &Path {
+        self.file.parent().expect("validated state file parent")
+    }
+
     pub fn open(archive_root: &Path, state_dir: Option<PathBuf>) -> Result<Self> {
         let archive_root = fs::canonicalize(archive_root)?;
         let dir = match state_dir {

@@ -2,8 +2,8 @@ use crate::auth::{
     Access, ArchiveAuthStore, ArchiveDevice, IssueRequest, IssuedCredential, MutationError,
     SessionInfo,
 };
-use crate::config::ServerConfig;
-use crate::quota::{quota_status, walk_files};
+use crate::config::{persist_cleanup_settings, CleanupSettings, ServerConfig};
+use crate::quota::quota_status;
 use axum::{
     body::{Body, Bytes},
     extract::{
@@ -15,7 +15,7 @@ use axum::{
     routing::{delete, get, post},
     Extension, Json, Router,
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -37,6 +37,7 @@ use tokio_util::io::ReaderStream;
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<RwLock<ServerConfig>>,
+    pub cleanup_config_path: std::path::PathBuf,
     pub sandbox: Arc<SharedSandbox>,
     pub peers: Arc<RwLock<HashMap<String, PeerRecord>>>,
     pub archive_auth: Arc<RwLock<ArchiveAuthStore>>,
@@ -83,12 +84,6 @@ pub struct HeartbeatRequest {
     pub iroh_node_id: String,
     #[serde(default)]
     pub reachability: PeerReachability,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CleanupSettings {
-    pub auto_cleanup_enabled: bool,
-    pub retention_days: i64,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -292,37 +287,22 @@ async fn health() -> Json<HealthResponse> {
 }
 
 async fn get_quota(State(state): State<AppState>) -> Result<Json<QuotaStatus>, StatusCode> {
-    let cfg = state.config.read().await;
-    let quota = quota_status(state.sandbox.root(), cfg.quota_bytes)
+    let limit = state.config.read().await.quota_bytes;
+    let sb = state.sandbox.clone();
+    let quota = tokio::task::spawn_blocking(move || quota_status(sb.root(), limit))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(quota))
 }
 
 async fn list_files(State(state): State<AppState>) -> Result<Json<Vec<FileEntry>>, StatusCode> {
-    let root = state.sandbox.root();
-    let files = walk_files(root).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut entries = Vec::with_capacity(files.len());
-    for path in files {
-        let Ok(rel) = path.strip_prefix(root) else {
-            continue;
-        };
-        let relative = rel.to_string_lossy().replace('\\', "/");
-        let meta = state
-            .sandbox
-            .open_read(&relative)
-            .and_then(|file| file.metadata().map_err(Into::into))
+    let sb = state.sandbox.clone();
+    let entries =
+        tokio::task::spawn_blocking(move || shared_core::p2p::list_existing_sandbox(&sb, 100_000))
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let modified_at: DateTime<Utc> = meta
-            .modified()
-            .map(Into::into)
-            .unwrap_or_else(|_| Utc::now());
-        entries.push(FileEntry {
-            relative_path: relative,
-            size_bytes: meta.len(),
-            modified_at,
-            is_dir: false,
-        });
-    }
     Ok(Json(entries))
 }
 
@@ -836,16 +816,20 @@ async fn get_cleanup_settings(State(state): State<AppState>) -> Json<CleanupSett
 async fn update_cleanup_settings(
     State(state): State<AppState>,
     Json(req): Json<CleanupSettings>,
-) -> Json<CleanupSettings> {
-    let mut cfg = state.config.write().await;
-    cfg.auto_cleanup_enabled = req.auto_cleanup_enabled;
-    if (1..=3650).contains(&req.retention_days) {
-        cfg.retention_days = req.retention_days;
+) -> Result<Json<CleanupSettings>, StatusCode> {
+    if !(1..=3650).contains(&req.retention_days) {
+        return Err(StatusCode::BAD_REQUEST);
     }
-    Json(CleanupSettings {
-        auto_cleanup_enabled: cfg.auto_cleanup_enabled,
-        retention_days: cfg.retention_days,
-    })
+    let mut cfg = state.config.write().await;
+    let path = state.cleanup_config_path.clone();
+    let save = req.clone();
+    tokio::task::spawn_blocking(move || persist_cleanup_settings(&path, &save))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    cfg.auto_cleanup_enabled = req.auto_cleanup_enabled;
+    cfg.retention_days = req.retention_days;
+    Ok(Json(req))
 }
 
 #[cfg(test)]

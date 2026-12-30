@@ -20,18 +20,27 @@ use tracing::{info, warn};
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter("info").init();
 
-    let config = ServerConfig::from_env()?;
+    let mut config = ServerConfig::from_env()?;
     std::fs::create_dir_all(&config.storage_dir)?;
 
     let sandbox = Arc::new(SharedSandbox::new(&config.storage_dir)?);
     let state_dir = std::env::var_os("ARCHIVE_STATE_DIR").map(std::path::PathBuf::from);
-    let archive_auth = Arc::new(RwLock::new(auth::ArchiveAuthStore::open(
-        sandbox.root(),
-        state_dir,
-    )?));
+    let _instance_lock = sandbox.acquire_archive_instance()?;
+    let auth_store = auth::ArchiveAuthStore::open(sandbox.root(), state_dir)?;
+    let cleanup_config_path = auth_store.state_directory().join("cleanup-policy.json");
+    if let Some(policy) = config::load_cleanup_settings(&cleanup_config_path)? {
+        config.auto_cleanup_enabled = policy.auto_cleanup_enabled;
+        config.retention_days = policy.retention_days;
+    }
+    let recovered = sandbox.reap_archive_stages(&_instance_lock)?;
+    if recovered > 0 {
+        info!("recovered {recovered} abandoned archive stages");
+    }
+    let archive_auth = Arc::new(RwLock::new(auth_store));
     let shared_config = Arc::new(RwLock::new(config.clone()));
     let state = AppState {
         config: shared_config.clone(),
+        cleanup_config_path,
         sandbox: sandbox.clone(),
         peers: Arc::new(RwLock::new(HashMap::new())),
         archive_auth,
@@ -53,14 +62,23 @@ async fn main() -> anyhow::Result<()> {
         let mut ticker = interval(Duration::from_secs(3600));
         loop {
             ticker.tick().await;
-            let cfg = shared_config.read().await.clone();
+            let cfg = shared_config.read().await;
             if cfg.auto_cleanup_enabled {
                 let Ok(_guard) = write_guard.try_lock() else {
                     continue;
                 };
-                match cleanup_expired_files(sandbox.root(), cfg.retention_days) {
-                    Ok(count) if count > 0 => info!("auto-cleanup removed {count} expired files"),
-                    Err(err) => warn!("auto-cleanup failed: {err}"),
+                let sb = sandbox.clone();
+                let retention = cfg.retention_days;
+                match tokio::task::spawn_blocking(move || {
+                    cleanup_expired_files(sb.root(), retention)
+                })
+                .await
+                {
+                    Ok(Ok(count)) if count > 0 => {
+                        info!("auto-cleanup removed {count} expired files")
+                    }
+                    Ok(Err(err)) => warn!("auto-cleanup failed: {err}"),
+                    Err(err) => warn!("auto-cleanup task failed: {err}"),
                     _ => {}
                 }
             }

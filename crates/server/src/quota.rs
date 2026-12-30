@@ -1,19 +1,15 @@
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 use shared_core::{QuotaStatus, SharedSandbox};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Computes total used bytes inside the archive directory.
 pub fn compute_used_bytes(root: &Path) -> Result<u64> {
     let mut total = 0u64;
     let sb = SharedSandbox::new(root)?;
-    for entry in sb.walk_files(100_000)? {
-        let relative = entry
-            .strip_prefix(sb.root())?
-            .to_string_lossy()
-            .replace('\\', "/");
+    for (_, metadata) in sb.walk_file_metadata(100_000)? {
         total = total
-            .checked_add(sb.open_read(&relative)?.metadata()?.len())
+            .checked_add(metadata.len())
             .ok_or_else(|| anyhow::anyhow!("archive quota overflow"))?;
     }
     Ok(total)
@@ -52,10 +48,6 @@ pub fn cleanup_expired_files(root: &Path, retention_days: i64) -> Result<usize> 
         }
     }
     Ok(removed)
-}
-
-pub fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
-    Ok(SharedSandbox::new(root)?.walk_files(100_000)?)
 }
 
 #[cfg(test)]
