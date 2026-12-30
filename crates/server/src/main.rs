@@ -36,6 +36,11 @@ async fn main() -> anyhow::Result<()> {
         auth_store.state_directory().join("upload-resume"),
         config.quota_bytes,
     )?);
+    let admin_scope = upload_resume::admin_owner(&config.auth_token);
+    // The exclusive archive instance lock is held and no requests are running.
+    // Reclaim stale grants after a crash between revocation and stage cleanup.
+    let owners = upload_resume::authorized_owners(&auth_store, &admin_scope);
+    resume_store.prune(|_| Some(()), owners.as_ref())?;
     let history_limit = match std::env::var("ARCHIVE_HISTORY_BYTES") {
         Ok(v) => v.parse::<u64>()?,
         Err(std::env::VarError::NotPresent) => config.quota_bytes,
@@ -80,6 +85,7 @@ async fn main() -> anyhow::Result<()> {
     let writes = state.writes.clone();
     let resume_store = state.resume_store.clone();
     let history_store = state.history_store.clone();
+    let auth_store = state.archive_auth.clone();
     // Background task: periodically clean up files with mtime > 3 days when enabled.
     tokio::spawn(async move {
         let mut ticker = interval(Duration::from_secs(3600));
@@ -87,8 +93,15 @@ async fn main() -> anyhow::Result<()> {
             ticker.tick().await;
             let manager = writes.clone();
             let store = resume_store.clone();
-            match tokio::task::spawn_blocking(move || store.prune(|path| manager.path_active(path)))
-                .await
+            let auth = auth_store.clone().read_owned().await;
+            let owners = upload_resume::authorized_owners(&auth, &admin_scope);
+            match tokio::task::spawn_blocking(move || {
+                // Hold the registry snapshot through the bounded sweep: a
+                // newly issued device cannot appear after the snapshot.
+                let _auth = auth;
+                store.prune(|path| manager.acquire(path).ok(), owners.as_ref())
+            })
+            .await
             {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => warn!("upload resume cleanup failed: {error}"),

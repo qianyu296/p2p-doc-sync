@@ -108,6 +108,14 @@ pub fn build_router(state: AppState) -> Router {
             post(crate::history_routes::restore),
         )
         .route(
+            "/api/admin/history/{id}/purge-preview",
+            get(crate::history_routes::preview_purge),
+        )
+        .route(
+            "/api/admin/history/{id}/purge",
+            post(crate::history_routes::purge),
+        )
+        .route(
             "/api/admin/conflict-preview",
             post(crate::upload_resume::conflict_preview),
         )
@@ -130,6 +138,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/files/upload-resume/finish/{id}",
             post(crate::upload_resume::finish),
+        )
+        // Cancellation is independent of deleting a published archive file.
+        .route(
+            "/api/upload-resume/{id}",
+            delete(crate::upload_resume::cancel),
         )
         .route("/api/files/download/{*path}", get(download_file))
         .route(
@@ -247,6 +260,7 @@ async fn require_auth(
             | "/api/files/upload-resume/chunk/{id}"
             | "/api/files/upload-resume/finish/{id}",
         ) => Access::Upload,
+        (&Method::DELETE, "/api/upload-resume/{id}") => Access::Upload,
         (&Method::DELETE, "/api/files/{*path}") => Access::Delete,
         (&Method::GET, "/api/history" | "/api/history/{id}/preview") => Access::HistoryRead,
         (&Method::POST, "/api/history/{id}/restore") => Access::HistoryRestore,
@@ -256,11 +270,15 @@ async fn require_auth(
             | "/api/settings/cleanup"
             | "/api/admin/devices"
             | "/api/admin/history/{id}/restore"
+            | "/api/admin/history/{id}/purge"
             | "/api/admin/conflict-preview",
         ) => Access::Admin,
         (
             &Method::GET,
-            "/api/admin/devices" | "/api/admin/history" | "/api/admin/history/{id}/preview",
+            "/api/admin/devices"
+            | "/api/admin/history"
+            | "/api/admin/history/{id}/preview"
+            | "/api/admin/history/{id}/purge-preview",
         ) => Access::Admin,
         (&Method::DELETE, "/api/admin/devices/{id}") => Access::Admin,
         _ => return Err(StatusCode::FORBIDDEN),
@@ -317,10 +335,23 @@ async fn revoke_archive_device(
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, StatusCode> {
     let mut auth = state.archive_auth.clone().write_owned().await;
-    if tokio::task::spawn_blocking(move || auth.revoke(&id))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(mutation_status)?
+    let store = state.resume_store.clone();
+    let writes = state.writes.clone();
+    if tokio::task::spawn_blocking(move || {
+        let revoked = auth.revoke(&id)?;
+        if revoked {
+            // Persist revocation first. Idle partial sessions are reclaimed under
+            // a nonblocking path lease; any active lease is handled on release
+            // or on the next prune/start. Cleanup must not roll back revocation.
+            if store.reclaim_device(&id, &writes).is_err() {
+                tracing::warn!("revoked upload staging cleanup pending");
+            }
+        }
+        Ok::<_, MutationError>(revoked)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(mutation_status)?
     {
         Ok(StatusCode::NO_CONTENT)
     } else {

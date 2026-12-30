@@ -2,7 +2,7 @@
 //! never sent through the ordinary archive file list or download APIs.
 use crate::{
     auth::{Access, SessionInfo},
-    history::{HistoryPage, Version},
+    history::{HistoryChanged, HistoryCursorMissing, HistoryPage, PurgePreview, PurgeStatus, Version},
     quota::compute_archive_usage,
     routes::{existing_snapshot, history_error, lease_error, storage_error, AppState, UploadError},
     writes::WriteError,
@@ -51,7 +51,13 @@ pub async fn list(
     })
     .await
     .map_err(storage_error)?
-    .map_err(storage_error)?;
+    .map_err(|e| {
+        if e.is::<HistoryCursorMissing>() {
+            (StatusCode::CONFLICT, "history page changed; refresh from the first page".into())
+        } else {
+            storage_error(e)
+        }
+    })?;
     if !state.archive_auth.read().await.session_allows(&session, Access::HistoryRead) {
         return Err((StatusCode::FORBIDDEN, "history authorization revoked".into()));
     }
@@ -245,6 +251,70 @@ pub async fn restore(
             .and_then(|d| d.sync_all())
             .map_err(storage_error)?;
         Ok(Json(QuotaStatus::from_usage(updated, limit)))
+    })
+    .await
+    .map_err(storage_error)?
+}
+
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PurgeRequest {
+    confirmation: String,
+}
+pub async fn preview_purge(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionInfo>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<PurgePreview>, UploadError> {
+    if !is_valid_sha256(&id) {
+        return Err((StatusCode::BAD_REQUEST, "invalid history version ID".into()));
+    }
+    if !state.archive_auth.read().await.session_allows(&session, Access::Admin) {
+        return Err((StatusCode::FORBIDDEN, "administrator required".into()));
+    }
+    let store = state.history_store.clone();
+    let preview = tokio::task::spawn_blocking(move || store.purge_preview(&id))
+        .await
+        .map_err(storage_error)?
+        .map_err(storage_error)?
+        .ok_or_else(not_found)?;
+    if !state.archive_auth.read().await.session_allows(&session, Access::Admin) {
+        return Err((StatusCode::FORBIDDEN, "administrator required".into()));
+    }
+    Ok(Json(preview))
+}
+pub async fn purge(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionInfo>,
+    AxumPath(id): AxumPath<String>,
+    Json(request): Json<PurgeRequest>,
+) -> Result<Json<PurgeStatus>, UploadError> {
+    if !is_valid_sha256(&id) || !is_valid_sha256(&request.confirmation) {
+        return Err((StatusCode::BAD_REQUEST, "invalid history purge confirmation".into()));
+    }
+    if !state.archive_auth.read().await.session_allows(&session, Access::Admin) {
+        return Err((StatusCode::FORBIDDEN, "administrator required".into()));
+    }
+    let version = load(&state, id.clone()).await?;
+    // Exclude a concurrent restore/capture for this archive path. The purge
+    // itself never reads/writes the current archive file or reserves quota.
+    let lease = state.writes.acquire(&version.relative_path).map_err(lease_error)?;
+    let auth = state.archive_auth.clone().read_owned().await;
+    if !auth.session_allows(&session, Access::Admin) {
+        return Err((StatusCode::FORBIDDEN, "administrator required".into()));
+    }
+    let store = state.history_store.clone();
+    tokio::task::spawn_blocking(move || {
+        let _lease = lease;
+        let _auth = auth;
+        store.purge(&id, &request.confirmation).map(Json).map_err(|e| {
+            if e.is::<HistoryChanged>() {
+                (StatusCode::CONFLICT, "history version changed; refresh purge preview".into())
+            } else {
+                storage_error(e)
+            }
+        })
     })
     .await
     .map_err(storage_error)?

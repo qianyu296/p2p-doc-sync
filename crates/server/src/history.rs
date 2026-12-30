@@ -8,14 +8,19 @@ use shared_core::{
     SharedSandbox,
 };
 use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{Duration, Instant},
 };
 const MAX_RECORDS: usize = 10_000;
 const MAX_META: u64 = 16 * 1024;
 const STAGE_PREFIX: &str = ".history-stage-";
+const PURGE_PREFIX: &str = ".history-purge-";
+const PURGE_PREVIEW_TTL: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
 pub struct HistoryFull;
@@ -43,7 +48,7 @@ fn open_source(sb: &SharedSandbox, path: &str) -> Result<File> {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Version {
     schema: u8,
@@ -56,7 +61,7 @@ pub struct Version {
     pub reason: String,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct HistoryPage {
     pub versions: Vec<Version>,
     pub next_after: Option<String>,
@@ -65,10 +70,78 @@ pub struct HistoryPage {
     pub total_records: usize,
 }
 
+#[derive(Serialize)]
+pub struct PurgePreview {
+    pub version: Version,
+    pub confirmation: String,
+}
+#[derive(Debug, Serialize)]
+pub struct PurgeStatus {
+    pub history_used_bytes: u64,
+    pub history_limit_bytes: u64,
+    pub total_records: usize,
+}
+
+#[derive(Debug)]
+pub struct HistoryCursorMissing;
+impl std::fmt::Display for HistoryCursorMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("history cursor no longer exists")
+    }
+}
+impl std::error::Error for HistoryCursorMissing {}
+
+struct IndexedVersion {
+    version: Version,
+    // A server restart, a replacement preview, expiry, or re-capture of the
+    // same ID invalidates old previews.
+    confirmation: Option<(String, Instant)>,
+}
+
+#[derive(Default)]
+struct HistoryIndex {
+    entries: BTreeMap<String, IndexedVersion>,
+    // Reverse time, ascending ID, exactly the prior pagination ordering.
+    order: BTreeSet<(Reverse<i64>, String)>,
+    used: u64,
+    unavailable: bool,
+}
+impl HistoryIndex {
+    fn ensure_available(&self) -> Result<()> {
+        if self.unavailable {
+            bail!("history store requires restart after uncertain disk operation");
+        }
+        Ok(())
+    }
+    fn insert(&mut self, v: Version) -> Result<()> {
+        if self.entries.len() >= MAX_RECORDS || self.entries.contains_key(&v.id) {
+            bail!("invalid history index insertion");
+        }
+        let used = self.used.checked_add(v.size_bytes)
+            .ok_or_else(|| anyhow!("history size overflow"))?;
+        self.order.insert((Reverse(v.saved_at), v.id.clone()));
+        self.entries.insert(v.id.clone(), IndexedVersion {
+            version: v,
+            confirmation: None,
+        });
+        self.used = used;
+        Ok(())
+    }
+    fn remove(&mut self, id: &str) -> Result<()> {
+        let entry = self.entries.remove(id).context("history index entry missing")?;
+        if !self.order.remove(&(Reverse(entry.version.saved_at), id.to_owned())) {
+            bail!("history ordering index entry missing");
+        }
+        self.used = self.used.checked_sub(entry.version.size_bytes)
+            .context("history size accounting mismatch")?;
+        Ok(())
+    }
+}
+
 pub struct HistoryStore {
     root: PathBuf,
     limit: u64,
-    gate: Mutex<()>,
+    gate: Mutex<HistoryIndex>,
 }
 
 fn id_for(path: &str, version: &str, reason: &str) -> Result<String> {
@@ -105,6 +178,37 @@ fn sync_dir(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;
     #[cfg(not(unix))]
     let _ = path;
+    Ok(())
+}
+fn validate_reclaim(path: &Path) -> Result<()> {
+    directory(path)?;
+    for file in fs::read_dir(path)? {
+        let file = file?;
+        if !matches!(file.file_name().to_str(), Some("content" | "version.json")) {
+            bail!("unknown history staging or purge content");
+        }
+        regular(&file.path())?;
+    }
+    Ok(())
+}
+fn reclaim_known(path: &Path) -> Result<()> {
+    validate_reclaim(path)?;
+    // Never recursively delete arbitrary contents, even if an unexpected file
+    // were to appear after validation. An interrupted prior purge may have
+    // already removed either of these files.
+    for name in ["content", "version.json"] {
+        let file = path.join(name);
+        match fs::symlink_metadata(&file) {
+            Ok(_) => {
+                regular(&file)?;
+                fs::remove_file(&file)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    sync_dir(path)?;
+    fs::remove_dir(path)?;
     Ok(())
 }
 fn record(root: &Path, id: &str) -> Result<Version> {
@@ -188,66 +292,137 @@ impl HistoryStore {
         if root.starts_with(&archive_root) || archive_root.starts_with(&root) {
             bail!("invalid history root");
         }
-        let store = Self {
-            root,
-            limit,
-            gate: Mutex::new(()),
-        };
-        // Only process-generated unpublished stages can be reclaimed. Never
-        // remove committed records or unknown files when recovery is uncertain.
-        for entry in fs::read_dir(&store.root)?.take(MAX_RECORDS + 2) {
+        // Startup is the only complete directory/manifest scan. Startup is
+        // protected by the process archive instance lock. Reclaim only known
+        // interrupted unpublished stages or already-confirmed purge markers.
+        let mut index = HistoryIndex::default();
+        let mut reclaim = Vec::new();
+        for (i, entry) in fs::read_dir(&root)?.enumerate() {
+            if i >= MAX_RECORDS + 2 {
+                bail!("too many history entries");
+            }
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_str().context("invalid history filename")?;
-            if let Some(suffix) = name.strip_prefix(STAGE_PREFIX) {
+            let staged = name.strip_prefix(STAGE_PREFIX);
+            let purged = name.strip_prefix(PURGE_PREFIX);
+            if let Some(suffix) = staged {
                 if suffix.len() != 16 || !suffix.bytes().all(|c| c.is_ascii_alphanumeric()) {
                     bail!("invalid history stage");
                 }
-                directory(&entry.path())?;
-                for file in fs::read_dir(entry.path())? {
-                    let file = file?;
-                    if !matches!(file.file_name().to_str(), Some("content" | "version.json")) {
-                        bail!("unknown staging content");
-                    }
-                    regular(&file.path())?;
+            } else if let Some(id) = purged {
+                if !is_valid_sha256(id) {
+                    bail!("invalid history purge marker");
                 }
-                fs::remove_dir_all(entry.path())?;
+            } else {
+                index.insert(record(&root, name)?)?;
+                continue;
             }
+            validate_reclaim(&entry.path())?;
+            reclaim.push(entry.path());
         }
-        sync_dir(&store.root)?;
-        store.usage()?;
-        Ok(store)
+        sync_dir(&root)?;
+        for path in reclaim {
+            reclaim_known(&path)?;
+        }
+        sync_dir(&root)?;
+        Ok(Self {
+            root,
+            limit,
+            gate: Mutex::new(index),
+        })
     }
+    #[cfg(test)]
     fn usage(&self) -> Result<(usize, u64)> {
-        let mut count = 0;
-        let mut bytes = 0u64;
-        for e in fs::read_dir(&self.root)? {
-            count += 1;
-            if count > MAX_RECORDS {
-                bail!("too many history records");
-            }
-            let e = e?;
-            let name = e.file_name();
-            let v = record(
-                &self.root,
-                name.to_str().context("invalid history filename")?,
-            )?;
-            bytes = bytes
-                .checked_add(v.size_bytes)
-                .ok_or_else(|| anyhow!("history size overflow"))?;
-        }
-        Ok((count, bytes))
+        let index = self.gate.lock().map_err(|_| anyhow!("history store unavailable"))?;
+        index.ensure_available()?;
+        Ok((index.entries.len(), index.used))
     }
+
+    fn validated_record(&self, index: &HistoryIndex, id: &str) -> Result<Option<Version>> {
+        index.ensure_available()?;
+        let Some(entry) = index.entries.get(id) else {
+            // Unexpected out-of-band disk publication must not be silently
+            // counted as an absent indexed row.
+            match fs::symlink_metadata(self.root.join(id)) {
+                Ok(_) => bail!("unindexed history record"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let actual = record(&self.root, id)?;
+        if actual != entry.version {
+            bail!("history metadata changed outside the store");
+        }
+        Ok(Some(actual))
+    }
+
     pub fn get(&self, id: &str) -> Result<Option<Version>> {
         if !is_valid_sha256(id) {
             return Ok(None);
         }
-        let dir = self.root.join(id);
-        match fs::symlink_metadata(&dir) {
-            Ok(_) => record(&self.root, id).map(Some),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+        let index = self.gate.lock().map_err(|_| anyhow!("history store unavailable"))?;
+        self.validated_record(&index, id)
+    }
+
+    /// Preview is tied to the exact indexed incarnation, not just the ID. A
+    /// repeat capture or process restart cannot reuse an old confirmation.
+    pub fn purge_preview(&self, id: &str) -> Result<Option<PurgePreview>> {
+        if !is_valid_sha256(id) {
+            return Ok(None);
         }
+        let mut index = self.gate.lock().map_err(|_| anyhow!("history store unavailable"))?;
+        let Some(version) = self.validated_record(&index, id)? else {
+            return Ok(None);
+        };
+        let confirmation = sha256_hex(&rand::random::<[u8; 32]>());
+        index.entries.get_mut(id).context("history index entry missing")?
+            .confirmation = Some((confirmation.clone(), Instant::now() + PURGE_PREVIEW_TTL));
+        Ok(Some(PurgePreview { version, confirmation }))
+    }
+
+    /// Explicit administrator-only callers must hold the corresponding archive
+    /// path lease. Never touch the current archive file. Rename is the logical
+    /// deletion commit; a durable tombstone lets restart resume reclamation.
+    pub fn purge(&self, id: &str, confirmation: &str) -> Result<PurgeStatus> {
+        if !is_valid_sha256(id) || !is_valid_sha256(confirmation) {
+            bail!("invalid history purge request");
+        }
+        let mut index = self.gate.lock().map_err(|_| anyhow!("history store unavailable"))?;
+        index.ensure_available()?;
+        let entry = index.entries.get(id).ok_or(HistoryChanged)?;
+        if !entry.confirmation.as_ref().is_some_and(|(token, expires)| {
+            token.as_str() == confirmation && Instant::now() < *expires
+        }) {
+            return Err(HistoryChanged.into());
+        }
+        self.validated_record(&index, id)?.context("history record missing")?;
+        let source = self.root.join(id);
+        let marker = self.root.join(format!("{PURGE_PREFIX}{id}"));
+        match fs::symlink_metadata(&marker) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => bail!("history purge marker already exists"),
+        }
+        fs::rename(&source, &marker)?;
+        // Fail closed if the durable commit or physical reclamation fails.
+        // Startup can safely reclaim the marker because rename was deliberate.
+        let result = (|| -> Result<()> {
+            sync_dir(&self.root)?;
+            reclaim_known(&marker)?;
+            sync_dir(&self.root)?;
+            index.remove(id)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            index.unavailable = true;
+            return Err(error);
+        }
+        Ok(PurgeStatus {
+            history_used_bytes: index.used,
+            history_limit_bytes: self.limit,
+            total_records: index.entries.len(),
+        })
     }
 
     pub fn list(
@@ -262,69 +437,60 @@ impl HistoryStore {
         {
             bail!("invalid history query");
         }
-        let _guard = self
-            .gate
-            .lock()
-            .map_err(|_| anyhow!("history store unavailable"))?;
-        let mut ids = Vec::new();
-        for e in fs::read_dir(&self.root)? {
-            let e = e?;
-            if ids.len() >= MAX_RECORDS {
-                bail!("too many history records");
-            }
-            ids.push(
-                e.file_name()
-                    .into_string()
-                    .map_err(|_| anyhow!("invalid history filename"))?,
-            );
-        }
-        let cursor = after.map(|id| record(&self.root, id)).transpose()?;
-        let count = ids.len();
-        let mut used = 0u64;
-        let mut page = Vec::new();
-        // Keep only the newest limit+1 results while scanning the bounded
-        // registry, with ID tie-breaks for stable cursor pagination.
-        let newer =
-            |a: &Version, b: &Version| b.saved_at.cmp(&a.saved_at).then_with(|| a.id.cmp(&b.id));
-        for id in ids {
-            let v = record(&self.root, &id)?;
-            used = used
-                .checked_add(v.size_bytes)
-                .ok_or_else(|| anyhow!("history size overflow"))?;
-            if cursor
-                .as_ref()
-                .is_some_and(|last| newer(&v, last) != std::cmp::Ordering::Greater)
-                || path.is_some_and(|p| v.relative_path != p)
-            {
+        let index = self.gate.lock().map_err(|_| anyhow!("history store unavailable"))?;
+        index.ensure_available()?;
+        let cursor = after.map(|id| {
+            index.entries.get(id)
+                .map(|entry| (Reverse(entry.version.saved_at), id.to_owned()))
+                .ok_or(HistoryCursorMissing)
+        }).transpose()?;
+        // Use the ordered in-memory index rather than reparsing every
+        // version.json and sorting once per row. Clone at most limit+1.
+        use std::ops::Bound::{Excluded, Unbounded};
+        let bounds = match cursor {
+            Some(key) => (Excluded(key), Unbounded),
+            None => (Unbounded, Unbounded),
+        };
+        let mut page = Vec::with_capacity(limit + 1);
+        for (_, id) in index.order.range(bounds) {
+            let v = &index.entries.get(id).context("history index entry missing")?.version;
+            if path.is_some_and(|p| v.relative_path != p) {
                 continue;
             }
-            page.push(v);
-            page.sort_unstable_by(newer);
-            page.truncate(limit + 1);
+            page.push(v.clone());
+            if page.len() > limit {
+                break;
+            }
         }
         let more = page.len() > limit;
         page.truncate(limit);
-        let next_after = if more {
-            page.last().map(|v| v.id.clone())
-        } else {
-            None
-        };
+        let next_after = if more { page.last().map(|v| v.id.clone()) } else { None };
         Ok(HistoryPage {
             versions: page,
             next_after,
-            history_used_bytes: used,
+            history_used_bytes: index.used,
             history_limit_bytes: self.limit,
-            total_records: count,
+            total_records: index.entries.len(),
         })
     }
 
     /// Copy only verified immutable saved bytes into the archive's private
     /// stage; the caller publishes after rechecking the target precondition.
     pub fn copy_version(&self, id: &str, output: &mut File) -> Result<Version> {
-        let v = self
-            .get(id)?
-            .ok_or_else(|| anyhow!("history record missing"))?;
-        let input = File::open(self.root.join(id).join("content"))?;
+        if !is_valid_sha256(id) {
+            bail!("invalid history ID");
+        }
+        // The caller holds the archive path lease for this version, which
+        // prevents the purge handler acquiring it until restore finishes.
+        // Open under the index lock, then release it before streaming so
+        // unrelated history listings do not wait on a large restore read.
+        let (v, input) = {
+            let index = self.gate.lock().map_err(|_| anyhow!("history store unavailable"))?;
+            let v = self.validated_record(&index, id)?
+                .ok_or_else(|| anyhow!("history record missing"))?;
+            let input = File::open(self.root.join(id).join("content"))?;
+            (v, input)
+        };
         if copy_hash(input, &mut *output, v.size_bytes)? != v.sha256 {
             bail!("history digest mismatch");
         }
@@ -347,10 +513,8 @@ impl HistoryStore {
         {
             bail!("invalid history capture request");
         }
-        let _guard = self
-            .gate
-            .lock()
-            .map_err(|_| anyhow!("history store unavailable"))?;
+        let mut index = self.gate.lock().map_err(|_| anyhow!("history store unavailable"))?;
+        index.ensure_available()?;
         let file = open_source(sb, path)?;
         if file_snapshot_version(path, &file)? != expected_version {
             return Err(HistoryChanged.into());
@@ -358,10 +522,9 @@ impl HistoryStore {
         let size = file.metadata()?.len();
         let id = id_for(path, expected_version, reason)?;
         let target = self.root.join(&id);
-        if target.try_exists()? {
+        if let Some(prior) = self.validated_record(&index, &id)? {
             // A crash may occur after preservation but before mutation. Reuse
             // only a fully verified existing record; never overwrite it.
-            let prior = record(&self.root, &id)?;
             if prior.size_bytes != size
                 || copy_hash(&file, std::io::sink(), size)? != prior.sha256
                 || copy_hash(File::open(target.join("content"))?, std::io::sink(), size)?
@@ -374,8 +537,9 @@ impl HistoryStore {
             }
             return sync_dir(&self.root);
         }
-        let (count, used) = self.usage()?;
-        if count >= MAX_RECORDS || used.checked_add(size).is_none_or(|n| n > self.limit) {
+        if index.entries.len() >= MAX_RECORDS
+            || index.used.checked_add(size).is_none_or(|n| n > self.limit)
+        {
             return Err(HistoryFull.into());
         }
         let stage = tempfile::Builder::new()
@@ -417,13 +581,124 @@ impl HistoryStore {
         drop(manifest);
         sync_dir(stage.path())?;
         fs::rename(stage.path(), &target)?;
-        sync_dir(&self.root)?;
+        // The old stage pathname no longer exists. Do not let TempDir::drop
+        // attempt cleanup; ownership now belongs to the committed record.
+        let _ = stage.keep();
+        if let Err(error) = sync_dir(&self.root).and_then(|()| index.insert(v)) {
+            index.unavailable = true;
+            return Err(error);
+        }
         Ok(())
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_purge_frees_full_history_and_invalidates_old_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive");
+        let private = dir.path().join("state");
+        fs::create_dir(&archive).unwrap();
+        fs::create_dir(&private).unwrap();
+        let sb = SharedSandbox::new(&archive).unwrap();
+        fs::write(archive.join("a"), b"1234").unwrap();
+        fs::write(archive.join("b"), b"5678").unwrap();
+        let av = file_snapshot_version("a", &sb.open_read("a").unwrap()).unwrap();
+        let bv = file_snapshot_version("b", &sb.open_read("b").unwrap()).unwrap();
+        let root = private.join("history");
+        let history = HistoryStore::open(root.clone(), sb.root(), 4).unwrap();
+        history.capture(&sb, "a", &av, "replace").unwrap();
+        let id = id_for("a", &av, "replace").unwrap();
+        assert!(history.capture(&sb, "b", &bv, "cleanup").unwrap_err().is::<HistoryFull>());
+        let expired = history.purge_preview(&id).unwrap().unwrap();
+        {
+            let mut index = history.gate.lock().unwrap();
+            index.entries.get_mut(&id).unwrap().confirmation.as_mut().unwrap().1 =
+                Instant::now();
+        }
+        assert!(history.purge(&id, &expired.confirmation).unwrap_err().is::<HistoryChanged>());
+        let superseded = history.purge_preview(&id).unwrap().unwrap();
+        let preview = history.purge_preview(&id).unwrap().unwrap();
+        assert!(history.purge(&id, &superseded.confirmation).unwrap_err().is::<HistoryChanged>());
+        assert!(history.purge(&id, &"0".repeat(64)).unwrap_err().is::<HistoryChanged>());
+        assert_eq!(history.usage().unwrap(), (1, 4));
+        let freed = history.purge(&id, &preview.confirmation).unwrap();
+        assert_eq!((freed.total_records, freed.history_used_bytes), (0, 0));
+        assert_eq!(fs::read(archive.join("a")).unwrap(), b"1234");
+        assert_eq!(fs::read(archive.join("b")).unwrap(), b"5678");
+        assert!(!root.join(&id).exists());
+        assert!(history.get(&id).unwrap().is_none());
+        assert!(history.list(Some(&id), 1, None).unwrap_err().is::<HistoryCursorMissing>());
+        // Re-capturing even the exact same ID/bytes invalidates the first
+        // confirmation, and capacity can again be freed explicitly.
+        history.capture(&sb, "a", &av, "replace").unwrap();
+        assert!(history.purge(&id, &preview.confirmation).unwrap_err().is::<HistoryChanged>());
+        let fresh = history.purge_preview(&id).unwrap().unwrap();
+        drop(history);
+        let history = HistoryStore::open(root.clone(), sb.root(), 4).unwrap();
+        assert!(history.purge(&id, &fresh.confirmation).unwrap_err().is::<HistoryChanged>());
+        let fresh = history.purge_preview(&id).unwrap().unwrap();
+        history.purge(&id, &fresh.confirmation).unwrap();
+        history.capture(&sb, "b", &bv, "cleanup").unwrap();
+        assert_eq!(history.usage().unwrap(), (1, 4));
+        let new_id = id_for("b", &bv, "cleanup").unwrap();
+        drop(history);
+        // Simulate crash after durable rename and midway through unlink.
+        let marker = root.join(format!("{PURGE_PREFIX}{new_id}"));
+        fs::rename(root.join(&new_id), &marker).unwrap();
+        fs::remove_file(marker.join("content")).unwrap();
+        let history = HistoryStore::open(root.clone(), sb.root(), 4).unwrap();
+        assert_eq!(history.usage().unwrap(), (0, 0));
+        assert!(!marker.exists());
+        assert_eq!(fs::read(archive.join("b")).unwrap(), b"5678");
+        drop(history);
+        // Unknown files inside a purported purge marker are never removed.
+        fs::create_dir(&marker).unwrap();
+        fs::write(marker.join("unknown"), b"do not delete").unwrap();
+        assert!(HistoryStore::open(root, sb.root(), 4).is_err());
+        assert_eq!(fs::read(marker.join("unknown")).unwrap(), b"do not delete");
+    }
+
+    #[test]
+    fn index_pages_filter_and_account_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive");
+        let private = dir.path().join("state");
+        fs::create_dir(&archive).unwrap();
+        fs::create_dir(&private).unwrap();
+        let sb = SharedSandbox::new(&archive).unwrap();
+        let root = private.join("history");
+        let history = HistoryStore::open(root.clone(), sb.root(), 16).unwrap();
+        for (name, bytes) in [("x", b"123".as_slice()), ("y", b"4567".as_slice()), ("z", b"8".as_slice())] {
+            fs::write(archive.join(name), bytes).unwrap();
+            let v = file_snapshot_version(name, &sb.open_read(name).unwrap()).unwrap();
+            history.capture(&sb, name, &v, "replace").unwrap();
+        }
+        let all = history.list(None, 50, None).unwrap();
+        assert_eq!((all.total_records, all.history_used_bytes), (3, 8));
+        let order = all.versions.iter().map(|v| v.id.clone()).collect::<Vec<_>>();
+        let mut paged = Vec::new();
+        let mut after = None;
+        loop {
+            let page = history.list(after.as_deref(), 1, None).unwrap();
+            paged.extend(page.versions.into_iter().map(|v| v.id));
+            after = page.next_after;
+            if after.is_none() { break; }
+        }
+        assert_eq!(paged, order);
+        let filtered = history.list(None, 1, Some("y")).unwrap();
+        assert_eq!(filtered.versions.len(), 1);
+        assert_eq!(filtered.versions[0].relative_path, "y");
+        assert!(filtered.next_after.is_none());
+        assert_eq!((filtered.total_records, filtered.history_used_bytes), (3, 8));
+        drop(history);
+        let history = HistoryStore::open(root, sb.root(), 16).unwrap();
+        let restarted = history.list(None, 50, None).unwrap();
+        assert_eq!((restarted.total_records, restarted.history_used_bytes), (3, 8));
+        assert_eq!(restarted.versions.into_iter().map(|v| v.id).collect::<Vec<_>>(), order);
+    }
+
     #[test]
     fn private_capture_is_atomic_bounded_and_idempotent_across_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -466,3 +741,4 @@ mod tests {
         assert_eq!(fs::read(archive.join(path)).unwrap(), b"old data");
     }
 }
+

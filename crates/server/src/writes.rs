@@ -51,6 +51,7 @@ impl ArchiveWrites {
         })))
     }
 
+    #[cfg(test)]
     pub fn path_active(&self, relative: &str) -> bool {
         let key = key(relative);
         self.paths

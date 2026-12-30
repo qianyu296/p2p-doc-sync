@@ -158,6 +158,41 @@ mod tests {
     }
 
     #[test]
+    fn explicit_history_purge_unblocks_periodic_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("archive");
+        let private = root.path().join("state");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::write(archive.join("fresh.txt"), b"stay").unwrap();
+        std::fs::write(archive.join("expired.txt"), b"gone").unwrap();
+        let sb = SharedSandbox::new(&archive).unwrap();
+        let history = crate::history::HistoryStore::open(private.join("history"), sb.root(), 4).unwrap();
+        let writes = std::sync::Arc::new(crate::writes::ArchiveWrites::default());
+        let v = shared_core::integrity::file_snapshot_version("fresh.txt", &sb.open_read("fresh.txt").unwrap()).unwrap();
+        history.capture(&sb, "fresh.txt", &v, "replace").unwrap();
+        let f = std::fs::File::open(archive.join("expired.txt")).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now() - std::time::Duration::from_secs(7 * 86400))).unwrap();
+        drop(f);
+        assert!(cleanup_expired_files(&sb, &history, 3, &writes).unwrap_err().is::<crate::history::HistoryFull>());
+        assert!(archive.join("expired.txt").exists());
+        let page = history.list(None, 1, None).unwrap();
+        let id = &page.versions[0].id;
+        let confirmation = history.purge_preview(id).unwrap().unwrap().confirmation;
+        // The real purge handler takes the path lease too.
+        {
+            let _lease = writes.acquire("fresh.txt").unwrap();
+            history.purge(id, &confirmation).unwrap();
+        }
+        assert_eq!(cleanup_expired_files(&sb, &history, 3, &writes).unwrap(), 1);
+        assert!(!archive.join("expired.txt").exists());
+        assert_eq!(std::fs::read(archive.join("fresh.txt")).unwrap(), b"stay");
+        let page = history.list(None, 1, None).unwrap();
+        assert_eq!((page.total_records, page.history_used_bytes), (1, 4));
+        assert_eq!(page.versions[0].reason, "cleanup");
+    }
+
+    #[test]
     fn walk_and_usage_count_files() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -186,3 +221,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
