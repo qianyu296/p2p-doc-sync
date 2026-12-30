@@ -54,6 +54,9 @@ class WorkflowTests(unittest.TestCase):
                 self.assertTrue(steps[i]["with"]["path"].startswith("dist/"))
         self.assertIn("cargo build --locked",self.build_text)
         self.assertIn("mobile-app/pubspec.lock",self.build_text)
+        self.assertIn("flutter pub get --enforce-lockfile",self.build_text)
+        self.assertIn("flutter create --no-pub",self.build_text)
+        self.assertIn("flutter build apk --no-pub",self.build_text)
 
     def test_inline_python_syntax_and_current_android_navigation(self):
         count=0
