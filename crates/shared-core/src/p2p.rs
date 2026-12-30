@@ -69,12 +69,21 @@ where
 }
 
 pub fn list_sandbox_files(root: &Path) -> Result<Vec<FileEntry>> {
-    list_existing_sandbox(&SharedSandbox::new(root)?, 10_000)
+    list_desktop_sandbox(&SharedSandbox::new(root)?, 10_000)
 }
 
 pub fn list_existing_sandbox(sb: &SharedSandbox, max_entries: usize) -> Result<Vec<FileEntry>> {
+    listing_from_metadata(sb, sb.walk_file_metadata(max_entries)?)
+}
+pub fn list_desktop_sandbox(sb: &SharedSandbox, max_entries: usize) -> Result<Vec<FileEntry>> {
+    listing_from_metadata(sb, sb.walk_desktop_metadata(max_entries)?)
+}
+fn listing_from_metadata(
+    sb: &SharedSandbox,
+    metadata: Vec<(std::path::PathBuf, std::fs::Metadata)>,
+) -> Result<Vec<FileEntry>> {
     let mut entries = Vec::new();
-    for (path, meta) in sb.walk_file_metadata(max_entries)? {
+    for (path, meta) in metadata {
         let rel = path
             .strip_prefix(sb.root())?
             .to_string_lossy()

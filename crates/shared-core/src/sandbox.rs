@@ -336,7 +336,7 @@ impl SharedSandbox {
     /// publishes special files, nonportable aliases or private staging names.
     pub fn walk_files(&self, max_entries: usize) -> Result<Vec<PathBuf>, SandboxError> {
         Ok(self
-            .walk_metadata_impl(max_entries, false)?
+            .walk_metadata_impl(max_entries, false, false)?
             .into_iter()
             .map(|(path, _)| path)
             .collect())
@@ -348,13 +348,30 @@ impl SharedSandbox {
         &self,
         max_entries: usize,
     ) -> Result<Vec<(PathBuf, Metadata)>, SandboxError> {
-        self.walk_metadata_impl(max_entries, true)
+        self.walk_metadata_impl(max_entries, true, false)
+    }
+
+    /// Desktop shares intentionally omit hidden/temporary files and hidden
+    /// subtrees. Explicit archive uploads keep their existing API behavior.
+    pub fn walk_desktop_files(&self, max_entries: usize) -> Result<Vec<PathBuf>, SandboxError> {
+        Ok(self
+            .walk_metadata_impl(max_entries, false, true)?
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect())
+    }
+    pub fn walk_desktop_metadata(
+        &self,
+        max_entries: usize,
+    ) -> Result<Vec<(PathBuf, Metadata)>, SandboxError> {
+        self.walk_metadata_impl(max_entries, true, true)
     }
 
     fn walk_metadata_impl(
         &self,
         max_entries: usize,
         verify_handles: bool,
+        desktop_only: bool,
     ) -> Result<Vec<(PathBuf, Metadata)>, SandboxError> {
         self.verify_root()?;
         let mut files = Vec::new();
@@ -381,7 +398,7 @@ impl SharedSandbox {
                 let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
-                if !safe_segment(&name) {
+                if !safe_segment(&name) || (desktop_only && !desktop_share_eligible(&name)) {
                     continue;
                 }
                 let path = entry.path();
@@ -442,6 +459,20 @@ impl SharedSandbox {
         }
         Ok(files)
     }
+}
+
+/// Privacy-oriented PC automatic sharing policy. The caller must still
+/// validate the relative path using SharedSandbox; this is a visibility filter,
+/// not an authorization or sandbox replacement.
+pub fn desktop_share_eligible(relative: &str) -> bool {
+    relative.split('/').all(|component| {
+        let lower = component.to_ascii_lowercase();
+        !component.is_empty()
+            && !component.starts_with('.')
+            && !component.starts_with("~$")
+            && !lower.ends_with(".tmp")
+            && !lower.ends_with(".uploading")
+    })
 }
 
 fn safe_segment(name: &str) -> bool {
@@ -671,6 +702,38 @@ mod tests {
         assert!(sb.open_read("hardlink.txt").is_err());
         assert!(!outside.join("new").exists());
         fs::remove_dir(root.join("junction")).unwrap();
+    }
+
+    #[test]
+    fn desktop_filter_keeps_hidden_subtrees_and_temporary_files_out_without_deletion() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".hidden")).unwrap();
+        fs::write(root.path().join(".hidden/secret.txt"), b"hidden").unwrap();
+        for name in [
+            ".env",
+            "~$office.docx",
+            "note.TMP",
+            "upload.uploading",
+            "visible.txt",
+        ] {
+            fs::write(root.path().join(name), b"fixture").unwrap();
+        }
+        let sb = SharedSandbox::new(root.path()).unwrap();
+        let files = sb.walk_desktop_files(100).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_name().unwrap(), "visible.txt");
+        assert_eq!(sb.walk_desktop_metadata(100).unwrap().len(), 1);
+        assert!(!desktop_share_eligible(".hidden/secret.txt"));
+        assert!(!desktop_share_eligible("folder/note.TMP"));
+        assert!(desktop_share_eligible("folder/visible.txt"));
+        assert!(
+            sb.open_read(".env").is_ok(),
+            "explicit archived file behavior must remain unchanged"
+        );
+        assert_eq!(
+            fs::read(root.path().join(".hidden/secret.txt")).unwrap(),
+            b"hidden"
+        );
     }
 
     #[test]

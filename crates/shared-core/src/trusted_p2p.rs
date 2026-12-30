@@ -1137,6 +1137,9 @@ async fn send_verified_p2p_file<S: AsyncWrite + Unpin>(
     relative_path: String,
     resume: Option<(u64, Option<String>)>,
 ) -> Result<()> {
+    if !crate::sandbox::desktop_share_eligible(&relative_path) {
+        return write_frame(send, &error("file not found or forbidden"), RESPONSE_LIMIT).await;
+    }
     let need_version = resume.is_some();
     let path = relative_path.clone();
     let opened = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -1294,7 +1297,7 @@ async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
 }
 
 fn list_safely(sb: &SharedSandbox) -> Result<Vec<FileEntry>> {
-    let mut entries = crate::p2p::list_existing_sandbox(sb, MAX_LIST_ENTRIES)?;
+    let mut entries = crate::p2p::list_desktop_sandbox(sb, MAX_LIST_ENTRIES)?;
     entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     Ok(entries)
 }
@@ -1507,6 +1510,10 @@ mod tests {
         let share = dir.path().join("share");
         std::fs::create_dir(&share).unwrap();
         std::fs::write(share.join("file.txt"), b"safe content").unwrap();
+        std::fs::write(share.join(".env"), b"private dot file").unwrap();
+        std::fs::create_dir(share.join(".git")).unwrap();
+        std::fs::write(share.join(".git/config"), b"private nested config").unwrap();
+        std::fs::write(share.join("editing.TMP"), b"temp").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(dir.path(), share.join("outside")).unwrap();
         let registry_path = dir.path().join("devices.json");
@@ -1621,6 +1628,39 @@ mod tests {
         };
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].relative_path, "file.txt");
+        for name in [".env", ".git/config", "editing.TMP"] {
+            assert!(matches!(
+                exchange_in_memory(
+                    Request::Download {
+                        token: token.clone(),
+                        relative_path: name.into()
+                    },
+                    phone,
+                    &sandbox,
+                    &owner
+                )
+                .await
+                .0,
+                Response::Error { .. }
+            ));
+            assert!(matches!(
+                exchange_in_memory(
+                    Request::ResumeDownload {
+                        token: token.clone(),
+                        relative_path: name.into(),
+                        offset: 0,
+                        version: None
+                    },
+                    phone,
+                    &sandbox,
+                    &owner
+                )
+                .await
+                .0,
+                Response::Error { .. }
+            ));
+        }
+
         let (Response::FileData { size_bytes }, body) = exchange_in_memory(
             Request::Download {
                 token: token.clone(),
