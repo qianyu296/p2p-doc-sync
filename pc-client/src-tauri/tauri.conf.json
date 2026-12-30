@@ -10,9 +10,11 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "P2P 文档同步助手",
-        "width": 760,
-        "height": 600
+        "title": "Doc Sync",
+        "width": 1080,
+        "height": 720,
+        "minWidth": 540,
+        "minHeight": 460
       }
     ],
     "security": {
@@ -20,3 +22,4 @@
     }
   }
 }
+
