@@ -141,6 +141,18 @@ def verify(executable: pathlib.Path) -> None:
             assert req("GET", "/api/files/download-verified/empty.bin", reader["token"])[1] == hashlib.sha256(b"").digest()
             assert req("DELETE", "/api/files/empty.bin", master)[0] == 200
             print("PASS verified archive streaming, SHA-256 upload, corruption, zero bytes and version-bound resume")
+            # PC constructs these endpoint paths segment-by-segment. Prove
+            # that encoded filename characters never delete a shorter sibling.
+            for name in ["report", "report#2.pdf", "100% 中文.pdf"]:
+                assert req("POST", "/api/files/upload?" + urllib.parse.urlencode({"path":name}), writer["token"], b"fixture")[0] == 200
+            for name in ["report#2.pdf", "100% 中文.pdf"]:
+                assert req("DELETE", "/api/files/" + urllib.parse.quote(name, safe="/"), master)[0] == 200
+                assert (archive/"report").read_bytes() == b"fixture"
+            assert req("DELETE", "/api/files/report%3F2.pdf", master)[0] in (400,404)
+            assert (archive/"report").read_bytes() == b"fixture"
+            assert req("DELETE", "/api/files/report", master)[0] == 200
+            print("PASS encoded filename deletion never targets shorter sibling")
+
 
 
             # Existing links cannot be followed, even before directory creation.
