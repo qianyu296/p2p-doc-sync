@@ -256,8 +256,31 @@ jobs:
           $client = @(Get-ChildItem $install -Recurse -Filter pc-client.exe)
           if ($client.Count -ne 1) { throw 'Installed executable missing' }
           $original = Get-Item artifacts/windows/pc-client.exe
-          if ((Get-FileHash $client[0] -Algorithm SHA256).Hash -ne (Get-FileHash $original -Algorithm SHA256).Hash) { throw 'Installed client differs from candidate executable' }
+          # Tauri 2.13.1 creates the NSIS payload by patching exactly one
+          # bundle-type marker from UNK to NSS, then restores the build EXE.
+          # Compare the entire installed file to the deterministic expected
+          # transformation, not a permissive byte-count or hash exception.
+          $env:P2P_LAB_INSTALLED_PATH = $client[0].FullName
+          $env:P2P_LAB_ORIGINAL_PATH = $original.FullName
+          @'
+          import hashlib, json, os, pathlib
+          original = pathlib.Path(os.environ['P2P_LAB_ORIGINAL_PATH']).read_bytes()
+          installed = pathlib.Path(os.environ['P2P_LAB_INSTALLED_PATH']).read_bytes()
+          receipt = json.loads(pathlib.Path('artifacts/installer/signing-receipt.json').read_text(encoding='utf-8'))
+          if (len(original) != receipt['client']['size'] or
+                  hashlib.sha256(original).hexdigest() != receipt['client']['sha256']):
+              raise RuntimeError('Candidate client does not match signing receipt')
+          source_marker = b'__TAURI_BUNDLE_TYPE_VAR_UNK'
+          nsis_marker = b'__TAURI_BUNDLE_TYPE_VAR_NSS'
+          if original.count(source_marker) != 1 or original.count(nsis_marker) != 0:
+              raise RuntimeError('Ambiguous or unexpected Tauri source marker')
+          if installed != original.replace(source_marker, nsis_marker, 1):
+              raise RuntimeError('Installed client differs beyond exact Tauri NSIS marker')
+          print('PASS: exact installed NSIS bytes after official Tauri marker patch; SHA256=' + hashlib.sha256(installed).hexdigest())
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Installed client bytes failed exact NSIS verification' }
           "P2P_INSTALLED_CLIENT=$($client[0].FullName)" >> $env:GITHUB_ENV
+          "P2P_INSTALLED_SHA256=$((Get-FileHash $client[0].FullName -Algorithm SHA256).Hash.ToLower())" >> $env:GITHUB_ENV
       - name: Run actual PC client and verify archive round trip
         shell: pwsh
         run: |
@@ -315,7 +338,7 @@ jobs:
                       names={f['relative_path'] for f in json.loads(request('/api/files'))}
                       assert '~$ignored.tmp' not in names,names
                       print('PASS: ignores temporary Office file')
-                      (base/'windows-result.json').write_text(json.dumps({'tested_build_run':os.environ['BUILD_RUN_ID'],'commit':os.environ['EXPECTED_SHA'],'tests':6,'passed':6,'actual_pc_executable':True,'actual_nsis_installer':True}))
+                      (base/'windows-result.json').write_text(json.dumps({'tested_build_run':os.environ['BUILD_RUN_ID'],'commit':os.environ['EXPECTED_SHA'],'tests':6,'passed':6,'actual_pc_executable':True,'actual_nsis_installer':True,'installed_sha256':os.environ['P2P_INSTALLED_SHA256'],'exact_tauri_nsis_marker':True}))
                   finally:
                       for proc in (client,server):
                           if proc is not None and proc.poll() is None:
