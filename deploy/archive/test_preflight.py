@@ -88,17 +88,17 @@ class DeployTest(unittest.TestCase):
             shutil.copy2(HERE / name, target / name)
         run = target / "run-source.sh"
         actual_env = {**os.environ, **self.env}
-        proc = subprocess.run([str(run)], env=actual_env, capture_output=True, text=True)
+        proc = subprocess.run(["sh", str(run)], env=actual_env, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 2)
         self.assertIn("Local archive binary missing", proc.stderr)
         binary = self.source / "target" / "release" / "archive-server"
         binary.parent.mkdir(parents=True)
         binary.write_text("#!/bin/sh\nprintf 'STUB LOCAL BINARY STARTED\\n'\n", encoding="utf-8")
         binary.chmod(0o755)
-        proc = subprocess.run([str(run)], env=actual_env, capture_output=True, text=True)
+        proc = subprocess.run(["sh", str(run)], env=actual_env, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("STUB LOCAL BINARY STARTED", proc.stdout)
-        proc = subprocess.run([str(run)], env={**actual_env, "ARCHIVE_LISTEN_ADDR": "0.0.0.0:8080"}, capture_output=True, text=True)
+        proc = subprocess.run(["sh", str(run)], env={**actual_env, "ARCHIVE_LISTEN_ADDR": "0.0.0.0:8080"}, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 2)
         self.assertNotIn("STUB LOCAL BINARY STARTED", proc.stdout)
         self.assertNotIn(TEST_TOKEN, proc.stdout + proc.stderr)
@@ -116,10 +116,10 @@ class DeployTest(unittest.TestCase):
         env = dict(os.environ)
         env.pop("ARCHIVE_AUTH_TOKEN", None)
         env["PATH"] = str(mockbin) + os.pathsep + env["PATH"]
-        proc = subprocess.run([str(target / 'build-source.sh')], env=env, capture_output=True, text=True)
+        proc = subprocess.run(["sh", str(target / 'build-source.sh')], env=env, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.splitlines(), ['build', '--manifest-path', str(self.source / 'Cargo.toml'), '--target-dir', str(self.source / 'target'), '--locked', '--release', '-p', 'archive-server'])
-        proc = subprocess.run([str(target / 'build-source.sh')], env={**env, "ARCHIVE_AUTH_TOKEN": TEST_TOKEN}, capture_output=True, text=True)
+        proc = subprocess.run(["sh", str(target / 'build-source.sh')], env={**env, "ARCHIVE_AUTH_TOKEN": TEST_TOKEN}, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 2)
         self.assertEqual(proc.stdout, '')
         self.assertNotIn(TEST_TOKEN, proc.stderr)

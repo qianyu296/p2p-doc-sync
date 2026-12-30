@@ -7,7 +7,7 @@ command -v python3 >/dev/null 2>&1 || { echo 'Python 3 is required for archive d
 python3 "$root/deploy/archive/preflight.py" --check-env
 binary="$root/target/release/archive-server"
 if [ ! -f "$binary" ] || [ ! -x "$binary" ]; then
-  echo 'Local archive binary missing; run deploy/archive/build-source.sh in this checkout first.' >&2
+  echo 'Local archive binary missing; run sh deploy/archive/build-source.sh in this checkout first.' >&2
   exit 2
 fi
 # No cargo/git/network dependency fetch while holding the production credential.
