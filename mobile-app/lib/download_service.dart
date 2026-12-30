@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'api_client.dart';
+import 'download_job.dart';
 import 'models.dart';
 import 'transfer_failure.dart';
 
@@ -126,10 +127,24 @@ typedef P2pProgressTransfer = Future<P2pTransferReceipt> Function({
   required void Function(DownloadProgress progress) onProgress,
 });
 
+typedef CancellableP2pTransfer = Future<P2pTransferReceipt> Function({
+  required String nodeId,
+  required List<String> lanAddrs,
+  String? relayUrl,
+  required bool useFreshHints,
+  required String token,
+  required String relativePath,
+  required String destPath,
+  required void Function(DownloadProgress progress) onProgress,
+  required DownloadJob job,
+});
+
 class DownloadReceipt {
   final String route;
   final int sizeBytes;
   final int elapsedMs;
+  final int? attemptElapsedMs;
+  final int? archiveResumedBytes;
   final String sha256Hex;
   final List<String> failedRoutes;
   final P2pTransferReceipt? p2p;
@@ -141,13 +156,15 @@ class DownloadReceipt {
     required this.sha256Hex,
     required this.failedRoutes,
     this.p2p,
+    this.attemptElapsedMs,
+    this.archiveResumedBytes,
   });
 
   String get displayLabel {
     final label =
         p2p?.transport.label ??
         (route == 'ServerArchive' ? '服务器 10GB 存档' : 'P2P（实际路径暂未确认）');
-    return (p2p?.resumedBytes ?? 0) > 0 ? '$label · 断点续传' : label;
+    return (p2p?.resumedBytes ?? archiveResumedBytes ?? 0) > 0 ? '$label · 断点续传' : label;
   }
 }
 
@@ -162,45 +179,84 @@ Future<DownloadReceipt> downloadWithFallback({
   void Function(String route)? onAttempt,
   P2pProgressTransfer? p2pProgressTransfer,
   void Function(String route, DownloadProgress progress)? onProgress,
+  DownloadJob? job,
+  CancellableP2pTransfer? cancellableP2pTransfer,
+  bool Function()? isCurrent,
 }) async {
   final destination = File(destPath);
+  job?.checkpoint();
+  // Caller must supply a fresh app-private destination (normally returned
+  // by createPreviewDestination). Never overwrite/delete an existing file,
+  // directory or symbolic link belonging to the caller.
+  if(await FileSystemEntity.type(destPath,followLinks:false)!=FileSystemEntityType.notFound) {
+    throw const TransferFailure(TransferFailureKind.storage);
+  }
   final failures = <String>[];
   final reasons = <TransferFailureKind>[];
   final timer = Stopwatch()..start();
   for (final candidate in routes) {
+    job?.checkpoint();
+    if(await FileSystemEntity.type(destPath,followLinks:false)!=FileSystemEntityType.notFound) {
+      throw const TransferFailure(TransferFailureKind.storage);
+    }
+    job?.checkpoint();
+    if (isCurrent?.call() == false) throw const TransferFailure(TransferFailureKind.authorization);
+    final cancellable = candidate.nodeId == null || cancellableP2pTransfer != null;
+    job?.startAttempt(cancellable: cancellable,isCurrent:isCurrent);
     onAttempt?.call(candidate.route);
+    // An observer or another owner must not introduce a file in the gap
+    // before an attempt starts. This check is outside failure cleanup.
+    if(await FileSystemEntity.type(destPath,followLinks:false)!=FileSystemEntityType.notFound) {
+      throw const TransferFailure(TransferFailureKind.storage);
+    }
+    final attemptTimer = Stopwatch()..start();
     var acceptProgress=true;
+    var publicationReported=false;
+    int? archiveResume;
     void progress(DownloadProgress p) {
-      if(acceptProgress && p.valid) {
+      if(acceptProgress && p.valid && job?.cancelRequested != true) {
+        if(p.phase==DownloadPhase.published) {
+          publicationReported=true;
+          if(candidate.nodeId==null) archiveResume=p.resumedBytes;
+        }
         try{ onProgress?.call(candidate.route,p); }catch(_){}
       }
     }
     try {
+      job?.checkpoint();
       P2pTransferReceipt? transfer;
       String? verifiedDigest;
       if (candidate.nodeId == null) {
         if (archive == null) throw StateError('存档尚未配置');
-        await archive.downloadFileWithProgress(file.relativePath,destPath,
-          onProgress:onProgress==null ? null : progress,
-          onVerifiedDigest:(digest) => verifiedDigest = digest);
+        if(job == null) {
+          await archive.downloadFileWithProgress(file.relativePath,destPath,
+            onProgress:progress,onVerifiedDigest:(digest) {verifiedDigest=digest;publicationReported=true;});
+        } else {
+          await archive.downloadFileWithProgress(file.relativePath,destPath,
+            onProgress:progress,onVerifiedDigest:(digest) {verifiedDigest=digest;publicationReported=true;},job:job);
+        }
+        publicationReported=true;
       } else {
-        if(onProgress!=null && p2pProgressTransfer!=null) {
+        if(job!=null && cancellableP2pTransfer!=null) {
+          transfer=await cancellableP2pTransfer(
+            nodeId:candidate.nodeId!,lanAddrs:candidate.lanAddrs,relayUrl:candidate.relayUrl,
+            useFreshHints:candidate.useFreshHints,token:candidate.token,relativePath:file.relativePath,
+            destPath:destPath,onProgress:progress,job:job);
+          job.markPublished();
+        } else if(onProgress!=null && p2pProgressTransfer!=null) {
           transfer = await p2pProgressTransfer(
             nodeId:candidate.nodeId!, lanAddrs:candidate.lanAddrs,
             relayUrl:candidate.relayUrl, useFreshHints:candidate.useFreshHints,
             token:candidate.token,relativePath:file.relativePath,destPath:destPath,onProgress:progress,
           );
-        }else{
-        transfer = await p2pTransfer(
-          nodeId: candidate.nodeId!,
-          lanAddrs: candidate.lanAddrs,
-          relayUrl: candidate.relayUrl,
-          useFreshHints: candidate.useFreshHints,
-          token: candidate.token,
-          relativePath: file.relativePath,
-          destPath: destPath,
-        );
+        } else {
+          transfer = await p2pTransfer(
+            nodeId: candidate.nodeId!, lanAddrs: candidate.lanAddrs,
+            relayUrl: candidate.relayUrl, useFreshHints: candidate.useFreshHints,
+            token: candidate.token, relativePath: file.relativePath, destPath: destPath);
         }
+        publicationReported=true;
+        job?.markPublished();
         if (transfer.sizeBytes < 0 ||
             !RegExp(r'^[0-9a-f]{64}$').hasMatch(transfer.sha256) ||
             await destination.length() != transfer.sizeBytes) {
@@ -211,24 +267,32 @@ Future<DownloadReceipt> downloadWithFallback({
       if (digest == null || !RegExp(r'^[0-9a-f]{64}$').hasMatch(digest)) {
         throw const TransferFailure(TransferFailureKind.integrity);
       }
+      job?.markPublished();
       final size=await destination.length();
       if(transfer!=null) progress(DownloadProgress(size,size,transfer.resumedBytes,DownloadPhase.published));
-      return DownloadReceipt(
-        route: candidate.route,
-        sizeBytes: size,
-        elapsedMs: timer.elapsedMilliseconds,
-        sha256Hex: digest,
-        failedRoutes: List.unmodifiable(failures),
-        p2p: transfer,
-      );
+      return DownloadReceipt(route: candidate.route,sizeBytes:size,
+        elapsedMs: timer.elapsedMilliseconds,attemptElapsedMs:attemptTimer.elapsedMilliseconds,
+        archiveResumedBytes:archiveResume,sha256Hex:digest,
+        failedRoutes:List.unmodifiable(failures),p2p:transfer);
     } catch (error) {
-      // Preserve only sanitized categories; failures must not expose URLs,
-      // tokens, file paths or native exception strings.
+      // The worker has exited. Cancellation must never fall through to a
+      // different route or delete a successfully published destination.
+      if(error is PublishedTransferFailure || publicationReported || job?.published==true) {
+        throw const PublishedTransferFailure();
+      }
+      if(error is TransferCancelled) rethrow;
+      if(job?.cancelRequested == true) throw const TransferCancelled(cleanupFailed:true);
       failures.add(candidate.route);
       reasons.add(classifyTransferFailure(error).kind);
-      if (await destination.exists()) await destination.delete();
-    }finally{acceptProgress=false;}
+      // This was an ordinary failed attempt, not publication, and its
+      // initially absent destination belongs to this private job. Never
+      // delete an unexpected link or directory.
+      final type=await FileSystemEntity.type(destPath,followLinks:false);
+      if(type==FileSystemEntityType.file) await destination.delete();
+      else if(type!=FileSystemEntityType.notFound) throw const TransferFailure(TransferFailureKind.storage);
+    } finally { acceptProgress=false; }
   }
+  job?.checkpoint();
   throw DownloadAttemptsException(List.unmodifiable(reasons));
 }
 

@@ -48,11 +48,15 @@ abstract class _Lease {
 }
 
 class _WindowsLease implements _Lease {
-  final RandomAccessFile handle;
-  _WindowsLease(this.handle);
+  RandomAccessFile? _handle;
+  _WindowsLease(RandomAccessFile handle) : _handle=handle;
 
   @override
-  Future<void> close() => handle.close();
+  Future<void> close() async {
+    final handle=_handle;
+    _handle=null;
+    await handle?.close();
+  }
 }
 
 typedef _OpenC = Int32 Function(Pointer<Utf8>, Int32);
@@ -76,8 +80,8 @@ class _PosixLease implements _Lease {
   static final _flock = _libc.lookupFunction<_FlockC, _FlockDart>('flock');
   static final _close = _libc.lookupFunction<_CloseC, _CloseDart>('close');
 
-  final int _fd;
-  _PosixLease(this._fd);
+  int? _fd;
+  _PosixLease(int fd) : _fd=fd;
 
   // O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC; no O_CREAT (the regular,
   // empty file has already been created). Linux/Android ARM and ARM64 use
@@ -120,7 +124,10 @@ class _PosixLease implements _Lease {
 
   @override
   Future<void> close() async {
-    _close(_fd);
+    final fd=_fd;
+    _fd=null;
+    // Never retry close against a possibly recycled descriptor.
+    if (fd!=null && _close(fd) != 0) throw const FileSystemException('Unable to close private resume lock');
   }
 }
 
@@ -307,7 +314,7 @@ class ArchiveResumeLease {
     }
   }
 
-  Future<void> release() async {
+  Future<void> release({bool requireClose=false}) async {
     final lease = _lease;
     if (lease == null) return;
     _lease = null;
@@ -320,22 +327,25 @@ class ArchiveResumeLease {
       if (gate == null) return;
       final state = await _snapshot(root, key);
       if (state == null || !state.hasPayload) {
-        await lease.close();
+        // Set before closing: on POSIX a failed close must not be retried
+        // against the same fd (the OS may already have recycled it).
         released = true;
+        await lease.close();
         if (await _ordinaryStat(_lockFile) != null) await _lockFile.delete();
       }
     } catch (_) {
-      // A housekeeping error must not change a download result.
+      if (requireClose && released) rethrow;
+      // Housekeeping errors don't change a normal transfer result.
     } finally {
       try {
         if (!released) await lease.close();
       } catch (_) {
-        // Lock release is best-effort housekeeping.
+        if(requireClose) rethrow;
       } finally {
         try {
           await gate?.close();
         } catch (_) {
-          // Never overwrite the download result.
+          if(requireClose) rethrow;
         }
       }
     }

@@ -8,6 +8,7 @@ import 'package:ffi/ffi.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'models.dart';
+import 'download_job.dart';
 import 'transfer_failure.dart';
 
 typedef _FreeStringC = Void Function(Pointer<Utf8>);
@@ -71,6 +72,55 @@ typedef _DownloadProgressFileDart = Pointer<Utf8> Function(
   Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,
   Pointer<NativeFunction<_NativeProgressC>>,
 );
+
+typedef _NativeJobCreateC = Uint64 Function();
+typedef _NativeJobCreateDart = int Function();
+typedef _NativeJobActionC = Uint8 Function(Uint64);
+typedef _NativeJobActionDart = int Function(int);
+typedef _CancellableDownloadC = Pointer<Utf8> Function(
+  Uint64,Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,
+  Pointer<NativeFunction<_NativeProgressC>>,
+);
+typedef _CancellableDownloadDart = Pointer<Utf8> Function(
+  int,Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,Pointer<Utf8>,
+  Pointer<NativeFunction<_NativeProgressC>>,
+);
+
+class NativeDownloadJobs {
+  final int Function() create;
+  final int Function(int) cancel, release;
+  const NativeDownloadJobs({required this.create, required this.cancel, required this.release});
+
+  factory NativeDownloadJobs.fromLibrary(DynamicLibrary lib) {
+    // Detect the complete ABI on the main isolate before exposing Cancel.
+    lib.lookupFunction<_CancellableDownloadC,_CancellableDownloadDart>('mobile_core_p2p_download_resumable_cancellable');
+    return NativeDownloadJobs(
+      create:lib.lookupFunction<_NativeJobCreateC,_NativeJobCreateDart>('mobile_core_download_job_create'),
+      cancel:lib.lookupFunction<_NativeJobActionC,_NativeJobActionDart>('mobile_core_download_job_cancel'),
+      release:lib.lookupFunction<_NativeJobActionC,_NativeJobActionDart>('mobile_core_download_job_release'));
+  }
+
+  Future<T> run<T>(DownloadJob job,Future<T> Function(int jobId) worker) async {
+    job.checkpoint();
+    final id=create();
+    if(id<=0) throw const TransferFailure(TransferFailureKind.busy);
+    try {
+      job.bindNative(() => cancel(id)==1);
+      // Await real worker completion including cleanup, even after accepted
+      // cancellation. The registration is never released while Rust runs.
+      return await worker(id);
+    } finally {
+      job.unbindNative();
+      release(id);
+    }
+  }
+}
+
+Exception nativeDownloadError(Map<String,dynamic> response) {
+  if(response['code']=='cancelled') return const TransferCancelled();
+  if(response['code']=='cancel_cleanup_failed') return const TransferCancelled(cleanupFailed:true);
+  return TransferFailure.native(response['error']);
+}
 
 typedef _UploadFileC = Pointer<Utf8> Function(
   Pointer<Utf8>,
@@ -363,6 +413,18 @@ class RustBridge {
     });
   }
 
+  static bool supportsDownloadCancellation() {
+    try { NativeDownloadJobs.fromLibrary(_openLibrary()); return true; } catch (_) { return false; }
+  }
+
+  static Future<P2pTransferReceipt> p2pDownloadCancellable({
+    required String nodeId, required List<String> lanAddrs,
+    String? relayUrl, required bool useFreshHints, required String token,
+    required String relativePath, required String destPath,
+    required void Function(DownloadProgress progress) onProgress, required DownloadJob job,
+  }) => p2pDownloadFile(nodeId:nodeId,lanAddrs:lanAddrs,relayUrl:relayUrl,useFreshHints:useFreshHints,
+    token:token,relativePath:relativePath,destPath:destPath,onProgress:onProgress,job:job);
+
   static Future<P2pTransferReceipt> p2pDownloadFile({
     required String nodeId,
     required List<String> lanAddrs,
@@ -372,10 +434,13 @@ class RustBridge {
     required String relativePath,
     required String destPath,
     void Function(DownloadProgress progress)? onProgress,
+    DownloadJob? job,
   }) async {
     // Named independently from HTTP archive partials; cache survives process
     // restart unless Android evicts app cache.
+    job?.checkpoint();
     final cachePath = '${(await getTemporaryDirectory()).path}/p2p-resume';
+    job?.checkpoint();
     final addrsJson = useFreshHints
         ? jsonEncode({
             'wire': 1,
@@ -387,7 +452,7 @@ class RustBridge {
     if (onProgress != null) {
       final observer = onProgress;
       listener = NativeCallable<_NativeProgressC>.listener((int written,int size,int resumed,int phase) {
-        if (phase < 0 || phase >= DownloadPhase.values.length) return;
+        if (job?.cancelRequested == true || phase < 0 || phase >= DownloadPhase.values.length) return;
         final p = DownloadProgress(written,size,resumed,DownloadPhase.values[phase]);
         if (p.valid) {
           try { observer(p); } catch (_) {}
@@ -395,8 +460,13 @@ class RustBridge {
       });
     }
     try {
+      final address=listener?.nativeFunction.address ?? 0;
+      if(job!=null) {
+        final jobs=NativeDownloadJobs.fromLibrary(_openLibrary());
+        return await jobs.run(job,(id)=>_downloadInWorker(nodeId,addrsJson,token,relativePath,destPath,cachePath,address,id));
+      }
       return await _downloadInWorker(nodeId, addrsJson, token, relativePath, destPath,
-        cachePath, listener?.nativeFunction.address ?? 0);
+        cachePath,address,null);
     } finally {
       // Native calls are synchronous in the worker isolate. Once it returns,
       // Rust no longer holds the callback pointer.
@@ -408,17 +478,22 @@ class RustBridge {
   // main-isolate NativeCallable or the widget's progress observer.
   static Future<P2pTransferReceipt> _downloadInWorker(
     String nodeId,String addrsJson,String token,String relativePath,String destPath,
-    String cachePath,int address,
+    String cachePath,int address,int? jobId,
   ) {
     return Isolate.run(() {
       final lib = _openLibrary();
-      final fn = lib.lookupFunction<_DownloadFileC, _DownloadFileDart>(
-        'mobile_core_p2p_download_resumable',
-      );
+      _DownloadFileDart? fn;
       _DownloadProgressFileDart? progressFn;
-      if(address!=0){
-        try { progressFn=lib.lookupFunction<_DownloadProgressFileC,_DownloadProgressFileDart>('mobile_core_p2p_download_resumable_with_progress'); }
-        on ArgumentError { /* Older verified native ABI remains usable, without intermediate byte reports. */ }
+      _CancellableDownloadDart? cancellableFn;
+      if(jobId!=null) {
+        // Never fall back to a non-cancellable native call for a registered job.
+        cancellableFn=lib.lookupFunction<_CancellableDownloadC,_CancellableDownloadDart>('mobile_core_p2p_download_resumable_cancellable');
+      } else {
+        fn=lib.lookupFunction<_DownloadFileC,_DownloadFileDart>('mobile_core_p2p_download_resumable');
+        if(address!=0) {
+          try { progressFn=lib.lookupFunction<_DownloadProgressFileC,_DownloadProgressFileDart>('mobile_core_p2p_download_resumable_with_progress'); }
+          on ArgumentError { /* Older verified native ABI, no intermediate progress. */ }
+        }
       }
       final nidPtr = nodeId.toNativeUtf8();
       final addrsPtr = addrsJson.toNativeUtf8();
@@ -429,16 +504,21 @@ class RustBridge {
       try {
         final res = _decodeAndFree(
           lib,
-          progressFn==null
-              ? fn(nidPtr, addrsPtr, tokPtr, relPtr, destPtr, cachePtr)
+          cancellableFn!=null
+              ? cancellableFn(jobId!,nidPtr,addrsPtr,tokPtr,relPtr,destPtr,cachePtr,
+                  Pointer<NativeFunction<_NativeProgressC>>.fromAddress(address))
+              : progressFn==null
+              ? fn!(nidPtr, addrsPtr, tokPtr, relPtr, destPtr, cachePtr)
               : progressFn(nidPtr,addrsPtr,tokPtr,relPtr,destPtr,cachePtr,
                   Pointer<NativeFunction<_NativeProgressC>>.fromAddress(address)),
         );
         if (res['ok'] == true) {
-          final data = res['data'] as Map<String, dynamic>;
-          return P2pTransferReceipt.fromJson(data);
+          // Native publishes before returning a success JSON. If the
+          // receipt cannot be decoded, never retry/delete that output.
+          try { return P2pTransferReceipt.fromJson(res['data'] as Map<String,dynamic>); }
+          catch (_) { throw const PublishedTransferFailure(); }
         }
-        throw TransferFailure.native(res['error']);
+        throw nativeDownloadError(res);
       } finally {
         calloc.free(nidPtr);
         calloc.free(addrsPtr);
