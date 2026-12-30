@@ -65,7 +65,7 @@ enum LabError {
     Cancelled,
     Integrity,
     Conflict,
-    Native(i32),
+    Native { step: &'static str, status: i32 },
     Os(io::Error),
     Boundary,
     Cleanup,
@@ -218,10 +218,19 @@ fn nt_relative(
     };
     // Synchronous opens are required; no asynchronous IO_STATUS_BLOCK escape.
     if status != STATUS_SUCCESS || opened.is_null() || opened == INVALID_HANDLE_VALUE {
+        eprintln!("NtCreateFile(relative {}): NTSTATUS 0x{:08x}, access 0x{:08x}, share 0x{share:x}, options 0x{options:x}",
+            if create { "stage create-new" } else { "directory open" }, status as u32, access | SYNCHRONIZE);
         return Err(if status == STATUS_OBJECT_NAME_COLLISION {
             LabError::Conflict
         } else {
-            LabError::Native(status)
+            LabError::Native {
+                step: if create {
+                    "NtCreateFile(stage create-new)"
+                } else {
+                    "NtCreateFile(directory open)"
+                },
+                status,
+            }
         });
     }
     // SAFETY: NtCreateFile succeeded and transferred ownership of valid handle.
@@ -233,6 +242,7 @@ fn nt_relative(
 }
 
 struct Chain {
+    generation: Arc<()>,
     // Drive and every ancestor/receive directory retained through rename.
     handles: Vec<File>,
     identities: Vec<(u32, u32, u32)>,
@@ -291,6 +301,7 @@ impl Chain {
             return Err(LabError::Boundary);
         }
         let mut chain = Self {
+            generation: Arc::new(()),
             handles: vec![anchor],
             identities: vec![id(&anchor_info)],
         };
@@ -341,6 +352,8 @@ impl Chain {
 struct Stage {
     file: Option<File>,
     original: (u32, u32, u32),
+    original_parent: (u32, u32, u32),
+    parent_generation: Arc<()>,
 }
 impl Stage {
     fn new(chain: &Chain) -> LabResult<Self> {
@@ -365,13 +378,18 @@ impl Stage {
         Ok(Self {
             file: Some(file),
             original,
+            original_parent: *chain.identities.last().expect("parent identity"),
+            parent_generation: chain.generation.clone(),
         })
     }
     fn file(&self) -> &File {
         self.file.as_ref().expect("owned stage")
     }
     fn verify(&self, chain: &Chain, size: Option<u64>) -> LabResult<()> {
-        if id(&verified_stage(self.file(), chain.volume(), size)?) != self.original {
+        if !Arc::ptr_eq(&self.parent_generation, &chain.generation)
+            || id(&verified_dir(chain.parent())?) != self.original_parent
+            || id(&verified_stage(self.file(), chain.volume(), size)?) != self.original
+        {
             return Err(LabError::Boundary);
         }
         Ok(())
@@ -444,6 +462,10 @@ impl Stage {
                 )
             };
             if status != STATUS_SUCCESS {
+                eprintln!(
+                    "NtSetInformationFile(FileDispositionInformation) failed: NTSTATUS 0x{:08x}",
+                    status as u32
+                );
                 return Err(LabError::Cleanup);
             }
             drop(file);
@@ -451,6 +473,24 @@ impl Stage {
         Ok(())
     }
     fn publish(&mut self, chain: &Chain, name: &str, size: u64) -> LabResult<()> {
+        // Documented *same-directory* form: source handle's original link
+        // determines the destination parent. Do NOT pass a parent handle:
+        // IopOpenLinkOrRenameTarget would try reopening that directory with
+        // FILE_ADD_FILE/FILE_WRITE_DATA, conflicting with the retained guard.
+        // All original parent/ancestor handles and their no-write/no-delete
+        // share exclusions remain in force; no path or share-mode fallback.
+        self.rename_native(chain, name, size, false)
+    }
+
+    // The non-null form is used only by the differential regression probe
+    // below. The candidate publish() method never chooses it.
+    fn rename_native(
+        &mut self,
+        chain: &Chain,
+        name: &str,
+        size: u64,
+        explicit_parent_probe: bool,
+    ) -> LabResult<()> {
         if !valid_name(name) {
             return Err(LabError::Invalid);
         }
@@ -465,7 +505,11 @@ impl Stage {
         let ptr = words.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
         unsafe {
             (*ptr).Anonymous.ReplaceIfExists = 0;
-            (*ptr).RootDirectory = handle(chain.parent());
+            (*ptr).RootDirectory = if explicit_parent_probe {
+                handle(chain.parent())
+            } else {
+                null_mut()
+            };
             (*ptr).FileNameLength = (encoded.len() * 2) as u32;
             std::ptr::copy_nonoverlapping(
                 encoded.as_ptr(),
@@ -483,11 +527,17 @@ impl Stage {
                 FileRenameInformation,
             )
         };
+        let step = if explicit_parent_probe {
+            "NtSetInformationFile(FileRenameInformation, explicit-parent control)"
+        } else {
+            "NtSetInformationFile(FileRenameInformation, same-parent NULL root)"
+        };
+        eprintln!("{step}: NTSTATUS 0x{:08x}", status as u32);
         if status != STATUS_SUCCESS {
             return Err(if status == STATUS_OBJECT_NAME_COLLISION {
                 LabError::Conflict
             } else {
-                LabError::Native(status)
+                LabError::Native { step, status }
             });
         }
         // On success publication already happened. Disarm cleanup BEFORE any
@@ -684,7 +734,7 @@ fn sha(data: &[u8]) -> [u8; 32] {
 fn native_failure(error: &LabError) {
     // Explicitly read diagnostic variants for test logs; no path or secret.
     match error {
-        LabError::Native(status) => eprintln!("native status 0x{:08x}", *status as u32),
+        LabError::Native { step, status } => eprintln!("{step}: NTSTATUS 0x{:08x}", *status as u32),
         LabError::Os(e) => eprintln!("native OS code {:?}", e.raw_os_error()),
         _ => eprintln!("non-native rejection {error:?}"),
     }
@@ -707,9 +757,10 @@ fn exact_body_unicode_no_clobber_empty_and_target_hardlink() {
     stage
         .write_body(&chain, Cursor::new(b"x"), 1, sha(b"x"))
         .unwrap();
-    assert!(gate
-        .commit(&gen, &mut stage, &chain, "汉字 📚.txt", 1)
-        .is_err());
+    assert!(matches!(
+        gate.commit(&gen, &mut stage, &chain, "汉字 📚.txt", 1),
+        Err(LabError::Conflict)
+    ));
     stage.discard().unwrap();
     assert_eq!(fs::read(f.dir().join("汉字 📚.txt")).unwrap(), b"abc");
     fs::write(f.outside.join("original"), b"outside").unwrap();
@@ -718,7 +769,10 @@ fn exact_body_unicode_no_clobber_empty_and_target_hardlink() {
     stage
         .write_body(&chain, Cursor::new(b""), 0, sha(b""))
         .unwrap();
-    assert!(gate.commit(&gen, &mut stage, &chain, "hard", 0).is_err());
+    assert!(matches!(
+        gate.commit(&gen, &mut stage, &chain, "hard", 0),
+        Err(LabError::Conflict)
+    ));
     stage.discard().unwrap();
     assert_eq!(fs::read(f.outside.join("original")).unwrap(), b"outside");
     let mut stage = Stage::new(&chain).unwrap();
@@ -1007,4 +1061,65 @@ fn file_symlink_target_if_runner_grants_privilege() {
     assert!(stage.publish(&chain, "alias", 1).is_err());
     stage.discard().unwrap();
     assert_eq!(fs::read(&outside).unwrap(), b"protected");
+}
+
+#[test]
+fn native_rename_differential_keeps_identical_share_guard_and_original_parent() {
+    let f = Fixture::new();
+    let chain = f.chain();
+    let mut stage = Stage::new(&chain).unwrap();
+    stage
+        .write_body(&chain, Cursor::new(b"verified"), 8, sha(b"verified"))
+        .unwrap();
+    let old = stage.rename_native(&chain, "old-control.txt", 8, true);
+    assert!(
+        matches!(
+            old,
+            Err(LabError::Native {
+                status: windows_sys::Win32::Foundation::STATUS_SHARING_VIOLATION,
+                ..
+            })
+        ),
+        "expected old explicit-parent native form to fail under the pinned share guard: {old:?}"
+    );
+    assert!(!f.dir().join("old-control.txt").exists());
+    let moved = f.root.join("moved-control");
+    assert!(
+        fs::rename(f.dir(), &moved).is_err(),
+        "share-delete guard weakened"
+    );
+    // The exact same open stage and exact same held ancestor/parent handles.
+    stage.publish(&chain, "same-parent.txt", 8).unwrap();
+    assert_eq!(
+        fs::read(f.dir().join("same-parent.txt")).unwrap(),
+        b"verified"
+    );
+    assert_eq!(fs::read_dir(f.dir()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&f.outside).unwrap().count(), 0);
+}
+
+#[test]
+fn stage_refuses_different_held_parent_generation() {
+    let f = Fixture::new();
+    let chain = f.chain();
+    // Other controlled root on same volume: root identity, not just volume,
+    // must match the chain used to create the stage.
+    fs::create_dir(f.outside.join("MobileUploads")).unwrap();
+    let wrong = Chain::open(&f.outside).unwrap();
+    let mut stage = Stage::new(&chain).unwrap();
+    stage
+        .write_body(&chain, Cursor::new(b"verified"), 8, sha(b"verified"))
+        .unwrap();
+    assert!(matches!(
+        stage.publish(&wrong, "wrong.txt", 8),
+        Err(LabError::Boundary)
+    ));
+    stage.discard().unwrap();
+    assert_eq!(fs::read_dir(f.dir()).unwrap().count(), 0);
+    assert_eq!(
+        fs::read_dir(f.outside.join("MobileUploads"))
+            .unwrap()
+            .count(),
+        0
+    );
 }
