@@ -1,7 +1,7 @@
 use crate::config::PcConfig;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
-use shared_core::{QuotaStatus, SharedSandbox};
+use shared_core::{trusted_p2p::TrustedP2pNode, QuotaStatus, SharedSandbox};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -60,7 +60,7 @@ impl SyncManager {
         app: AppHandle,
         config: Arc<RwLock<PcConfig>>,
         sandbox: Arc<RwLock<Option<SharedSandbox>>>,
-        iroh_node_id: String,
+        node: Option<Arc<TrustedP2pNode>>,
     ) -> Arc<Self> {
         let (tx, mut rx) = mpsc::unbounded_channel::<PathBuf>();
         let paused = Arc::new(RwLock::new(false));
@@ -146,6 +146,7 @@ impl SyncManager {
         // Background heartbeat loop so the server knows PC is online for WAN P2P
         let config_hb = config;
         tauri::async_runtime::spawn(async move {
+            let Some(node) = node else { return };
             let client = match crate::config::archive_client() {
                 Ok(client) => client,
                 Err(_) => {
@@ -168,7 +169,8 @@ impl SyncManager {
                 );
                 let body = serde_json::json!({
                     "device_id": cfg.device_id,
-                    "iroh_node_id": iroh_node_id,
+                    "iroh_node_id": node.node_id().to_string(),
+                    "reachability": node.reachability(),
                 });
                 let _ = client
                     .post(&url)

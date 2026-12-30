@@ -20,6 +20,7 @@ pub struct PcConfig {
     pub shared_dir: Option<String>,
     pub server_url: String,
     pub auth_token: String,
+    pub relay_url: String,
     pub autostart_enabled: bool,
     pub device_id: String,
 }
@@ -31,6 +32,7 @@ impl Default for PcConfig {
             shared_dir: None,
             server_url: "http://127.0.0.1:8080".to_string(),
             auth_token: String::new(),
+            relay_url: String::new(),
             autostart_enabled: false,
             device_id: host,
         }
@@ -47,6 +49,8 @@ struct StoredConfig {
     auth_token: Option<String>, // read-only migration from old format
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archive_token_dpapi: Option<Vec<u8>>,
+    #[serde(default)]
+    relay_url: String,
     autostart_enabled: bool,
     device_id: String,
 }
@@ -88,6 +92,7 @@ fn load_at(path: &Path) -> Result<PcConfig> {
         shared_dir: disk.shared_dir,
         server_url: disk.server_url,
         auth_token: String::new(),
+        relay_url: disk.relay_url,
         autostart_enabled: disk.autostart_enabled,
         device_id: disk.device_id,
     };
@@ -161,6 +166,7 @@ fn save_at(path: &Path, cfg: &PcConfig) -> Result<()> {
         server_url: cfg.server_url.clone(),
         auth_token: None,
         archive_token_dpapi: protected,
+        relay_url: cfg.relay_url.clone(),
         autostart_enabled: cfg.autostart_enabled,
         device_id: cfg.device_id.clone(),
     };

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use shared_core::{
     device_auth::DevicePermissions,
     p2p::list_sandbox_files,
-    trusted_p2p::{OwnerDeviceState, TrustedP2pNode},
+    trusted_p2p::{validate_private_relay, OwnerDeviceState, TrustedP2pNode},
     FileEntry, LanQrPayload, NodeId, QuotaStatus, SharedSandbox,
 };
 use std::sync::Arc;
@@ -48,6 +48,7 @@ struct PcConfigView {
     shared_dir: Option<String>,
     server_url: String,
     has_archive_token: bool,
+    relay_url: String,
     autostart_enabled: bool,
     device_id: String,
 }
@@ -59,6 +60,7 @@ async fn get_config(state: tauri::State<'_, Arc<PcState>>) -> Result<PcConfigVie
         shared_dir: cfg.shared_dir.clone(),
         server_url: cfg.server_url.clone(),
         has_archive_token: !cfg.auth_token.is_empty(),
+        relay_url: cfg.relay_url.clone(),
         autostart_enabled: autostart::is_autostart_enabled(),
         device_id: cfg.device_id.clone(),
     })
@@ -104,6 +106,48 @@ async fn save_server_settings(
     save_config(&next).map_err(|_| "安全凭据保存失败，现有配置未更改".to_string())?;
     *cfg = next;
     Ok(())
+}
+
+#[derive(Serialize)]
+struct RelayState {
+    saved_url: String,
+    active_url: Option<String>,
+    online: bool,
+    node_id: Option<String>,
+}
+
+#[tauri::command]
+async fn get_relay_state(state: tauri::State<'_, Arc<PcState>>) -> Result<RelayState, String> {
+    let saved_url = state.config.read().await.relay_url.clone();
+    let node = state.p2p.read().await.clone();
+    Ok(RelayState {
+        saved_url,
+        active_url: node.as_ref().and_then(|n| n.configured_relay()),
+        online: node
+            .as_ref()
+            .is_some_and(|n| n.reachability().relay_url.is_some()),
+        node_id: node.as_ref().map(|n| n.node_id().to_string()),
+    })
+}
+
+#[tauri::command]
+async fn save_relay_settings(
+    relay_url: String,
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<String, String> {
+    let normalized = if relay_url.trim().is_empty() {
+        String::new()
+    } else {
+        validate_private_relay(relay_url.trim())
+            .map_err(|_| "仅允许自建 HTTPS 中继地址，不使用公共中继".to_string())?
+            .to_string()
+    };
+    let mut cfg = state.config.write().await;
+    let mut next = cfg.clone();
+    next.relay_url = normalized.clone();
+    save_config(&next).map_err(|_| "中继配置保存失败，现有配置未更改".to_string())?;
+    *cfg = next;
+    Ok(normalized)
 }
 
 #[tauri::command]
@@ -650,7 +694,9 @@ fn main() {
                     let owner = OwnerDeviceState::open(
                         identity::identity_directory()?.join("trusted-devices.json"),
                     )?;
-                    let node = TrustedP2pNode::bind_from_bytes(&key).await?;
+                    let relay = state_init.config.read().await.relay_url.clone();
+                    let node =
+                        TrustedP2pNode::bind_from_bytes_with_relay(&key, Some(&relay)).await?;
                     Ok::<_, anyhow::Error>((node, owner))
                 }
                 .await;
@@ -658,7 +704,6 @@ fn main() {
                     Ok((node, owner)) => {
                         let node = Arc::new(node);
                         let owner = Arc::new(Mutex::new(owner));
-                        let node_id = node.node_id().to_string();
                         *state_init.owner_devices.write().await = Some(owner.clone());
                         *state_init.p2p.write().await = Some(node.clone());
 
@@ -672,7 +717,7 @@ fn main() {
                             app_handle,
                             state_init.config.clone(),
                             state_init.sandbox.clone(),
-                            node_id,
+                            Some(node.clone()),
                         );
                         if let Some(sb) = sb_init {
                             let _ = mgr.watch_directory(sb.root()).await;
@@ -688,6 +733,18 @@ fn main() {
                                 quota: None,
                             },
                         );
+                        // Archive sync remains available when a relay or P2P
+                        // identity cannot initialize. No heartbeat is emitted.
+                        let mgr = SyncManager::start(
+                            app_handle,
+                            state_init.config.clone(),
+                            state_init.sandbox.clone(),
+                            None,
+                        );
+                        if let Some(sb) = sb_init {
+                            let _ = mgr.watch_directory(sb.root()).await;
+                        }
+                        *state_init.sync_manager.write().await = Some(mgr);
                     }
                 }
             });
@@ -704,6 +761,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_server_settings,
+            get_relay_state,
+            save_relay_settings,
             set_shared_directory,
             set_autostart_enabled,
             sync_now,
