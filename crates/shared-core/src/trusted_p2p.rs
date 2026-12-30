@@ -8,10 +8,11 @@ use crate::{
         PairRequest, PairingManager, StoreError,
     },
     failure_budget::FailureBudget,
-    protocol::FileEntry,
+    protocol::{FileEntry, PeerReachability},
     sandbox::SharedSandbox,
 };
 use anyhow::{anyhow, bail, Context, Result};
+use iroh::Watcher;
 use iroh::{
     endpoint::presets, Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey,
     TransportAddr,
@@ -145,6 +146,11 @@ impl Drop for PeerSlot {
     }
 }
 
+/// Displayable public identifier; no networking or key persistence side effect.
+pub fn public_node_id(key: &[u8; 32]) -> String {
+    SecretKey::from_bytes(key).public().to_string()
+}
+
 /// Only explicitly configured self-hosted HTTPS relay endpoints are allowed.
 pub fn validate_private_relay(value: &str) -> Result<RelayUrl> {
     let relay: RelayUrl = value.parse().context("invalid self-hosted relay URL")?;
@@ -161,6 +167,42 @@ pub fn validate_private_relay(value: &str) -> Result<RelayUrl> {
         bail!("configure your own HTTPS relay root; public default relays are not allowed");
     }
     Ok(relay)
+}
+
+/// Validate and normalize bounded private heartbeat hints. Legacy heartbeats
+/// may report online state but are not a supported v1 dialing candidate.
+pub fn normalize_reachability(hints: &PeerReachability) -> Result<PeerReachability> {
+    if hints.wire == 0 && hints.direct_addrs.is_empty() && hints.relay_url.is_none() {
+        return Ok(PeerReachability::default());
+    }
+    if hints.wire != 1 || hints.direct_addrs.len() > 16 {
+        bail!("invalid reachability protocol or address count");
+    }
+    let mut direct = Vec::new();
+    for text in &hints.direct_addrs {
+        let address: std::net::SocketAddr = text.parse().context("invalid direct address")?;
+        if address.port() == 0
+            || address.ip().is_unspecified()
+            || address.ip().is_multicast()
+            || address.ip().is_loopback()
+        {
+            bail!("invalid advertised direct address");
+        }
+        direct.push(address.to_string());
+    }
+    direct.sort();
+    direct.dedup();
+    let relay_url = hints
+        .relay_url
+        .as_deref()
+        .map(validate_private_relay)
+        .transpose()?
+        .map(|url| url.to_string());
+    Ok(PeerReachability {
+        wire: 1,
+        direct_addrs: direct,
+        relay_url,
+    })
 }
 
 pub struct TrustedP2pNode {
@@ -224,21 +266,91 @@ impl TrustedP2pNode {
                 addresses.push(address.to_string());
             }
         }
-        addresses.sort();
-        addresses.dedup();
+        let mut seen = std::collections::HashSet::new();
+        addresses.retain(|value| seen.insert(value.clone()));
+        addresses.truncate(16);
         addresses
     }
 
     pub async fn connect_by_id(&self, id: &str, addresses: &[String]) -> Result<TrustedSession> {
+        if addresses.len() > 16 {
+            bail!("too many direct addresses");
+        }
         let node_id: NodeId = id.parse().context("invalid peer identity")?;
         let addresses: Result<Vec<std::net::SocketAddr>, _> =
             addresses.iter().map(|a| a.parse()).collect();
         let addresses = addresses.context("invalid peer address")?;
+        if addresses
+            .iter()
+            .any(|a| a.port() == 0 || a.ip().is_unspecified() || a.ip().is_multicast())
+        {
+            bail!("invalid direct address");
+        }
         self.connect(EndpointAddr::from_parts(
             node_id,
             addresses.into_iter().map(TransportAddr::Ip),
         ))
         .await
+    }
+
+    /// Snapshot current endpoint addresses without publishing to global DNS.
+    /// Only a relay which is actually in the endpoint's current advertised
+    /// address and the local private configuration can appear in a heartbeat.
+    pub fn reachability(&self) -> PeerReachability {
+        let addr = self.endpoint.addr();
+        let direct_addrs = addr
+            .ip_addrs()
+            .filter(|a| {
+                a.port() != 0
+                    && !a.ip().is_unspecified()
+                    && !a.ip().is_multicast()
+                    && !a.ip().is_loopback()
+            })
+            .take(16)
+            .map(ToString::to_string)
+            .collect();
+        let connected = self.endpoint.home_relay_status().get();
+        let relay_url = addr
+            .relay_urls()
+            .find(|r| {
+                Some(*r) == self.allowed_relay.as_ref()
+                    && connected
+                        .iter()
+                        .any(|status| status.is_connected() && status.url() == *r)
+            })
+            .map(ToString::to_string);
+        PeerReachability {
+            wire: 1,
+            direct_addrs,
+            relay_url,
+        }
+    }
+
+    pub async fn connect_by_reachability(
+        &self,
+        id: &str,
+        hints: &PeerReachability,
+    ) -> Result<TrustedSession> {
+        let normalized = normalize_reachability(hints)?;
+        if normalized.wire != 1 {
+            bail!("peer has no current compatible address hints");
+        }
+        let node_id = id.parse::<NodeId>().context("invalid peer identity")?;
+        let mut addrs: Vec<TransportAddr> = normalized
+            .direct_addrs
+            .iter()
+            .map(|address| address.parse().map(TransportAddr::Ip))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(url) = normalized.relay_url {
+            let relay = validate_private_relay(&url)?;
+            if self.allowed_relay.as_ref() == Some(&relay) {
+                addrs.push(TransportAddr::Relay(relay));
+            }
+        }
+        if addrs.is_empty() {
+            bail!("no current direct address or matching private relay");
+        }
+        self.connect(EndpointAddr::from_parts(node_id, addrs)).await
     }
 
     pub fn node_addr(&self) -> EndpointAddr {
@@ -659,6 +771,48 @@ mod tests {
         for public in RelayMode::Default.relay_map().urls::<Vec<_>>() {
             assert!(validate_private_relay(public.as_str()).is_err());
         }
+    }
+    #[test]
+    fn private_heartbeat_hints_are_bounded_and_legacy_not_dialable() {
+        let good = PeerReachability {
+            wire: 1,
+            direct_addrs: vec!["192.168.1.20:4321".into(), "192.168.1.20:4321".into()],
+            relay_url: Some("https://relay.example.test".into()),
+        };
+        let normalized = normalize_reachability(&good).unwrap();
+        assert_eq!(normalized.direct_addrs, vec!["192.168.1.20:4321"]);
+        assert_eq!(
+            normalized.relay_url.as_deref(),
+            Some("https://relay.example.test/")
+        );
+        for bad in [
+            "www.example.test:1234",
+            "0.0.0.0:12",
+            "127.0.0.1:12",
+            "224.0.0.1:1",
+            "192.168.1.20:0",
+        ] {
+            let bogus = PeerReachability {
+                direct_addrs: vec![bad.into()],
+                ..good.clone()
+            };
+            assert!(normalize_reachability(&bogus).is_err(), "{bad}");
+        }
+        assert!(normalize_reachability(&PeerReachability {
+            wire: 2,
+            ..good.clone()
+        })
+        .is_err());
+        assert!(normalize_reachability(&PeerReachability {
+            direct_addrs: vec!["192.168.1.20:4321".into(); 17],
+            ..good.clone()
+        })
+        .is_err());
+        assert!(normalize_reachability(&PeerReachability {
+            relay_url: Some("http://evil.test".into()),
+            ..good
+        })
+        .is_err());
     }
     async fn local_node(seed: u8) -> TrustedP2pNode {
         let endpoint = Endpoint::builder(presets::Minimal)

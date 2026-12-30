@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 pub fn is_valid_access_token(token: &str) -> bool {
     let bytes = token.as_bytes();
     if !(43..=128).contains(&bytes.len())
-        || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
     {
         return false;
     }
@@ -23,13 +25,24 @@ mod credential_tests {
     use super::is_valid_access_token;
     #[test]
     fn credential_policy_rejects_invalid_and_obvious_weak_inputs() {
-        for weak in ["", "change-me-token", "a", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "abcABC123_-", "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP "] {
+        for weak in [
+            "",
+            "change-me-token",
+            "a",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "abcABC123_-",
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP ",
+        ] {
             assert!(!is_valid_access_token(weak));
         }
         assert!(!is_valid_access_token(&"ab12_-".repeat(12)));
         assert!(!is_valid_access_token(&"abcdef0123456789".repeat(9)));
-        assert!(is_valid_access_token("a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3"));
-        assert!(is_valid_access_token("G3hxSGd0qK0xJz8nr5Wv1Pky2YgCZqA0pM1P6dG37AA"));
+        assert!(is_valid_access_token(
+            "a13f78bc92e40d6f99ec874251dbab35c4c3d28ef5fe90b1a8c0304cdc24b6f3"
+        ));
+        assert!(is_valid_access_token(
+            "G3hxSGd0qK0xJz8nr5Wv1Pky2YgCZqA0pM1P6dG37AA"
+        ));
     }
 }
 
@@ -88,12 +101,27 @@ pub struct LanQrPayload {
     pub server_url: Option<String>,
 }
 
+/// Private archive heartbeat reachability. Version 0 represents old clients
+/// with no usable authenticated v1 transport hints.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerReachability {
+    #[serde(default)]
+    pub wire: u8,
+    #[serde(default)]
+    pub direct_addrs: Vec<String>,
+    #[serde(default)]
+    pub relay_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerStatus {
     pub device_id: String,
     pub iroh_node_id: String,
     pub online: bool,
     pub last_seen: DateTime<Utc>,
+    #[serde(default)]
+    pub reachability: PeerReachability,
 }
 
 /// Preferred download path chosen by the mobile core.
