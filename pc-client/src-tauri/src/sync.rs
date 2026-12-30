@@ -540,8 +540,8 @@ async fn run_sync_worker(
             set_queue_status(&status, None, paused, false, "请选择共享文件夹").await;
             continue;
         };
-        if crate::config::validate_archive_url(&cfg.server_url).is_err() {
-            set_queue_status(&status, None, paused, false, "等待配置归档服务器").await;
+        if !crate::config::archive_is_configured(&cfg) {
+            set_queue_status(&status, None, paused, false, "纯局域网模式，存档同步未启用").await;
             continue;
         }
         let Some(root) = sb.root().to_str() else {

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod archive_upload;
+mod archive_qr;
 mod autostart;
 mod config;
 #[cfg(windows)]
@@ -15,7 +16,7 @@ mod sync;
 mod sync_admission;
 
 use config::{
-    archive_client, archive_file_url, load_config, save_config, validate_archive_settings, PcConfig,
+    archive_client, archive_file_url, archive_is_configured, load_config, require_saved_archive_settings, save_config, validate_archive_settings, PcConfig,
 };
 use qrcode::{render::svg, QrCode};
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,7 @@ struct PcConfigView {
     shared_dir: Option<String>,
     server_url: String,
     has_archive_token: bool,
+    archive_configured: bool,
     relay_url: String,
     autostart_enabled: bool,
     device_id: String,
@@ -80,6 +82,7 @@ async fn get_config(state: tauri::State<'_, Arc<PcState>>) -> Result<PcConfigVie
         shared_dir: cfg.shared_dir.clone(),
         server_url: cfg.server_url.clone(),
         has_archive_token: !cfg.auth_token.is_empty(),
+        archive_configured: archive_is_configured(&cfg),
         relay_url: cfg.relay_url.clone(),
         autostart_enabled: autostart::is_autostart_enabled(),
         device_id: cfg.device_id.clone(),
@@ -267,6 +270,7 @@ async fn set_autostart_enabled(
 
 #[tauri::command]
 async fn sync_now(state: tauri::State<'_, Arc<PcState>>) -> Result<(), String> {
+    require_saved_archive_settings(&*state.config.read().await)?;
     let sb_guard = state.sandbox.read().await;
     let Some(sb) = sb_guard.as_ref() else {
         return Err("请先设置共享文件夹".to_string());
@@ -352,6 +356,7 @@ async fn cancel_conflict_overwrite(state: tauri::State<'_, Arc<PcState>>) -> Res
 
 #[tauri::command]
 async fn retry_sync_pending(state: tauri::State<'_, Arc<PcState>>) -> Result<(), String> {
+    require_saved_archive_settings(&*state.config.read().await)?;
     let manager = state
         .sync_manager
         .read()
@@ -364,6 +369,7 @@ async fn retry_sync_pending(state: tauri::State<'_, Arc<PcState>>) -> Result<(),
 
 #[tauri::command]
 async fn toggle_sync_pause(state: tauri::State<'_, Arc<PcState>>) -> Result<bool, String> {
+    require_saved_archive_settings(&*state.config.read().await)?;
     let manager = state
         .sync_manager
         .read()
@@ -392,7 +398,7 @@ async fn list_shared_files(
 async fn fetch_server_quota(state: tauri::State<'_, Arc<PcState>>) -> Result<QuotaStatus, String> {
     let cfg = state.config.read().await.clone();
     let url = format!("{}/api/quota", cfg.server_url.trim_end_matches('/'));
-    validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+    require_saved_archive_settings(&cfg)?;
     let resp = archive_client()
         .map_err(|e| e.to_string())?
         .get(&url)
@@ -412,7 +418,7 @@ async fn list_server_files(
 ) -> Result<Vec<FileEntry>, String> {
     let cfg = state.config.read().await.clone();
     let url = format!("{}/api/files", cfg.server_url.trim_end_matches('/'));
-    validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+    require_saved_archive_settings(&cfg)?;
     let resp = archive_client()
         .map_err(|e| e.to_string())?
         .get(&url)
@@ -520,7 +526,7 @@ async fn delete_server_file(
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<QuotaStatus, String> {
     let cfg = state.config.read().await.clone();
-    validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+    require_saved_archive_settings(&cfg)?;
     let url = archive_file_url(&cfg.server_url, &path)?;
     let resp = archive_client()
         .map_err(|e| e.to_string())?
@@ -544,7 +550,7 @@ async fn get_server_cleanup_settings(
         "{}/api/settings/cleanup",
         cfg.server_url.trim_end_matches('/')
     );
-    validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+    require_saved_archive_settings(&cfg)?;
     let resp = archive_client()
         .map_err(|e| e.to_string())?
         .get(&url)
@@ -571,7 +577,7 @@ async fn set_server_cleanup_settings(
         "{}/api/settings/cleanup",
         cfg.server_url.trim_end_matches('/')
     );
-    validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+    require_saved_archive_settings(&cfg)?;
     let resp = archive_client()
         .map_err(|e| e.to_string())?
         .post(&url)
@@ -611,10 +617,18 @@ struct ArchiveDevice {
     created_at: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct ArchiveIssueResult {
     device: ArchiveDevice,
     token: String,
+}
+
+#[derive(Serialize)]
+struct ArchiveIssueView {
+    device: ArchiveDevice,
+    token: String,
+    qr_svg: Option<String>,
+    expires_at: u64,
 }
 
 #[tauri::command]
@@ -622,7 +636,7 @@ async fn list_archive_devices(
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<Vec<ArchiveDevice>, String> {
     let cfg = state.config.read().await.clone();
-    validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+    require_saved_archive_settings(&cfg)?;
     let response = archive_client()
         .map_err(|e| e.to_string())?
         .get(format!(
@@ -644,9 +658,9 @@ async fn issue_archive_device(
     label: String,
     permissions: ArchivePermissions,
     state: tauri::State<'_, Arc<PcState>>,
-) -> Result<ArchiveIssueResult, String> {
+) -> Result<ArchiveIssueView, String> {
     let cfg = state.config.read().await.clone();
-    validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+    require_saved_archive_settings(&cfg)?;
     let response = archive_client()
         .map_err(|e| e.to_string())?
         .post(format!(
@@ -661,7 +675,21 @@ async fn issue_archive_device(
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
-    response.json().await.map_err(|e| e.to_string())
+    let issued: ArchiveIssueResult = response.json().await
+        .map_err(|_| "无法读取签发结果；若服务器已签发，请刷新并撤销未交付凭据".to_string())?;
+    // Bind the delivery to the actual server/administrator session that signed
+    // the independent device credential. Never echo an administrator token.
+    let current = state.config.read().await;
+    if current.server_url != cfg.server_url || current.auth_token != cfg.auth_token
+        || !archive_is_configured(&current) {
+        return Err("配置已变化；如已签发，请刷新对应服务器并撤销未交付凭据".into());
+    }
+    if !archive_qr::valid_independent_credential(&issued.token, &cfg.auth_token) {
+        return Err("服务器返回的独立凭据无效，已拒绝显示".into());
+    }
+    let expires_at = archive_qr::delivery_expiry()?;
+    let qr_svg = archive_qr::render(&cfg.server_url, &issued.token, &cfg.auth_token, expires_at);
+    Ok(ArchiveIssueView { device: issued.device, token: issued.token, qr_svg, expires_at })
 }
 
 #[tauri::command]
@@ -673,7 +701,7 @@ async fn revoke_archive_device(
         return Err("设备 ID 无效".to_string());
     }
     let cfg = state.config.read().await.clone();
-    validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+    require_saved_archive_settings(&cfg)?;
     let resp = archive_client()
         .map_err(|e| e.to_string())?
         .delete(format!(
@@ -804,6 +832,30 @@ struct TrustedDeviceView {
     list: bool,
     download: bool,
     upload: bool,
+}
+
+#[derive(Serialize)]
+struct PairingSnapshot {
+    pending: Option<PendingDeviceView>,
+    devices: Vec<TrustedDeviceView>,
+}
+
+#[tauri::command]
+async fn pairing_snapshot(state: tauri::State<'_, Arc<PcState>>) -> Result<PairingSnapshot, String> {
+    let owner = state.owner_devices.read().await.clone()
+        .ok_or_else(|| "可信设备注册表尚不可用".to_string())?;
+    let owner = owner.lock().await;
+    let pending = owner.pending().map(|request| PendingDeviceView {
+        approved: owner.is_approved(&request.request_id),
+        request_id: request.request_id,
+        node_id: request.node_id.to_string(),
+        label: request.label,
+    });
+    let devices = owner.devices().into_iter().map(|d| TrustedDeviceView {
+        node_id: d.node_id.to_string(), label: d.label,
+        list: d.permissions.list, download: d.permissions.download, upload: d.permissions.upload,
+    }).collect();
+    Ok(PairingSnapshot { pending, devices })
 }
 
 #[tauri::command]
@@ -1106,6 +1158,7 @@ fn main() {
             revoke_archive_device,
             generate_lan_qr,
             pending_device_pairing,
+            pairing_snapshot,
             approve_device_pairing,
             deny_device_pairing,
             trusted_devices,
