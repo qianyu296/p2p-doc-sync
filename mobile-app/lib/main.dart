@@ -122,10 +122,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         try {
           RustBridge.setNodeKey(key);
           _localNodeId = RustBridge.localNodeId();
-          final prefs = await SharedPreferences.getInstance();
-          _relaySaved = prefs.getString('private_relay_url') ?? '';
-          _relayController.text = _relaySaved;
-          _relayActive = RustBridge.setRelayUrl(_relaySaved);
+          if (_localNodeId == null) throw StateError('identity unavailable');
           _rustVersion = version;
         } finally {
           key.fillRange(0, key.length, 0);
@@ -133,6 +130,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       } catch (_) {
         _rustVersion = null;
         _lanError = '受保护设备身份不可用，请修复安全存储后重试';
+      }
+    }
+    if (_rustVersion != null) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        _relaySaved = prefs.getString('private_relay_url') ?? '';
+        _relayController.text = _relaySaved;
+        _relayActive = RustBridge.setRelayUrl(_relaySaved);
+      } catch (_) {
+        // An Activity can be recreated without restarting the native process.
+        // Preserve the already initialized identity and active relay config.
+        try {
+          _relayActive = RustBridge.activeRelayUrl();
+        } catch (_) {
+          _relayActive = '';
+        }
       }
     }
     if (mounted) await _loadPrefs();

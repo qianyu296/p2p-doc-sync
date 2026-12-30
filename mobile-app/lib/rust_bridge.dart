@@ -136,6 +136,16 @@ class RustBridge {
       _relayCall('mobile_core_validate_relay_url', value);
   static String setRelayUrl(String value) =>
       _relayCall('mobile_core_set_relay_url', value);
+  static String activeRelayUrl() {
+    final lib = _openLibrary();
+    final fn = lib.lookupFunction<_VersionC, _VersionDart>(
+      'mobile_core_active_relay_url',
+    );
+    final result = _decodeAndFree(lib, fn());
+    if (result['ok'] == true) return result['data'] as String;
+    throw const FormatException('无法读取当前中继状态');
+  }
+
   static String? localNodeId() {
     try {
       final lib = _openLibrary();
