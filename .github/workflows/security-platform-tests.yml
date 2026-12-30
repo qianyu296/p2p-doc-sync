@@ -71,7 +71,7 @@ jobs:
         run: cargo check --locked -p pc-client
 
   mobile-analysis:
-    name: Flutter analysis, secure credentials and private peer routing (no APK build)
+    name: Flutter analysis, credential handling and real path observation (no APK build)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
