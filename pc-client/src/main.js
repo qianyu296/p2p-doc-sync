@@ -712,6 +712,15 @@ async function init() {
         pollQueue(); pollDevices(); refreshFileList(); refreshServerFiles();
       }
     });
+    await listen("tray-action-status", ({payload}) => {
+      const labels={
+        paused:["已暂停静默同步","success"],
+        resumed:["已恢复静默同步","success"],
+        pause_failed:["托盘暂停设置未确认，请刷新同步状态","error"],
+        open_failed:["无法打开共享目录，请检查共享位置","error"],
+      };
+      if(Object.hasOwn(labels,payload)){toast(...labels[payload]);if(payload!=="open_failed")pollQueue();}
+    });
     await listen("upload-progress", (event) => {
       if(!archiveReady())return;
       const p=event.payload;
@@ -916,6 +925,17 @@ async function refreshTrustedDevices() {
       const recent=document.createElement("small");recent.className="status device-activity";
       recent.textContent=activityText(device);
       text.append(recent);
+      // Reserved read-only permission presentation only. No mutation command
+      // exists for this future capability; disabled inputs cannot grant it.
+      const permissions=document.createElement("fieldset");
+      permissions.className="device-permission-preview";
+      permissions.disabled=true;
+      const legend=document.createElement("legend");legend.textContent="设备权限（当前只读）";permissions.append(legend);
+      for(const [name,checked] of [["下载（现有授权）",device.download!==false],["手机回传（尚未开放）",false]]){
+        const label=document.createElement("label"),input=document.createElement("input");
+        input.type="checkbox";input.checked=checked;input.disabled=true;label.append(input,document.createTextNode(" "+name));permissions.append(label);
+      }
+      text.append(permissions);
       row.append(text,makeButton("修改备注",async()=>{
         const label=window.prompt("修改电脑上的设备备注（1–64 个字符，访问权限不变）",device.label);
         if(label===null)return;
@@ -1081,13 +1101,28 @@ document.getElementById("issueArchiveBtn").addEventListener("click", async (even
 
 const relayStatus = document.getElementById("relayStatus");
 const relayUrlInput = document.getElementById("relayUrl");
+const restartRelayBtn=el("restartRelayBtn");
+let relayRevision=null,relayStateRequest=0,relaySaving=false,relayRestarting=false;
+function showRelayRestart(revision){
+  relayRevision=Number.isSafeInteger(revision)&&revision>0?revision:null;
+  restartRelayBtn.hidden=relayRevision===null;
+  restartRelayBtn.disabled=relayRevision===null||relaySaving||relayRestarting||workspaceView.readOnly;
+}
+relayUrlInput.addEventListener("input",()=>{
+  relayStateRequest++;showRelayRestart(null);
+  relayStatus.textContent="中继设置有未保存的修改；请先保存。";
+});
 async function refreshRelayState() {
   if (!invoke) return;
+  const request=++relayStateRequest;
   try {
     const state = await invoke("get_relay_state");
+    if(request!==relayStateRequest)return;
+    const matchesSaved=relayUrlInput.value.trim()===(state.saved_url||"");
+    showRelayRestart(matchesSaved?state.restart_revision:null);
     if ((state.active_url || "") !== (state.saved_url || "")) {
       workspaceView.relay="restart";
-      relayStatus.textContent = "中继配置已保存；请从系统托盘退出并重新打开软件后生效";
+      relayStatus.textContent = relayRevision!==null?"中继配置已保存，重启客户端后生效；也可以稍后重启。":"中继运行配置与保存状态不同；请检查设置，可从托盘退出后重新打开。";
     } else if (!state.active_url) {
       workspaceView.relay="off";
       relayStatus.textContent = "中继已关闭，仅尝试直接连接与自有存档回退";
@@ -1095,19 +1130,34 @@ async function refreshRelayState() {
       workspaceView.relay=state.online===true?"connected":"disconnected";
       relayStatus.textContent = state.online ? "自建中继已连接" : "自建中继尚未连接，请检查服务器、证书与设备白名单";
     }
+    if(!matchesSaved)relayStatus.textContent+=" 当前输入未保存。";
     document.getElementById("localNodeId").textContent = state.node_id ? `本机公钥 ID（中继白名单）: ${state.node_id}` : "正在初始化设备身份";
-  } catch (err) { workspaceView.relay="unavailable";relayStatus.textContent = `中继状态不可用：${err}`; }
+  } catch (err) { if(request===relayStateRequest){showRelayRestart(null);workspaceView.relay="unavailable";relayStatus.textContent = `中继状态不可用：${err}`;} }
   finally { updateDiagnostic(); }
 }
 document.getElementById("refreshRelayBtn").addEventListener("click", refreshRelayState);
 document.getElementById("saveRelayBtn").addEventListener("click", async (event) => {
-  if (!invoke) return;
-  event.target.disabled = true;
+  if (!invoke||relaySaving||relayRestarting||workspaceView.readOnly) return;
+  relaySaving=true;event.target.disabled=true;relayUrlInput.disabled=true;
+  relayStateRequest++;showRelayRestart(null);
   try {
     relayUrlInput.value = await invoke("save_relay_settings", { relayUrl: relayUrlInput.value.trim() });
-    await refreshRelayState();
-  } catch (err) { relayStatus.textContent = `保存失败：${err}`; }
-  finally { event.target.disabled = false; }
+    await refreshRelayState();toast("中继配置已保存","success");
+  } catch (err) { showRelayRestart(null);relayStatus.textContent = `保存失败：${err}`;toast("中继设置保存未确认","error"); }
+  finally { relaySaving=false;event.target.disabled=false;relayUrlInput.disabled=false;showRelayRestart(relayRevision); }
+});
+restartRelayBtn.addEventListener("click",async()=>{
+  if(!invoke||relaySaving||relayRestarting||relayRevision===null||workspaceView.readOnly)return;
+  if(!window.confirm("立即重启客户端以应用已保存的私有中继设置？正在执行的同步、存档下载或已授权手机下载会阻止重启；已保存的配置与同步任务会保留。重启会短暂断开连接。"))return;
+  const revision=relayRevision;
+  relayRestarting=true;restartRelayBtn.disabled=true;el("saveRelayBtn").disabled=true;relayUrlInput.disabled=true;
+  try{
+    await invoke("restart_client",{revision,confirmed:true});
+    relayStatus.textContent="已请求客户端重启；如原为静默启动，可从系统托盘打开。";
+  }catch(err){
+    relayRestarting=false;el("saveRelayBtn").disabled=false;relayUrlInput.disabled=false;showRelayRestart(relayRevision);
+    relayStatus.textContent=`未重启：${err}`;toast("暂未重启，请查看中继状态","warning");
+  }
 });
 
 // Unknown/busy backend state fails closed. A command may still race a fresh

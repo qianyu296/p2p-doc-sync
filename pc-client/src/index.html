@@ -117,7 +117,7 @@
     <details id="qrDetails" hidden><summary>手动配对（私密邀请，仅交给目标设备）</summary><pre id="qrPayload"></pre></details>
     <p id="pairStatus" class="status">等待设备配对</p>
     <div id="pendingPair"></div>
-    <h4>已授权设备（可浏览、下载，不可回传）</h4>
+    <h4>已授权设备（可浏览、下载，不可回传）</h4><p class="status">现有局域网授权为只读。设备权限中的手机回传为未来功能预留，当前不可启用。</p>
     <div id="trustedDeviceList" class="status">尚无已配对设备</div>
   </div>
   <div class="card">
@@ -195,7 +195,8 @@
       <input id="relayUrl" aria-label="私有中继 HTTPS 地址" type="text" placeholder="https://relay.example.com（留空关闭）" />
       <button id="saveRelayBtn">保存中继设置</button>
       <button id="refreshRelayBtn" class="secondary">查看连接状态</button>
+      <button id="restartRelayBtn" type="button" class="secondary" hidden disabled>立即重启客户端</button>
     </div>
-    <p id="relayStatus" class="status">中继关闭或等待配置</p>
+    <p id="relayStatus" class="status" role="status" aria-live="polite">中继关闭或等待配置</p>
     <details><summary>设备公钥（中继白名单）</summary><p id="localNodeId" class="status identity"></p></details>
   </div></details></section></main></div><script type="module" src="./main.js"></script></body></html>
