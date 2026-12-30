@@ -1,3 +1,4 @@
+mod auth;
 mod config;
 mod quota;
 mod routes;
@@ -10,24 +11,27 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::time::{interval, Duration};
-use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter("info")
-        .init();
+    tracing_subscriber::fmt().with_env_filter("info").init();
 
     let config = ServerConfig::from_env()?;
     std::fs::create_dir_all(&config.storage_dir)?;
 
     let sandbox = Arc::new(SharedSandbox::new(&config.storage_dir)?);
+    let state_dir = std::env::var_os("ARCHIVE_STATE_DIR").map(std::path::PathBuf::from);
+    let archive_auth = Arc::new(RwLock::new(auth::ArchiveAuthStore::open(
+        sandbox.root(),
+        state_dir,
+    )?));
     let shared_config = Arc::new(RwLock::new(config.clone()));
     let state = AppState {
         config: shared_config.clone(),
         sandbox: sandbox.clone(),
         peers: Arc::new(RwLock::new(HashMap::new())),
+        archive_auth,
     };
 
     // Background task: periodically clean up files with mtime > 3 days when enabled.
@@ -46,7 +50,7 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let app = build_router(state).layer(CorsLayer::permissive());
+    let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(config.listen_addr).await?;
     info!("archive-server listening on {}", config.listen_addr);
     axum::serve(listener, app).await?;

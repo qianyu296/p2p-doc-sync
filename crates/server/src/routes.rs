@@ -1,13 +1,17 @@
+use crate::auth::{
+    Access, ArchiveAuthStore, ArchiveDevice, IssueRequest, IssuedCredential, MutationError,
+    SessionInfo,
+};
 use crate::config::ServerConfig;
 use crate::quota::{quota_status, walk_files};
 use axum::{
     body::Body,
-    extract::{Path as AxumPath, Query, Request, State},
-    http::{header, StatusCode},
+    extract::{MatchedPath, Path as AxumPath, Query, Request, State},
+    http::{header, Method, StatusCode},
     middleware::{self, Next},
     response::Response,
     routing::{delete, get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
@@ -25,6 +29,7 @@ pub struct AppState {
     pub config: Arc<RwLock<ServerConfig>>,
     pub sandbox: Arc<SharedSandbox>,
     pub peers: Arc<RwLock<HashMap<String, PeerStatus>>>,
+    pub archive_auth: Arc<RwLock<ArchiveAuthStore>>,
 }
 
 #[derive(Serialize)]
@@ -52,6 +57,12 @@ pub struct CleanupSettings {
 
 pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
+        .route("/api/session", get(get_session))
+        .route(
+            "/api/admin/devices",
+            get(list_archive_devices).post(issue_archive_device),
+        )
+        .route("/api/admin/devices/{id}", delete(revoke_archive_device))
         .route("/api/quota", get(get_quota))
         .route("/api/files", get(list_files))
         .route("/api/files/upload", post(upload_file))
@@ -73,7 +84,7 @@ pub fn build_router(state: AppState) -> Router {
 
 async fn require_auth(
     State(state): State<AppState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
     let expected = state.config.read().await.auth_token.clone();
@@ -85,10 +96,98 @@ async fn require_auth(
     let Some(token) = auth_header.and_then(|v| v.strip_prefix("Bearer ")) else {
         return Err(StatusCode::UNAUTHORIZED);
     };
-    if !shared_core::protocol::is_valid_access_token(&expected) || token != expected {
-        return Err(StatusCode::UNAUTHORIZED);
+    let session = state
+        .archive_auth
+        .read()
+        .await
+        .authenticate(&expected, token)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    // Authorize by the actual matched route template, not raw URI or a
+    // caller-supplied action. Unknown routes default to deny.
+    let path = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str)
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let access = match (req.method(), path) {
+        (&Method::GET, "/api/session") => Access::Any,
+        (
+            &Method::GET,
+            "/api/quota"
+            | "/api/files"
+            | "/api/files/download/{*path}"
+            | "/api/peers"
+            | "/api/settings/cleanup",
+        ) => Access::Read,
+        (&Method::POST, "/api/files/upload") => Access::Upload,
+        (&Method::DELETE, "/api/files/{*path}") => Access::Delete,
+        (
+            &Method::POST,
+            "/api/peers/heartbeat" | "/api/settings/cleanup" | "/api/admin/devices",
+        ) => Access::Admin,
+        (&Method::GET, "/api/admin/devices") => Access::Admin,
+        (&Method::DELETE, "/api/admin/devices/{id}") => Access::Admin,
+        _ => return Err(StatusCode::FORBIDDEN),
+    };
+    if !session.allows(access) {
+        return Err(StatusCode::FORBIDDEN);
     }
+    req.extensions_mut().insert(session);
     Ok(next.run(req).await)
+}
+
+async fn get_session(Extension(info): Extension<SessionInfo>) -> Json<SessionInfo> {
+    Json(info)
+}
+
+fn mutation_status(error: MutationError) -> StatusCode {
+    match error {
+        MutationError::InvalidRequest => StatusCode::BAD_REQUEST,
+        MutationError::Limit => StatusCode::CONFLICT,
+        MutationError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+async fn list_archive_devices(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ArchiveDevice>>, StatusCode> {
+    state
+        .archive_auth
+        .read()
+        .await
+        .list()
+        .map(Json)
+        .map_err(mutation_status)
+}
+
+async fn issue_archive_device(
+    State(state): State<AppState>,
+    Json(request): Json<IssueRequest>,
+) -> Result<(StatusCode, Json<IssuedCredential>), StatusCode> {
+    let credential = state
+        .archive_auth
+        .write()
+        .await
+        .issue(request)
+        .map_err(mutation_status)?;
+    Ok((StatusCode::CREATED, Json(credential)))
+}
+
+async fn revoke_archive_device(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<StatusCode, StatusCode> {
+    if state
+        .archive_auth
+        .write()
+        .await
+        .revoke(&id)
+        .map_err(mutation_status)?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
 }
 
 async fn health(State(state): State<AppState>) -> Result<Json<HealthResponse>, StatusCode> {
@@ -180,7 +279,10 @@ async fn upload_file(
             Err(err) => {
                 drop(tmp_file);
                 let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err((StatusCode::BAD_REQUEST, format!("upload stream error: {err}")));
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("upload stream error: {err}"),
+                ));
             }
         };
         written = written.saturating_add(chunk.len() as u64);
