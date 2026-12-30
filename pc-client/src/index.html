@@ -5,7 +5,7 @@
 <symbol id="i-devices" viewBox="0 0 24 24"><rect x="2.5" y="4" width="13.5" height="12" rx="1.4"/><path d="M6 20h7M9.5 16v4"/><rect x="17.5" y="8" width="4" height="12" rx="1"/></symbol>
 <symbol id="i-settings" viewBox="0 0 24 24"><path d="m12 2 2 3.7 4-.1 2 3.5-2 3 2 3.1-2 3.5-4-.1-2 3.7-2-3.7-4 .1-2-3.5 2-3.1-2-3 2-3.5 4 .1Z"/><circle cx="12" cy="12" r="3"/></symbol>
 <symbol id="i-logo" viewBox="0 0 24 24"><path d="M4 8V4h4m8 0h4v4m0 8v4h-4m-8 0H4v-4M8 12h8m-5-3-3 3 3 3m2-6 3 3-3 3"/></symbol>
-</defs></svg><div class="app-shell"><aside class="rail"><div class="brand"><span class="logo"><svg><use href="#i-logo"/></svg></span><b>Doc Sync</b></div><div class="workspace-label">个人工作区</div><nav aria-label="应用导航"><button type="button" class="nav" data-page-target="overview" aria-label="概览" aria-current="page"><svg aria-hidden="true"><use href="#i-home"/></svg><span>概览</span></button><button type="button" class="nav" data-page-target="files" aria-label="文件"><svg aria-hidden="true"><use href="#i-folder"/></svg><span>文件</span></button><button type="button" class="nav" data-page-target="transfer" aria-label="传输"><svg aria-hidden="true"><use href="#i-transfer"/></svg><span>传输</span></button><button type="button" class="nav" data-page-target="devices" aria-label="设备"><svg aria-hidden="true"><use href="#i-devices"/></svg><span>设备</span></button><button type="button" class="nav" data-page-target="settings" aria-label="设置"><svg aria-hidden="true"><use href="#i-settings"/></svg><span>设置</span></button></nav><div class="rail-footer"><span id="railState" class="status">工作区未读取</span><label class="sr-only" for="themeMode">外观</label><select id="themeMode" aria-label="外观"><option value="system">跟随系统</option><option value="light">浅色外观</option><option value="dark">深色外观</option></select></div></aside><main class="workspace"><div class="alerts"><p id="configReadOnlyNotice" class="status danger-text" hidden></p><p id="syncLog" class="status event-status" role="status" aria-live="polite">等待同步</p></div><section class="page" id="page-overview" aria-labelledby="title-overview">
+</defs></svg><div class="app-shell"><aside class="rail"><div class="brand"><span class="logo"><svg><use href="#i-logo"/></svg></span><b>Doc Sync</b></div><div class="workspace-label">个人工作区</div><nav aria-label="应用导航"><button type="button" class="nav" data-page-target="overview" aria-label="概览" aria-current="page"><svg aria-hidden="true"><use href="#i-home"/></svg><span>概览</span></button><button type="button" class="nav" data-page-target="files" aria-label="文件"><svg aria-hidden="true"><use href="#i-folder"/></svg><span>文件</span></button><button type="button" class="nav" data-page-target="transfer" aria-label="传输"><svg aria-hidden="true"><use href="#i-transfer"/></svg><span>传输</span></button><button type="button" class="nav" data-page-target="devices" aria-label="设备"><svg aria-hidden="true"><use href="#i-devices"/></svg><span>设备</span></button><button type="button" class="nav" data-page-target="settings" aria-label="设置"><svg aria-hidden="true"><use href="#i-settings"/></svg><span>设置</span><span id="settingsUpdateDot" class="update-dot" hidden aria-hidden="true"></span><span id="settingsUpdateDescription" class="sr-only"></span></button></nav><div class="rail-footer"><span id="railState" class="status">工作区未读取</span><label class="sr-only" for="themeMode">外观</label><select id="themeMode" aria-label="外观"><option value="system">跟随系统</option><option value="light">浅色外观</option><option value="dark">深色外观</option></select></div></aside><main class="workspace"><div class="alerts"><p id="configReadOnlyNotice" class="status danger-text" hidden></p><p id="syncLog" class="status event-status" role="status" aria-live="polite">等待同步</p></div><section class="page" id="page-overview" aria-labelledby="title-overview">
   <div class="page-title"><div><h1 id="title-overview">概览</h1><p class="muted">共享文件、可信设备和同步状态</p></div><button class="secondary" id="overviewRefresh">刷新</button></div>
   <div class="card work-status"><div class="work-copy"><span class="work-icon" aria-hidden="true"><svg><use href="#i-devices"/></svg></span><div><h3 id="overviewTitle">正在读取工作区</h3><p id="overviewConnection" class="status" aria-live="polite">正在检查共享配置及存档状态</p></div></div><div class="row"><button data-page-target="files">打开文件</button><button data-page-target="devices" class="secondary">配对设备</button></div></div>
   <section id="onboarding" class="card onboarding" aria-labelledby="onboardingTitle" hidden>
@@ -140,6 +140,21 @@
       <button id="saveDirBtn">保存共享位置</button><button id="browseDirBtn" class="secondary">浏览文件夹</button>
     </div>
     <p id="dirStatus" class="status">尚未配置共享目录</p>
+  </div>
+  <div class="card" id="desktopUpdateCard" aria-labelledby="desktopUpdateTitle">
+    <h3 id="desktopUpdateTitle">关于与更新</h3>
+    <p>当前版本：<strong id="desktopUpdateVersion">—</strong></p>
+    <p id="desktopUpdateStatus" class="status" role="status" aria-live="polite">正在读取更新状态…</p>
+    <p id="desktopUpdateLatest" class="status" hidden></p>
+    <div id="desktopUpdateProgress" hidden>
+      <progress id="desktopUpdateBar" aria-label="安装包下载进度"></progress>
+      <p id="desktopUpdateBytes" class="status"></p>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <button type="button" id="desktopUpdateCheck" class="secondary" disabled>检查更新</button>
+      <button type="button" id="desktopUpdateInstall" hidden>下载并安装更新（自动重启）</button>
+    </div>
+    <p class="muted">仅检查本项目的 GitHub 正式版本。点击安装后软件将退出并自动重启，设置及授权保留；未完成的同步任务可恢复。建议等待当前传输完成。</p>
   </div>
   <div class="card">
     <h3>启动与后台</h3>

@@ -1045,3 +1045,69 @@ el("diagnosticCopy").addEventListener("click",async()=>{
   }
 });
 updateDiagnostic();
+
+// Release channel state is owned by the Rust updater; no URL, signature, path or
+// installer command is accepted from the webview. Checks alone never install.
+function setupDesktopUpdates() {
+  const checkButton=el("desktopUpdateCheck"), installButton=el("desktopUpdateInstall");
+  const dot=el("settingsUpdateDot"), desc=el("settingsUpdateDescription");
+  const statusText=el("desktopUpdateStatus"), version=el("desktopUpdateVersion");
+  const latest=el("desktopUpdateLatest"), area=el("desktopUpdateProgress"), bar=el("desktopUpdateBar"), bytes=el("desktopUpdateBytes");
+  const nav=dot.closest("button");
+  nav.setAttribute("aria-describedby","settingsUpdateDescription");
+  let state=null, localBusy=false, eventSerial=0;
+  const busyPhases=new Set(["checking","downloading","verifying","installing"]);
+  const progressPhases=new Set(["downloading","verifying","installing"]);
+  function draw(value) {
+    if(!value || typeof value.phase!=="string")return;
+    state=value;
+    const available=value.phase==="available"&&typeof value.latest_version==="string"&&value.latest_version.length>0;
+    const inProgress=progressPhases.has(value.phase);
+    const busy=localBusy||busyPhases.has(value.phase);
+    const hasUpdate=available||inProgress||(value.phase==="checking"&&!!value.latest_version);
+    dot.hidden=!hasUpdate;desc.textContent=hasUpdate?"有新版本可用":"";
+    version.textContent=typeof value.current_version==="string"?value.current_version:"—";
+    statusText.textContent=typeof value.message==="string"?value.message:"更新状态不可用";
+    statusText.classList.toggle("danger-text",value.phase==="error");
+    latest.hidden=!hasUpdate;latest.textContent=hasUpdate?`新版本：${value.latest_version}`:"";
+    checkButton.disabled=busy||value.phase==="disabled";
+    installButton.hidden=!available;installButton.disabled=busy||!available;
+    area.hidden=!inProgress;
+    if(inProgress){
+      const downloaded=Math.max(0,Number(value.downloaded_bytes)||0);
+      const total=Number(value.total_bytes);
+      if(Number.isFinite(total)&&total>0){bar.max=total;bar.value=Math.min(total,downloaded);bytes.textContent=`${formatSize(downloaded)} / ${formatSize(total)}`;}
+      else{bar.removeAttribute("value");bytes.textContent=`已下载 ${formatSize(downloaded)}`;}
+    }
+  }
+  async function snapshot(){
+    const serial=eventSerial;
+    try { const reply=await invoke("desktop_update_status");if(serial===eventSerial)draw(reply); }
+    catch (_) {if(!state)statusText.textContent="更新状态不可用";}
+  }
+  if(!invoke){statusText.textContent="此预览不支持应用更新"; return;}
+  checkButton.addEventListener("click", async()=>{
+    if(localBusy||checkButton.disabled)return;
+    localBusy=true;draw(state);
+    try {await invoke("check_desktop_update");}
+    catch (_) {statusText.textContent="检查更新失败，请稍后重试";}
+    finally {localBusy=false;draw(state);await snapshot();}
+  });
+  installButton.addEventListener("click", async()=>{
+    if(localBusy||installButton.disabled||state?.phase!=="available")return;
+    const expectedVersion=state.latest_version;
+    localBusy=true;draw(state);
+    try {await invoke("install_desktop_update",{expectedVersion});}
+    catch (_) {statusText.textContent="未完成更新；请查看状态并重试";}
+    finally {localBusy=false;draw(state);await snapshot();}
+  });
+  // Listener precedes snapshot; an old asynchronous reply cannot replace a
+  // more recent progress event. A missed/unsupported listener is recoverable.
+  (async()=>{
+    if(listen){try {await listen("desktop-update-status",event=>{eventSerial++;draw(event.payload);});}catch (_) {}}
+    await snapshot();
+  })();
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden)snapshot();});
+  setInterval(()=>{if(!document.hidden)snapshot();},30000);
+}
+setupDesktopUpdates();
