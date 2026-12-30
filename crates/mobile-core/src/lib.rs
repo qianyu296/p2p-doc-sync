@@ -451,42 +451,104 @@ pub unsafe extern "C" fn mobile_core_p2p_download_file(
         ) else {
             return err_json("invalid arguments");
         };
-        let addrs: DialHints = match serde_json::from_str(&addrs_raw) {
-            Ok(hints) => hints,
-            Err(_) => return err_json("invalid peer address hints"),
-        };
-
-        let node = match p2p_node() {
-            Ok(n) => n,
-            Err(e) => return err_json(format!("P2P 初始化失败: {e}")),
-        };
-
-        let result = runtime().block_on(async {
-            let connect_started = std::time::Instant::now();
-            let session =
-                tokio::time::timeout(dial_timeout(&addrs), dial_node(&node, &node_id, &addrs))
-                    .await
-                    .map_err(|_| anyhow::anyhow!("P2P 连接超时"))??;
-            let connect_ms = connect_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            let receipt = session
-                .download_with_receipt(&token, &relative_path, Path::new(&dest_path))
-                .await?;
-            Ok::<_, anyhow::Error>((receipt, connect_ms))
-        });
-
-        match result {
-            Ok((receipt, connect_ms)) => ok_json(serde_json::json!({
-                "dest_path": dest_path,
-                "size_bytes": receipt.size_bytes,
-                "sha256": receipt.sha256,
-                "elapsed_ms": receipt.elapsed_ms,
-                "connect_ms": connect_ms,
-                "transport": receipt.transport,
-            })),
-            Err(e) => err_json(e.to_string()),
-        }
+        run_p2p_download(node_id, addrs_raw, token, relative_path, dest_path, None)
     })
     .unwrap_or_else(|_| err_json("panic in mobile_core_p2p_download_file"))
+}
+
+/// Current Flutter clients supply a separate private cache root. Older ABI
+/// download remains full and verified, not a silent downgrade of this call.
+/// # Safety
+/// All non-null string pointers must be readable and NUL-terminated throughout the call.
+#[no_mangle]
+pub unsafe extern "C" fn mobile_core_p2p_download_resumable(
+    node_id: *const c_char,
+    lan_addrs_json: *const c_char,
+    token: *const c_char,
+    relative_path: *const c_char,
+    dest_path: *const c_char,
+    private_cache: *const c_char,
+) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let (Ok(node_id), Ok(addrs_raw), Ok(token), Ok(relative_path), Ok(dest_path), Ok(cache)) = (
+            read_c_str(node_id),
+            read_c_str(lan_addrs_json),
+            read_c_str(token),
+            read_c_str(relative_path),
+            read_c_str(dest_path),
+            read_c_str(private_cache),
+        ) else {
+            return err_json("invalid resumable download arguments");
+        };
+        if !Path::new(&cache).is_absolute() {
+            return err_json("invalid private cache path");
+        }
+        run_p2p_download(
+            node_id,
+            addrs_raw,
+            token,
+            relative_path,
+            dest_path,
+            Some(cache),
+        )
+    })
+    .unwrap_or_else(|_| err_json("panic in resumable P2P download"))
+}
+
+fn run_p2p_download(
+    node_id: String,
+    addrs_raw: String,
+    token: String,
+    relative_path: String,
+    dest_path: String,
+    private_cache: Option<String>,
+) -> *mut c_char {
+    let addrs: DialHints = match serde_json::from_str(&addrs_raw) {
+        Ok(hints) => hints,
+        Err(_) => return err_json("invalid peer address hints"),
+    };
+
+    let node = match p2p_node() {
+        Ok(n) => n,
+        Err(e) => return err_json(format!("P2P 初始化失败: {e}")),
+    };
+
+    let result = runtime().block_on(async {
+        let connect_started = std::time::Instant::now();
+        let session =
+            tokio::time::timeout(dial_timeout(&addrs), dial_node(&node, &node_id, &addrs))
+                .await
+                .map_err(|_| anyhow::anyhow!("P2P 连接超时"))??;
+        let connect_ms = connect_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let receipt = if let Some(cache) = private_cache.as_deref() {
+            session
+                .download_resumable_with_receipt(
+                    &token,
+                    &relative_path,
+                    Path::new(&dest_path),
+                    Path::new(cache),
+                )
+                .await?
+        } else {
+            session
+                .download_with_receipt(&token, &relative_path, Path::new(&dest_path))
+                .await?
+        };
+        Ok::<_, anyhow::Error>((receipt, connect_ms))
+    });
+
+    match result {
+        Ok((receipt, connect_ms)) => ok_json(serde_json::json!({
+            "dest_path": dest_path,
+            "size_bytes": receipt.size_bytes,
+            "resumed_bytes": receipt.resumed_bytes,
+            "sha256": receipt.sha256,
+            "elapsed_ms": receipt.elapsed_ms,
+            "connect_ms": connect_ms,
+            "transport": receipt.transport,
+        })),
+        Err(e) => err_json(e.to_string()),
+    }
 }
 
 /// Existing ABI callers receive an explicit fail-closed error until secure,
