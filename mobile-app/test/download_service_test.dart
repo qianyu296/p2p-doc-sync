@@ -115,19 +115,20 @@ void main() {
     },
   );
 
-  test('paired LAN, exact stable-identity WAN, then archive', () {
+  test('fresh exact-identity hints first, merge LAN, then short fallback', () {
     final plan = routes([
       peer('other-pc', 'other-node'),
       peer('my-pc', 'old-node'),
     ], pair: paired);
-    expect(plan.map((r) => r.route), ['LanDirect', 'WanP2p', 'ServerArchive']);
+    expect(plan.map((r) => r.route), ['WanP2p', 'LanDirect', 'ServerArchive']);
     expect(plan[0].nodeId, 'old-node');
-    expect(plan[0].lanAddrs, isNotEmpty);
+    expect(plan[0].lanAddrs, ['203.0.113.10:4321', '192.168.0.20:4433']);
+    expect(plan[0].relayUrl, 'https://relay.example.test/');
+    expect(plan[0].useFreshHints, isTrue);
+    expect(plan[0].token, paired.token);
     expect(plan[1].nodeId, 'old-node');
-    expect(plan[1].lanAddrs, ['203.0.113.10:4321']);
-    expect(plan[1].relayUrl, 'https://relay.example.test/');
-    expect(plan[1].useFreshHints, isTrue);
-    expect(plan[1].token, paired.token);
+    expect(plan[1].lanAddrs, paired.lanAddrs);
+    expect(plan[1].useFreshHints, isFalse);
   });
 
   test('paired device never falls back to an unrelated or replaced node', () {
@@ -151,59 +152,56 @@ void main() {
     ]);
   });
 
-  test(
-    'LAN failure attempts WAN, cleans partial file, stops after success',
-    () async {
-      final root = await Directory.systemTemp.createTemp('p2p-route-test-');
-      addTearDown(() => root.delete(recursive: true));
-      final dest = await createPreviewDestination(root, 'doc.txt');
-      final archive = FakeArchive();
-      final attempts = <String>[];
-      var p2pCalls = 0;
-      final route = await downloadWithFallback(
-        routes: routes([peer('my-pc', 'old-node')], pair: paired),
-        file: document(),
-        destPath: dest.path,
-        archive: archive,
-        onAttempt: attempts.add,
-        p2pTransfer:
-            ({
-              required nodeId,
-              required lanAddrs,
-              String? relayUrl,
-              required bool useFreshHints,
-              required token,
-              required relativePath,
-              required destPath,
-            }) async {
-              p2pCalls++;
-              final f = File(destPath);
-              expect(await f.exists(), isFalse);
-              if (p2pCalls == 1) {
-                await f.writeAsString('partial');
-                throw StateError('LAN disconnected');
-              }
-              await f.writeAsString('from WAN');
-              return P2pTransferReceipt(
-                sizeBytes: await f.length(),
-                sha256: paired.token,
-                transport: const P2pPathObservation(
-                  first: "private_relay",
-                  last: "private_relay",
-                  observedRelay: true,
-                  samples: 4,
-                ),
-              );
-            },
-      );
-      expect(attempts, ['LanDirect', 'WanP2p']);
-      expect(route.route, 'WanP2p');
-      expect(route.displayLabel, '自建中继 P2P');
-      expect(route.failedRoutes, ['LanDirect']);
-      expect(await dest.readAsString(), 'from WAN');
-      expect(archive.calls, 0);
-    },
-  );
+  test('Fresh route failure attempts short LAN, cleans partial file, stops after success', () async {
+    final root = await Directory.systemTemp.createTemp('p2p-route-test-');
+    addTearDown(() => root.delete(recursive: true));
+    final dest = await createPreviewDestination(root, 'doc.txt');
+    final archive = FakeArchive();
+    final attempts = <String>[];
+    var p2pCalls = 0;
+    final route = await downloadWithFallback(
+      routes: routes([peer('my-pc', 'old-node')], pair: paired),
+      file: document(),
+      destPath: dest.path,
+      archive: archive,
+      onAttempt: attempts.add,
+      p2pTransfer:
+          ({
+            required nodeId,
+            required lanAddrs,
+            String? relayUrl,
+            required bool useFreshHints,
+            required token,
+            required relativePath,
+            required destPath,
+          }) async {
+            p2pCalls++;
+            final f = File(destPath);
+            expect(await f.exists(), isFalse);
+            if (p2pCalls == 1) {
+              await f.writeAsString('partial');
+              throw StateError('fresh route disconnected');
+            }
+            await f.writeAsString('from WAN');
+            return P2pTransferReceipt(
+              sizeBytes: await f.length(),
+              sha256: paired.token,
+              transport: const P2pPathObservation(
+                first: "private_relay",
+                last: "private_relay",
+                observedRelay: true,
+                samples: 4,
+              ),
+            );
+          },
+    );
+    expect(attempts, ['WanP2p', 'LanDirect']);
+    expect(route.route, 'LanDirect');
+    expect(route.displayLabel, '自建中继 P2P');
+    expect(route.failedRoutes, ['WanP2p']);
+    expect(await dest.readAsString(), 'from WAN');
+    expect(archive.calls, 0);
+  });
 
   test('two P2P failures fall back to archive with no partial file', () async {
     final root = await Directory.systemTemp.createTemp('p2p-route-test-');
@@ -238,7 +236,7 @@ void main() {
     );
     expect(route.route, 'ServerArchive');
     expect(route.displayLabel, '服务器 10GB 存档');
-    expect(attempts, ['LanDirect', 'WanP2p', 'ServerArchive']);
+    expect(attempts, ['WanP2p', 'LanDirect', 'ServerArchive']);
     expect(await dest.readAsString(), 'from archive');
   });
 
