@@ -60,19 +60,53 @@ class ArchiveApiClient {
         .split('/')
         .map(Uri.encodeComponent)
         .join('/');
-    final resp = await http
-        .get(
-          Uri.parse('$baseUrl/api/files/download/$encodedPath'),
-          headers: _headers,
-        )
-        .timeout(const Duration(seconds: 60));
-    if (resp.statusCode != 200) {
-      throw Exception('下载失败: HTTP ${resp.statusCode}');
+    final client = http.Client();
+    final destination = File(destPath);
+    Directory? stagingDir;
+    RandomAccessFile? output;
+    try {
+      final request = http.Request(
+        'GET',
+        Uri.parse('$baseUrl/api/files/download/$encodedPath'),
+      )..headers.addAll({..._headers, 'Accept-Encoding': 'identity'});
+      final resp = await client.send(request).timeout(const Duration(seconds: 15));
+      if (resp.statusCode != 200) {
+        throw Exception('下载失败: HTTP ${resp.statusCode}');
+      }
+
+      await destination.parent.create(recursive: true);
+      stagingDir = await destination.parent.createTemp('.p2p-download-');
+      final partial = File('${stagingDir.path}${Platform.pathSeparator}download.part');
+      final handle = await partial.open(mode: FileMode.write);
+      output = handle;
+      var received = 0;
+      // Timeout only an idle stream, not the total duration of a large download.
+      await for (final chunk in resp.stream.timeout(const Duration(seconds: 60))) {
+        // Await each write to provide bounded buffering and backpressure.
+        await handle.writeFrom(chunk);
+        received += chunk.length;
+      }
+      if (resp.contentLength != null && received != resp.contentLength) {
+        throw Exception('下载不完整: $received / ${resp.contentLength} 字节');
+      }
+      await handle.flush();
+      await handle.close();
+      output = null;
+      return await partial.rename(destination.path);
+    } finally {
+      client.close();
+      try {
+        await output?.close();
+      } finally {
+        try {
+          if (stagingDir != null && await stagingDir.exists()) {
+            await stagingDir.delete(recursive: true);
+          }
+        } on FileSystemException {
+          // Cache cleanup must not hide the original transfer result.
+        }
+      }
     }
-    final file = File(destPath);
-    await file.parent.create(recursive: true);
-    await file.writeAsBytes(resp.bodyBytes);
-    return file;
   }
 
   Future<QuotaStatus> deleteFile(String relativePath) async {

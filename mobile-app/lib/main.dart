@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -6,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api_client.dart';
+import 'download_service.dart';
 import 'models.dart';
 import 'preview_page.dart';
 import 'qr_scan_page.dart';
@@ -53,7 +55,10 @@ class _HomePageState extends State<HomePage> {
 
   QuotaStatus? _quota;
   List<FileEntry> _cloudFiles = const [];
-  PeerStatus? _onlinePc;
+  List<PeerStatus> _onlinePeers = const [];
+  PeerStatus? get _onlinePc => selectOnlinePeer(
+      _onlinePeers, _pairedPc, _serverUrlController.text);
+  final Set<String> _activeDownloads = {};
   bool _autoCleanup = false;
 
   LanQrPayload? _pairedPc;
@@ -120,11 +125,16 @@ class _HomePageState extends State<HomePage> {
       setState(() {
         _quota = results[0] as QuotaStatus;
         _cloudFiles = results[1] as List<FileEntry>;
-        _onlinePc = online.isNotEmpty ? online.first : null;
+        _onlinePeers = online;
         _autoCleanup = cleanup.autoCleanupEnabled;
       });
     } catch (e) {
-      setState(() => _cloudError = e.toString());
+      if (mounted) {
+        setState(() {
+          _cloudError = e.toString();
+          _onlinePeers = const [];
+        });
+      }
     } finally {
       if (mounted) setState(() => _loadingCloud = false);
     }
@@ -156,57 +166,34 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _openCloudFile(FileEntry file) async {
-    final hasLan = _pairedPc != null;
-    final pcOnline = _onlinePc != null;
-    final route = _rustVersion != null
-        ? RustBridge.selectRoute(
-            hasLanPeer: hasLan,
-            pcOnline: pcOnline,
-            deviceId: _onlinePc?.deviceId ?? _pairedPc?.deviceName ?? '',
-            nodeId: _onlinePc?.irohNodeId ?? _pairedPc?.irohNodeId ?? '',
-          )
-        : (hasLan ? 'LanDirect' : (pcOnline ? 'WanP2p' : 'ServerArchive'));
+    final key = 'cloud:${file.relativePath}';
+    if (!_activeDownloads.add(key)) return;
 
-    final tempDir = await getTemporaryDirectory();
-    final destPath = '${tempDir.path}/${file.fileName}';
-
+    File? destination;
+    var previewOpened = false;
     try {
-      _showSnack('正在下载 (${_routeLabel(route)})...');
-      String usedRoute = route;
-
-      if (_rustVersion != null && route == 'LanDirect' && _pairedPc != null) {
-        try {
-          await RustBridge.p2pDownloadFile(
-            nodeId: _pairedPc!.irohNodeId,
-            lanAddrs: _pairedPc!.lanAddrs,
-            token: _pairedPc!.token,
-            relativePath: file.relativePath,
-            destPath: destPath,
-          );
-        } catch (_) {
-          // Fallback to WAN P2P or Server Archive.
-          usedRoute = 'ServerArchive';
-          await _api.downloadFile(file.relativePath, destPath);
-        }
-      } else if (_rustVersion != null && route == 'WanP2p' && _onlinePc != null) {
-        try {
-          await RustBridge.p2pDownloadFile(
-            nodeId: _onlinePc!.irohNodeId,
-            lanAddrs: const [],
-            token: _tokenController.text.trim(),
-            relativePath: file.relativePath,
-            destPath: destPath,
-          );
-        } catch (_) {
-          usedRoute = 'ServerArchive';
-          await _api.downloadFile(file.relativePath, destPath);
-        }
-      } else {
-        usedRoute = 'ServerArchive';
-        await _api.downloadFile(file.relativePath, destPath);
-      }
+      final api = _api;
+      final routes = planDownloadRoutes(
+        rustAvailable: _rustVersion != null,
+        paired: _pairedPc,
+        onlinePeers: _onlinePeers,
+        serverUrl: api.baseUrl,
+        serverToken: api.authToken,
+      );
+      destination =
+          await createPreviewDestination(await getTemporaryDirectory(), file.fileName);
+      final destPath = destination.path;
+      final usedRoute = await downloadWithFallback(
+        routes: routes,
+        file: file,
+        destPath: destPath,
+        archive: api,
+        p2pTransfer: RustBridge.p2pDownloadFile,
+        onAttempt: (route) => _showSnack('正在下载 (${_routeLabel(route)})...'),
+      );
 
       if (!mounted) return;
+      previewOpened = true;
       await Navigator.push(
         context,
         MaterialPageRoute(
@@ -219,15 +206,25 @@ class _HomePageState extends State<HomePage> {
       );
     } catch (e) {
       _showSnack('下载/打开失败: $e');
+    } finally {
+      _activeDownloads.remove(key);
+      // Successful previews remain in the app cache for external file viewers.
+      if (!previewOpened && destination != null) {
+        try {
+          await destination.parent.delete(recursive: true);
+        } on FileSystemException {
+          // Cache cleanup is best-effort after a failed download.
+        }
+      }
     }
   }
 
   String _routeLabel(String route) {
     switch (route) {
       case 'LanDirect':
-        return '局域网直连 (P2P)';
+        return '局域网地址优先 (P2P)';
       case 'WanP2p':
-        return '跨网 P2P 直连';
+        return '跨网 P2P';
       default:
         return '服务器 10GB 存档';
     }
@@ -284,31 +281,48 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _openLanFile(FileEntry file) async {
     final pc = _pairedPc;
-    if (pc == null) return;
-    final tempDir = await getTemporaryDirectory();
-    final destPath = '${tempDir.path}/${file.fileName}';
+    final key = 'lan:${file.relativePath}';
+    if (pc == null || !_activeDownloads.add(key)) return;
+    File? destination;
+    var previewOpened = false;
     try {
+      destination =
+          await createPreviewDestination(await getTemporaryDirectory(), file.fileName);
+      final destPath = destination.path;
       _showSnack('正在通过局域网 P2P 下载...');
-      await RustBridge.p2pDownloadFile(
+      final bytes = await RustBridge.p2pDownloadFile(
         nodeId: pc.irohNodeId,
         lanAddrs: pc.lanAddrs,
         token: pc.token,
         relativePath: file.relativePath,
         destPath: destPath,
       );
+      if (bytes < 0 || await destination.length() != bytes) {
+        throw const FileSystemException('P2P 下载大小校验失败');
+      }
       if (!mounted) return;
+      previewOpened = true;
       await Navigator.push(
         context,
         MaterialPageRoute(
           builder: (_) => PreviewPage(
             title: file.fileName,
             localPath: destPath,
-            routeLabel: '局域网直连 (P2P)',
+            routeLabel: _routeLabel('LanDirect'),
           ),
         ),
       );
     } catch (e) {
       _showSnack('P2P 下载失败: $e');
+    } finally {
+      _activeDownloads.remove(key);
+      if (!previewOpened && destination != null) {
+        try {
+          await destination.parent.delete(recursive: true);
+        } on FileSystemException {
+          // Cache cleanup is best-effort.
+        }
+      }
     }
   }
 
@@ -412,7 +426,9 @@ class _HomePageState extends State<HomePage> {
                         child: Text(
                           _onlinePc != null
                               ? '电脑在线 (${_onlinePc!.deviceId}) · 优先走 P2P'
-                              : '电脑离线 · 从 10GB 服务器存档下载',
+                              : _onlinePeers.isNotEmpty
+                                  ? '未匹配到唯一电脑 · 从服务器存档下载'
+                                  : '电脑离线 · 从 10GB 服务器存档下载',
                           style: const TextStyle(fontWeight: FontWeight.w600),
                         ),
                       ),
