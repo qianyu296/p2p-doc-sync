@@ -24,6 +24,7 @@ pub struct PcConfig {
     pub autostart_enabled: bool,
     pub sync_paused: bool,
     pub device_id: String,
+    pub config_read_only: bool,
 }
 
 impl Default for PcConfig {
@@ -37,6 +38,7 @@ impl Default for PcConfig {
             autostart_enabled: false,
             sync_paused: false,
             device_id: host,
+            config_read_only: false,
         }
     }
 }
@@ -71,11 +73,18 @@ fn config_file_path() -> Result<PathBuf> {
 }
 
 pub fn load_config() -> PcConfig {
-    match config_file_path().and_then(|path| load_at(&path)) {
+    read_or_preserve(config_file_path().and_then(|path| load_at(&path)))
+}
+
+fn read_or_preserve(result: Result<PcConfig>) -> PcConfig {
+    match result {
         Ok(cfg) => cfg,
         Err(_) => {
-            tracing::warn!("desktop configuration unavailable; reconfiguration required");
-            PcConfig::default()
+            tracing::warn!("desktop configuration unavailable; preserving original file read-only");
+            PcConfig {
+                config_read_only: true,
+                ..PcConfig::default()
+            }
         }
     }
 }
@@ -100,6 +109,7 @@ fn load_at(path: &Path) -> Result<PcConfig> {
         autostart_enabled: disk.autostart_enabled,
         sync_paused: disk.sync_paused,
         device_id: disk.device_id,
+        config_read_only: false,
     };
     if validate_archive_url(&cfg.server_url).is_err() {
         cfg.server_url.clear();
@@ -149,6 +159,10 @@ fn load_at(path: &Path) -> Result<PcConfig> {
 }
 
 fn save_at(path: &Path, cfg: &PcConfig) -> Result<()> {
+    if cfg.config_read_only {
+        bail!("配置不可读，已禁止覆盖原配置，请备份修复并重启");
+    }
+
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("desktop configuration path invalid"))?;
@@ -247,15 +261,39 @@ pub fn archive_file_url(base: &str, relative: &str) -> Result<reqwest::Url, Stri
 }
 
 pub fn archive_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
+    // Reuse connection pool/TLS sessions, not credentials. Each request
+    // independently validates and supplies its target URL and bearer.
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .read_timeout(std::time::Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
-        .build()
+        .build()?;
+    let _ = CLIENT.set(built.clone());
+    Ok(CLIENT.get().cloned().unwrap_or(built))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn corrupt_configuration_is_never_overwritten_by_fallback_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let original = b"{ corrupt configuration retaining old content";
+        fs::write(&path, original).unwrap();
+        let mut cfg = read_or_preserve(load_at(&path));
+        assert!(cfg.config_read_only);
+        cfg.sync_paused = true;
+        assert!(save_at(&path, &cfg).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(!read_or_preserve(load_at(&dir.path().join("missing.json"))).config_read_only);
+    }
+
     #[test]
     fn remote_archive_requires_https() {
         for good in [

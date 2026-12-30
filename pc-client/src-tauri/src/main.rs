@@ -31,6 +31,7 @@ struct PcState {
     p2p: Arc<RwLock<Option<Arc<TrustedP2pNode>>>>,
     owner_devices: RwLock<Option<Arc<Mutex<OwnerDeviceState>>>>,
     sync_manager: RwLock<Option<Arc<SyncManager>>>,
+    shared_root_update: Mutex<()>,
 }
 
 #[derive(Serialize)]
@@ -53,6 +54,7 @@ struct PcConfigView {
     relay_url: String,
     autostart_enabled: bool,
     device_id: String,
+    config_read_only: bool,
 }
 
 #[tauri::command]
@@ -65,6 +67,7 @@ async fn get_config(state: tauri::State<'_, Arc<PcState>>) -> Result<PcConfigVie
         relay_url: cfg.relay_url.clone(),
         autostart_enabled: autostart::is_autostart_enabled(),
         device_id: cfg.device_id.clone(),
+        config_read_only: cfg.config_read_only,
     })
 }
 
@@ -169,6 +172,7 @@ async fn set_shared_directory(
     path: String,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<String, String> {
+    let _directory_update = state.shared_root_update.lock().await;
     let sandbox = SharedSandbox::new(&path).map_err(|e| e.to_string())?;
     validate_share_boundary(&sandbox)?;
     let display = sandbox
@@ -198,10 +202,21 @@ async fn set_autostart_enabled(
     enabled: bool,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<bool, String> {
-    autostart::set_autostart(enabled).map_err(|e| e.to_string())?;
     let mut cfg = state.config.write().await;
-    cfg.autostart_enabled = enabled;
-    save_config(&cfg).map_err(|e| e.to_string())?;
+    if cfg.config_read_only {
+        return Err("配置不可读，已禁止更改开机启动".into());
+    }
+    let previous = autostart::is_autostart_enabled();
+    let mut next = cfg.clone();
+    next.autostart_enabled = enabled;
+    autostart::set_autostart(enabled).map_err(|e| e.to_string())?;
+    if let Err(error) = save_config(&next) {
+        if autostart::set_autostart(previous).is_err() {
+            return Err("配置保存失败且开机启动回滚失败，请检查系统设置".into());
+        }
+        return Err(error.to_string());
+    }
+    *cfg = next;
     Ok(enabled)
 }
 
@@ -637,10 +652,10 @@ async fn revoke_trusted_device(
         .await
         .clone()
         .ok_or_else(|| "可信设备注册表尚不可用".to_string())?;
-    let result = owner
-        .lock()
+    let mut guard = owner.lock_owned().await;
+    let result = tokio::task::spawn_blocking(move || guard.revoke(node_id))
         .await
-        .revoke(node_id)
+        .map_err(|_| "设备撤销任务失败".to_string())?
         .map_err(|e| e.to_string())?;
     if result {
         Ok(())
@@ -727,6 +742,18 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+async fn install_sync_manager(state: &PcState, mgr: Arc<SyncManager>) {
+    // The same lock serializes directory selection and watcher installation.
+    // Always read the current sandbox, not the startup snapshot.
+    let _directory_update = state.shared_root_update.lock().await;
+    if let Some(sb) = state.sandbox.read().await.clone() {
+        if let Err(error) = mgr.watch_directory(sb.root()).await {
+            tracing::warn!("directory watcher initialization failed: {error}");
+        }
+    }
+    *state.sync_manager.write().await = Some(mgr);
+}
+
 fn main() {
     let mut initial_cfg = load_config();
     let initial_sandbox = initial_cfg
@@ -744,6 +771,7 @@ fn main() {
         p2p: Arc::new(RwLock::new(None)),
         owner_devices: RwLock::new(None),
         sync_manager: RwLock::new(None),
+        shared_root_update: Mutex::new(()),
     });
 
     let silent_launch = std::env::args().any(|a| a == "--silent");
@@ -763,13 +791,16 @@ fn main() {
             // GUI thread in STA mode for OleInitialize AND keeps iroh actor tasks alive!).
             let app_handle = app.handle().clone();
             let state_init = state.clone();
-            let sb_init = initial_sandbox.clone();
             tauri::async_runtime::spawn(async move {
                 let result = async {
-                    let key = identity::load_or_create_identity()?;
-                    let owner = OwnerDeviceState::open(
-                        identity::identity_directory()?.join("trusted-devices.json"),
-                    )?;
+                    let (key, owner) = tokio::task::spawn_blocking(|| {
+                        let key = identity::load_or_create_identity()?;
+                        let owner = OwnerDeviceState::open(
+                            identity::identity_directory()?.join("trusted-devices.json"),
+                        )?;
+                        Ok::<_, anyhow::Error>((key, owner))
+                    })
+                    .await??;
                     let relay = state_init.config.read().await.relay_url.clone();
                     let node = TrustedP2pNode::bind_desktop_from_bytes(&key, Some(&relay)).await?;
                     Ok::<_, anyhow::Error>((node, owner))
@@ -794,10 +825,7 @@ fn main() {
                             state_init.sandbox.clone(),
                             Some(node.clone()),
                         );
-                        if let Some(sb) = sb_init {
-                            let _ = mgr.watch_directory(sb.root()).await;
-                        }
-                        *state_init.sync_manager.write().await = Some(mgr);
+                        install_sync_manager(&state_init, mgr).await;
                     }
                     Err(err) => {
                         let _ = app_handle.emit(
@@ -816,10 +844,7 @@ fn main() {
                             state_init.sandbox.clone(),
                             None,
                         );
-                        if let Some(sb) = sb_init {
-                            let _ = mgr.watch_directory(sb.root()).await;
-                        }
-                        *state_init.sync_manager.write().await = Some(mgr);
+                        install_sync_manager(&state_init, mgr).await;
                     }
                 }
             });
