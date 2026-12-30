@@ -67,7 +67,7 @@ def verify(executable: pathlib.Path) -> None:
                         time.sleep(.1)
                     else:
                         raise RuntimeError("server did not start")
-                    yield
+                    yield process
                 finally:
                     process.terminate()
                     try:
@@ -75,6 +75,13 @@ def verify(executable: pathlib.Path) -> None:
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
+
+        # Ignore the persistent reserved instance lock; only temporary
+        # random stages are expected to disappear after an interrupted write.
+        def stages():
+            return [p for p in archive.glob(".p2p-stage-*")
+                    if len(p.name.removeprefix(".p2p-stage-")) in (6,12)
+                    and p.name.removeprefix(".p2p-stage-").isalnum()]
 
         role_reader = {"read": True, "upload": False, "delete": False}
         role_writer = {"read": True, "upload": True, "delete": False}
@@ -85,7 +92,7 @@ def verify(executable: pathlib.Path) -> None:
             assert code == 201, code
             return json.loads(body)
 
-        with running():
+        with running() as process:
             assert req("GET", "/api/session")[0] == 401
             assert json.loads(req("GET", "/api/session", master)[1])["admin"]
             print("PASS missing auth denied; bootstrap session is admin")
@@ -136,7 +143,7 @@ def verify(executable: pathlib.Path) -> None:
             assert req("POST", "/api/files/upload?path=private.txt", writer["token"],
                        fixture, add_digest=False)[0] == 400
             assert (archive/"private.txt").read_bytes()==fixture
-            assert not list(archive.glob(".p2p-stage-*"))
+            assert not stages()
             assert req("POST", "/api/files/upload?path=empty.bin", writer["token"], b"")[0] == 200
             assert req("GET", "/api/files/download-verified/empty.bin", reader["token"])[1] == hashlib.sha256(b"").digest()
             assert req("DELETE", "/api/files/empty.bin", master)[0] == 200
@@ -191,17 +198,17 @@ def verify(executable: pathlib.Path) -> None:
                 conn.putheader("X-P2P-SHA256", hashlib.sha256(expected).hexdigest())
                 conn.endheaders()
                 conn.send(b"abc")
-                wait_for(lambda: any(archive.glob(".p2p-stage-*")), "no in-progress stage")
+                wait_for(lambda: bool(stages()), "no in-progress stage")
                 return conn
 
             active = start_partial(writer["token"], "private.txt")
-            stage = next(archive.glob(".p2p-stage-*"))
+            stage = stages()[0]
             assert req("POST", "/api/files/upload?path=other.txt", writer["token"], b"x")[0] == 503
             assert req("DELETE", "/api/files/private.txt", master)[0] == 503
             assert req("GET", "/api/files/download/" + stage.name, reader["token"])[0] == 404
             assert stage.name.encode() not in req("GET", "/api/files", reader["token"])[1]
             active.close()
-            wait_for(lambda: not list(archive.glob(".p2p-stage-*")), "orphan stage after disconnect")
+            wait_for(lambda: not stages(), "orphan stage after disconnect")
             assert (archive / "private.txt").read_bytes() == fixture
             print("PASS conflicting writes rejected, stage hidden, disconnect preserves old file")
 
@@ -211,7 +218,7 @@ def verify(executable: pathlib.Path) -> None:
             active.send(b"def")
             assert active.getresponse().status == 403
             active.close()
-            wait_for(lambda: not list(archive.glob(".p2p-stage-*")), "orphan after revoke")
+            wait_for(lambda: not stages(), "orphan after revoke")
             assert not (archive / "revoked.txt").exists()
             print("PASS revoked in-flight upload cannot commit")
 
@@ -222,7 +229,7 @@ def verify(executable: pathlib.Path) -> None:
             try:
                 assert req("POST", "/api/files/upload?path=private.txt", writer["token"], fixture + b"overflow")[0] == 507
                 assert (archive / "private.txt").read_bytes() == fixture
-                assert not list(archive.glob(".p2p-stage-*"))
+                assert not stages()
                 assert req("POST", "/api/files/upload?path=private.txt", writer["token"], b"replacement")[0] == 200
                 assert (archive / "private.txt").read_bytes() == b"replacement"
             finally:
@@ -285,7 +292,45 @@ def verify(executable: pathlib.Path) -> None:
             assert req("GET", "/api/files", writer["token"])[0] == 200
             print("PASS revoke one device without affecting others")
 
+            # Persisted cleanup configuration is independent of environment.
+            policy={"auto_cleanup_enabled":False,"retention_days":17}
+            assert req("POST","/api/settings/cleanup",master,policy)[0] == 200
+            assert json.loads(req("GET","/api/settings/cleanup",master)[1]) == policy
+            assert req("POST","/api/settings/cleanup",master,{"auto_cleanup_enabled":True,"retention_days":0})[0] == 400
+            assert json.loads(req("GET","/api/settings/cleanup",master)[1]) == policy
+            policy_file=state/"cleanup-policy.json"
+            backup=policy_file.read_bytes()
+            policy_file.unlink()
+            policy_file.mkdir()
+            assert req("POST","/api/settings/cleanup",master,{"auto_cleanup_enabled":True,"retention_days":20})[0] == 500
+            assert json.loads(req("GET","/api/settings/cleanup",master)[1]) == policy
+            policy_file.rmdir()
+            policy_file.write_bytes(backup)
+            print("PASS cleanup policy persisted atomically; invalid or failed update preserves effective settings")
+            # Hold an upload open, verify second root owner cannot enter, then
+            # kill the server rather than gracefully dropping the temporary file.
+            assert req("POST","/api/files/upload?path=crash.txt",writer["token"],b"verified old")[0] == 200
+            unfinished=start_partial(writer["token"],"crash.txt")
+            orphan=stages()[0]
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1",0))
+                other_port=sock.getsockname()[1]
+            duplicate=subprocess.run([str(executable)],cwd=base,
+                env=dict(env,ARCHIVE_LISTEN_ADDR=f"127.0.0.1:{other_port}",ARCHIVE_STATE_DIR=str(base/"other-state")),
+                capture_output=True,timeout=4)
+            assert duplicate.returncode != 0 and b"already active" in duplicate.stderr + duplicate.stdout
+            assert orphan.exists()
+            process.kill()
+            process.wait(timeout=5)
+            unfinished.close()
+            assert orphan.exists(), "crash did not leave a stage"
+            assert (archive/"crash.txt").read_bytes()==b"verified old"
+
         with running():
+            assert not orphan.exists() and not stages()
+            assert (archive/"crash.txt").read_bytes()==b"verified old"
+            assert json.loads(req("GET","/api/settings/cleanup",master)[1]) == policy
+            print("PASS exclusive archive root, abrupt process kill and orphan-stage recovery; cleanup policy survives restart")
             assert req("GET", "/api/files", reader["token"])[0] == 401
             assert req("GET", "/api/files", writer["token"])[0] == 200
             print("PASS revocation and other authorization survive service restart")
