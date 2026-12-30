@@ -165,6 +165,7 @@ document.getElementById("saveServerBtn").addEventListener("click", async () => {
       serverUrl: serverUrlInput.value.trim(),
       authToken: authTokenInput.value.trim(),
     });
+    resetArchiveDevices();
     syncLog.textContent = "服务器配置已保存";
     await refreshServerState();
   } catch (err) {
@@ -320,6 +321,103 @@ document.getElementById("genQrBtn").addEventListener("click", async () => {
     }, 120_000);
   } catch (err) {
     pairStatus.textContent = `生成失败: ${err}`;
+  }
+});
+
+const archiveDeviceStatus = document.getElementById("archiveDeviceStatus");
+const archiveDeviceList = document.getElementById("archiveDeviceList");
+const issuedToken = document.getElementById("archiveIssuedToken");
+const issuedPanel = document.getElementById("archiveIssued");
+let archiveTokenTimer;
+let archiveGeneration = 0;
+function clearIssuedArchiveToken() {
+  clearTimeout(archiveTokenTimer);
+  issuedToken.value = "";
+  issuedToken.type = "password";
+  document.getElementById("revealArchiveBtn").textContent = "显示";
+  issuedPanel.hidden = true;
+}
+function resetArchiveDevices() {
+  archiveGeneration++;
+  clearIssuedArchiveToken();
+  archiveDeviceList.replaceChildren();
+  archiveDeviceStatus.textContent = "配置已更新，请刷新授权列表";
+}
+async function refreshArchiveDevices() {
+  if (!invoke) return;
+  const generation = ++archiveGeneration;
+  archiveDeviceList.replaceChildren();
+  archiveDeviceStatus.textContent = "正在读取设备授权…";
+  try {
+    const devices = await invoke("list_archive_devices");
+    if (generation !== archiveGeneration) return;
+    archiveDeviceStatus.textContent = devices.length ? `已授权 ${devices.length} 台设备` : "暂无设备授权";
+    for (const device of devices) {
+      const row = document.createElement("div");
+      row.className = "row";
+      const label = document.createElement("span");
+      const perms = device.permissions;
+      label.textContent = `${device.label} · ${[perms.read && "读取", perms.upload && "上传", perms.delete && "删除"].filter(Boolean).join(" / ")}`;
+      const revoke = document.createElement("button");
+      revoke.className = "danger";
+      revoke.textContent = "撤销";
+      revoke.addEventListener("click", async () => {
+        if (generation !== archiveGeneration || !window.confirm(`撤销 ${device.label} 的归档权限？`)) return;
+        revoke.disabled = true;
+        try {
+          await invoke("revoke_archive_device", { deviceId: device.id });
+          clearIssuedArchiveToken();
+          await refreshArchiveDevices();
+        } catch (error) {
+          archiveDeviceStatus.textContent = `撤销失败：${error}`;
+        } finally {
+          revoke.disabled = false;
+        }
+      });
+      row.append(label, revoke);
+      archiveDeviceList.append(row);
+    }
+  } catch (error) {
+    if (generation === archiveGeneration) archiveDeviceStatus.textContent = `授权列表不可用：${error}`;
+  }
+}
+document.getElementById("refreshArchiveBtn").addEventListener("click", refreshArchiveDevices);
+document.getElementById("clearArchiveBtn").addEventListener("click", clearIssuedArchiveToken);
+document.getElementById("revealArchiveBtn").addEventListener("click", (event) => {
+  issuedToken.type = issuedToken.type === "password" ? "text" : "password";
+  event.target.textContent = issuedToken.type === "password" ? "显示" : "遮挡";
+  if (issuedToken.type === "text") issuedToken.select();
+});
+document.getElementById("issueArchiveBtn").addEventListener("click", async (event) => {
+  if (!invoke) return;
+  clearIssuedArchiveToken();
+  const label = document.getElementById("archiveDeviceLabel").value.trim();
+  const permissions = {
+    read: document.getElementById("archiveRead").checked,
+    upload: document.getElementById("archiveUpload").checked,
+    delete: document.getElementById("archiveDelete").checked,
+  };
+  if (!label || !Object.values(permissions).some(Boolean)) {
+    archiveDeviceStatus.textContent = "请输入设备名称并选择至少一个权限";
+    return;
+  }
+  if ((permissions.upload || permissions.delete) && !window.confirm("此设备将获得写入或删除权限，确认签发？")) return;
+  event.target.disabled = true;
+  const generation = archiveGeneration;
+  try {
+    const result = await invoke("issue_archive_device", { label, permissions });
+    if (generation !== archiveGeneration) {
+      archiveDeviceStatus.textContent = "配置已变化；如已签发，请刷新对应服务器并撤销未交付凭据";
+      return;
+    }
+    issuedToken.value = result.token;
+    issuedPanel.hidden = false;
+    archiveTokenTimer = setTimeout(clearIssuedArchiveToken, 120_000);
+    await refreshArchiveDevices();
+  } catch (error) {
+    archiveDeviceStatus.textContent = `签发失败：${error}`;
+  } finally {
+    event.target.disabled = false;
   }
 });
 
