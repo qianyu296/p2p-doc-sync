@@ -71,7 +71,7 @@ jobs:
         run: cargo check --locked -p pc-client
 
   mobile-analysis:
-    name: Flutter analysis, resume refresh and real path observation (no APK build)
+    name: Flutter analysis, P2P integrity receipt and routing (no APK build)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

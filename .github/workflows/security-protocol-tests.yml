@@ -28,6 +28,8 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked -p shared-core trusted_p2p::tests::real_self_hosted_relay_only_transfer_and_allowlist -- --ignored --nocapture | tee relay-lab.log
+      - name: Real same-length corrupt QUIC body cannot overwrite previous file
+        run: cargo test --locked -p shared-core trusted_p2p::tests::real_corrupt_peer_cannot_publish_over_existing_destination -- --ignored --nocapture
       - name: Real endpoint restart using changed address and persisted authorization
         run: cargo test --locked -p shared-core trusted_p2p::tests::real_restart_updates_address_preserves_identity_and_permissions -- --ignored --nocapture
       - name: Verify fail-closed relay deployment preflight
