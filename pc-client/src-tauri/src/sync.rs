@@ -1,7 +1,9 @@
 use crate::config::PcConfig;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
-use shared_core::sync_journal::{unix_ms, FileStamp, JournalScope, QueueSummary, SyncJournal};
+use shared_core::sync_journal::{
+    unix_ms, ConflictInfo, FileStamp, JournalScope, QueueSummary, SyncJournal,
+};
 use shared_core::{trusted_p2p::TrustedP2pNode, QuotaStatus, SharedSandbox};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -9,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::{info, warn};
 
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(120);
@@ -22,7 +24,9 @@ pub struct SyncQueueStatus {
     pub retrying: usize,
     pub completed: usize,
     pub conflicts: usize,
+    pub deferred: usize,
     pub conflict_paths: Vec<String>,
+    pub conflict_actions: Vec<ConflictInfo>,
     pub paused: bool,
     pub available: bool,
     pub message: String,
@@ -39,7 +43,9 @@ impl SyncQueueStatus {
             retrying: summary.retrying,
             completed: summary.completed,
             conflicts: summary.conflicts,
+            deferred: summary.deferred,
             conflict_paths: Vec::new(),
+            conflict_actions: Vec::new(),
             paused,
             available,
             message: message.into(),
@@ -60,10 +66,17 @@ pub struct SyncStatusEvent {
     pub quota: Option<QuotaStatus>,
 }
 
+struct DeferAction {
+    path: String,
+    action_id: String,
+    reply: oneshot::Sender<Result<(), String>>,
+}
+
 pub struct SyncManager {
     watcher: RwLock<Option<RecommendedWatcher>>,
     config: Arc<RwLock<PcConfig>>,
     tx: mpsc::Sender<PathBuf>,
+    defer_tx: mpsc::Sender<DeferAction>,
     scan_requested: Arc<AtomicBool>,
     force_scan: Arc<AtomicBool>,
     retry_requested: Arc<AtomicBool>,
@@ -80,6 +93,7 @@ impl SyncManager {
         // A burst of watcher events cannot grow unlimited memory. If the
         // channel fills, periodic reconciliation recovers missed changes.
         let (tx, rx) = mpsc::channel::<PathBuf>(1024);
+        let (defer_tx, defer_rx) = mpsc::channel::<DeferAction>(8);
         let scan_requested = Arc::new(AtomicBool::new(true));
         let force_scan = Arc::new(AtomicBool::new(false));
         let retry_requested = Arc::new(AtomicBool::new(false));
@@ -89,6 +103,7 @@ impl SyncManager {
             config.clone(),
             sandbox,
             rx,
+            defer_rx,
             scan_requested.clone(),
             force_scan.clone(),
             retry_requested.clone(),
@@ -138,6 +153,7 @@ impl SyncManager {
             watcher: RwLock::new(None),
             config,
             tx,
+            defer_tx,
             scan_requested,
             force_scan,
             retry_requested,
@@ -174,6 +190,24 @@ impl SyncManager {
     pub fn retry_pending(&self) {
         self.retry_requested.store(true, Ordering::Release);
     }
+    pub async fn keep_remote(&self, path: String, action_id: String) -> Result<(), String> {
+        if path.len() > 4096 || !shared_core::integrity::is_valid_sha256(&action_id) {
+            return Err("无效冲突任务".into());
+        }
+        let (reply, rx) = oneshot::channel();
+        self.defer_tx
+            .try_send(DeferAction {
+                path,
+                action_id,
+                reply,
+            })
+            .map_err(|_| "同步任务繁忙，请稍后重试".to_string())?;
+        tokio::time::timeout(Duration::from_secs(30), rx)
+            .await
+            .map_err(|_| "等待处理超时，请刷新状态后重试".to_string())?
+            .map_err(|_| "同步任务暂不可用".to_string())?
+    }
+
     pub async fn queue_status(&self) -> SyncQueueStatus {
         self.status.read().await.clone()
     }
@@ -205,6 +239,7 @@ async fn set_queue_status(
     );
     if let Some(journal) = journal {
         view.conflict_paths = journal.conflict_paths(5);
+        view.conflict_actions = journal.conflicts(5);
     }
     *status.write().await = view;
 }
@@ -251,7 +286,10 @@ async fn reconcile_current(
         };
         let stamp = FileStamp::from_metadata(&file.metadata()?)?;
         if verify_confirmed && !force {
-            if let Some(confirmed) = journal.confirmed_digest(&relative, stamp) {
+            if let Some(confirmed) = journal
+                .confirmed_digest(&relative, stamp)
+                .or_else(|| journal.deferred_digest(&relative, stamp))
+            {
                 let mut opened = tokio::fs::File::from_std(file);
                 match shared_core::integrity::hash_open_file_and_rewind(&mut opened).await {
                     Ok((_, digest)) if digest == confirmed => {}
@@ -274,6 +312,7 @@ async fn run_sync_worker(
     config: Arc<RwLock<PcConfig>>,
     sandbox: Arc<RwLock<Option<SharedSandbox>>>,
     mut rx: mpsc::Receiver<PathBuf>,
+    mut defer_rx: mpsc::Receiver<DeferAction>,
     scan_requested: Arc<AtomicBool>,
     force_scan: Arc<AtomicBool>,
     retry_requested: Arc<AtomicBool>,
@@ -427,6 +466,62 @@ async fn run_sync_worker(
             set_queue_status(&status, Some(j), paused, false, "同步任务无法安全落盘").await;
             tokio::time::sleep(Duration::from_secs(3)).await;
             continue;
+        }
+        while let Ok(action) = defer_rx.try_recv() {
+            if action.reply.is_closed() {
+                continue;
+            }
+            let result = async {
+                let stamp = j
+                    .conflict_stamp(&action.path, &action.action_id)
+                    .ok_or_else(|| "冲突任务已变化，请刷新列表".to_string())?;
+                let file = sb
+                    .open_read(&action.path)
+                    .map_err(|_| "源文件不可访问".to_string())?;
+                let initial = FileStamp::from_metadata(
+                    &file.metadata().map_err(|_| "源文件不可访问".to_string())?,
+                )
+                .map_err(|_| "源文件不可访问".to_string())?;
+                if initial != stamp {
+                    return Err("源文件已变化，请刷新列表".into());
+                }
+                let mut opened = tokio::fs::File::from_std(file);
+                let (_, digest) = shared_core::integrity::hash_open_file_and_rewind(&mut opened)
+                    .await
+                    .map_err(|_| "无法计算本地版本摘要".to_string())?;
+                let current = sb
+                    .open_read(&action.path)
+                    .ok()
+                    .and_then(|f| f.metadata().ok())
+                    .and_then(|m| FileStamp::from_metadata(&m).ok());
+                if current != Some(stamp) || action.reply.is_closed() {
+                    return Err("源文件或操作已变化，请刷新列表".into());
+                }
+                let latest = config.read().await;
+                if latest.shared_dir.as_deref() != Some(root) || latest.server_url != cfg.server_url
+                {
+                    return Err("同步范围已变化，请刷新列表".into());
+                }
+                if !j
+                    .defer_conflict(&action.path, &action.action_id, digest)
+                    .map_err(|_| "冲突处理结果无法安全保存".to_string())?
+                {
+                    return Err("冲突任务已变化，请刷新列表".into());
+                }
+                Ok(())
+            }
+            .await;
+            if result.is_ok() {
+                set_queue_status(
+                    &status,
+                    Some(j),
+                    paused,
+                    true,
+                    "已保留远端，本地文件原样保留",
+                )
+                .await;
+            }
+            let _ = action.reply.send(result);
         }
         if retry_requested.swap(false, Ordering::AcqRel) && j.retry_pending_now(now).is_err() {
             set_queue_status(&status, Some(j), paused, false, "重试任务保存失败").await;
