@@ -242,10 +242,18 @@ class PreviewPage extends StatelessWidget {
     }
 
     if (_isMarkdown) {
-      return _BoundedTextPreview(file: file, expectedSize: document.sizeBytes);
+      return _BoundedTextPreview(
+        file: file,
+        expectedSize: document.sizeBytes,
+        canAct: canAct,
+      );
     }
     if (_isText) {
-      return SegmentedTextPreview(file: file, expectedSize: document.sizeBytes);
+      return SegmentedTextPreview(
+        file: file,
+        expectedSize: document.sizeBytes,
+        canAct: canAct,
+      );
     }
 
     // Office docs (.docx/.xlsx/.pptx), PDFs, and other binaries open via local apps.
@@ -277,6 +285,7 @@ class PreviewPage extends StatelessWidget {
               icon: const Icon(Icons.open_in_new),
               label: const Text('调用本地应用打开'),
               onPressed: () async {
+                if (!_allowed) return;
                 final res = await OpenFilex.open(localPath);
                 if (context.mounted && res.type != ResultType.done) {
                   ScaffoldMessenger.of(context).showSnackBar(
@@ -295,7 +304,12 @@ class PreviewPage extends StatelessWidget {
 class _BoundedTextPreview extends StatefulWidget {
   final File file;
   final int expectedSize;
-  const _BoundedTextPreview({required this.file, required this.expectedSize});
+  final bool Function()? canAct;
+  const _BoundedTextPreview({
+    required this.file,
+    required this.expectedSize,
+    this.canAct,
+  });
   @override
   State<_BoundedTextPreview> createState() => _BoundedTextPreviewState();
 }
@@ -333,6 +347,7 @@ class _BoundedTextPreviewState extends State<_BoundedTextPreview> {
             file: widget.file,
             expectedSize: widget.expectedSize,
             markdownAsText: true,
+            canAct: widget.canAct,
           );
         final message =
             error is FormatException
@@ -350,6 +365,7 @@ class _BoundedTextPreviewState extends State<_BoundedTextPreview> {
                   icon: const Icon(Icons.open_in_new),
                   label: const Text('用本地应用打开'),
                   onPressed: () async {
+                    if (widget.canAct?.call() == false) return;
                     await OpenFilex.open(widget.file.path);
                   },
                 ),

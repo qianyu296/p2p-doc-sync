@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -32,6 +31,10 @@ import 'archive_upload_service.dart';
 import 'archive_upload_queue.dart';
 import 'archive_upload_page.dart';
 import 'inbound_documents.dart';
+import 'trusted_peer_store.dart';
+import 'peer_source_scope.dart';
+import 'trusted_peer_widgets.dart';
+import 'pc_access_transport.dart';
 
 void main() {
   runApp(const P2pDocSyncApp());
@@ -42,6 +45,7 @@ void main() {
 // the client in a support snapshot.
 String formatMobileDiagnostic({
   required bool loaded, required bool coreReady, required bool paired,
+  bool hasSavedPeers=false,bool peerReadFailed=false,
   required bool pcRead, required bool pcLoading, required bool pcFailed,
   required bool archiveConfigured, required bool archiveVerified,
   required bool archiveLoading, required bool archiveFailed,
@@ -63,7 +67,7 @@ String formatMobileDiagnostic({
   return [
     'Doc Sync 连接诊断 v1 · Android',
     '安全组件：${coreReady ? '已就绪' : '未就绪'}',
-    '电脑授权：${!loaded ? '未读取' : paired ? '已保存可信配对（只读）' : '尚未配对'}',
+    '电脑授权：${!loaded ? '未读取' : peerReadFailed ? '配对记录未确认' : paired ? '已保存可信配对（只读）' : hasSavedPeers ? '已保存可信设备，未选择或凭据不可用' : '尚未配对'}',
     '电脑文件：${!paired ? '未验证' : pcLoading ? '正在读取' : pcRead ? '最近读取成功' : pcFailed ? '最近读取失败' : '未验证'}',
     '存档授权：$archive',
     '历史读取：${archiveVerified && historyRead ? '已授权' : '未确认'}',
@@ -176,7 +180,10 @@ class HomePage extends StatefulWidget {
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode>? onThemeChanged;
   final AndroidUpdateService? updateService;
-  const HomePage({super.key, this.themeMode = ThemeMode.system, this.onThemeChanged, this.updateService});
+  final TrustedPeerPersistence? peerPersistence;
+  final PcAccessTransport? pcTransport;
+  const HomePage({super.key, this.themeMode = ThemeMode.system, this.onThemeChanged, this.updateService,
+    this.peerPersistence,this.pcTransport});
   @override
   State<HomePage> createState() => _HomePageState();
 }
@@ -185,7 +192,8 @@ class _ActiveDownload {
   final String title;
   final String route;
   final DownloadProgress? progress;
-  const _ActiveDownload(this.title,this.route,this.progress);
+  final String sourceLabel;
+  const _ActiveDownload(this.title,this.route,this.progress,this.sourceLabel);
 }
 
 class TransferRecoveryNotice extends StatelessWidget {
@@ -214,6 +222,11 @@ class TransferRecoveryNotice extends StatelessWidget {
   }
 }
 
+class _PcBrowsePreferences {
+  final String folder,query;
+  final FileBrowseOptions options;
+  const _PcBrowsePreferences(this.folder,this.query,this.options);
+}
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   int _tabIndex = 0;
   int _fileSource = 0; // 0: paired computer; 1: archive
@@ -258,25 +271,29 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   ArchiveApiClient? _verifiedArchive;
   List<FileEntry> _cloudFiles = const [];
   List<PeerStatus> _onlinePeers = const [];
-  PeerStatus? get _onlinePc => selectOnlinePeer(_onlinePeers, _pairedPc);
-  final Set<String> _activeDownloads = {};
-  final Map<String,_ActiveDownload> _transferViews={};
+  final Set<Object> _activeDownloads = {};
+  final Map<Object,_ActiveDownload> _transferViews={};
   String? _lastTransferError;
   String? _lastFailedTitle;
   int? _lastFailedSource;
+  SelectedPeerSnapshot? _lastFailedPeer;
   final _history = TransferHistoryStore();
-  final Map<String,DownloadJob> _downloadJobs = {};
-  final Map<String,TransferHistoryTicket> _historyTickets = {};
+  final Map<Object,DownloadJob> _downloadJobs = {};
+  final Map<Object,TransferHistoryTicket> _historyTickets = {};
   bool _historyWarning=false;
   Future<void> _loadTransferHistory() async {
     try { await _history.load(); if(mounted && _historyWarning) setState(()=>_historyWarning=false); }
     catch (_) { if(mounted) setState(()=>_historyWarning=true); }
   }
-  CancellableP2pTransfer? get _cancellableP2p =>
-    RustBridge.supportsDownloadCancellation() ? RustBridge.p2pDownloadCancellable : null;
   bool _autoCleanup = false;
 
-  LanQrPayload? _pairedPc;
+  late final TrustedPeerStore _peerStore;
+  late final PeerSourceCache<_PcBrowsePreferences> _peerBrowse;
+  late final PeerTransferRegistry<DownloadJob> _peerTransfers;
+  late final PcAccessTransport _pcTransport;
+  SelectedPeerSnapshot? get _selectedPc => _peerStore.selected;
+  bool _peerCurrent(SelectedPeerSnapshot? snapshot) => mounted && snapshot!=null && _peerStore.isCurrent(snapshot);
+  String? _peerStoreError;
   LanQrPayload? _pendingPair;
   String? _pendingRequestId;
   String? _pendingFingerprint;
@@ -285,6 +302,61 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool _autoClaiming = false;
   List<FileEntry> _lanFiles = const [];
   String? _pcListPath;
+
+  void _rememberPcBrowse() {
+    final snapshot=_selectedPc;
+    if(snapshot!=null) _peerBrowse.write(snapshot,_PcBrowsePreferences(_folders[0],_searchBySource[0],_fileBrowseOptions[0]));
+  }
+
+  void _peerStoreChanged() {
+    if(!mounted) return;
+    final snapshot=_selectedPc;
+    final browse=snapshot==null?null:_peerBrowse.read(snapshot);
+    // Every store mutation invalidates selected-generation work immediately.
+    // Only restore this PC's own view preferences, never old actionable rows.
+    setState(() {
+      _lanGeneration++;
+      _invalidateGallery(0);
+      _loadingLan=false;
+      _lanFiles=const [];
+      _pcListPath=null;
+      _lanError=null;
+      _folders[0]=browse?.folder??'';
+      _searchBySource[0]=browse?.query??'';
+      _fileBrowseOptions[0]=browse?.options??const FileBrowseOptions();
+      if(_fileSource==0) _searchController.text=_searchBySource[0];
+      if(_lastFailedSource==0) {
+        _lastTransferError=null;_lastFailedTitle=null;_lastFailedSource=null;_lastFailedPeer=null;
+      }
+    });
+  }
+
+  bool _pendingOn(String? id) => id!=null && _peerTransfers.pendingFor(id)>0;
+  bool _peerMutationBlocked(String? target) => _pendingOn(_peerStore.directory.activeNodeId)||_pendingOn(target);
+  void _tellPendingTransfer() => _showSnack('请先在「传输」中取消或等待该电脑的任务安全停止。');
+
+  Future<void> _loadTrustedPeers() async {
+    try {
+      await _peerStore.load();
+      if(mounted) setState(()=>_peerStoreError=null);
+    } catch (_) {
+      if(mounted) setState(()=>_peerStoreError='电脑配对记录未能确认，原记录未删除，请重新读取。');
+    }
+  }
+
+  Future<void> _selectTrustedPc(String id) async {
+    if(_claimingPair||_peerStore.busy||id==_peerStore.directory.activeNodeId) return;
+    _rememberPcBrowse();
+    try {
+      await _peerStore.select(id);
+      if(!mounted)return;
+      setState(()=>_peerStoreError=null);
+      if(_selectedPc!=null) await _refreshLanFiles();
+    } catch (_) {
+      if(mounted) setState(()=>_peerStoreError='电脑选择未能确认，请重新读取。');
+      _showSnack('电脑选择未能确认，未访问其他电脑。');
+    }
+  }
 
   final _inboundDocuments = AndroidInboundDocuments();
   int _inboundCount = 0;
@@ -331,6 +403,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _peerStore=TrustedPeerStore(storage:widget.peerPersistence);
+    _peerBrowse=PeerSourceCache(_peerStore);
+    _peerTransfers=PeerTransferRegistry(_peerStore);
+    _pcTransport=widget.pcTransport??RustPcAccessTransport(()=>_rustVersion!=null);
+    _peerStore.addListener(_peerStoreChanged);
     if (Platform.isAndroid) {
       _inboundDocuments.setOnChanged(() => unawaited(_refreshInbound()));
       unawaited(_refreshInbound());
@@ -495,7 +572,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (!mounted || _resumingNetwork || _savingArchiveSettings) return;
     _resumingNetwork = true;
     try {
-      if (_pairedPc != null && _rustVersion != null) {
+      if (_selectedPc != null && _rustVersion != null) {
         try {
           await RustBridge.notifyNetworkChanged();
         } catch (_) {
@@ -504,7 +581,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       }
       if (!mounted) return;
       if (_configuredArchive != null) await _refreshCloud();
-      if (mounted && _tabIndex == 0 && _fileSource == 0 && _pairedPc != null) {
+      if (mounted && _tabIndex == 0 && _fileSource == 0 && _selectedPc != null) {
         await _refreshLanFiles();
       }
     } finally {
@@ -554,7 +631,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _relaySaved = prefs.getString('private_relay_url') ?? '';
     _relayController.text = _relaySaved;
     final savedUrl = prefs.getString('server_url');
-    final savedPair = prefs.getString('paired_pc');
 
     if (savedUrl != null && savedUrl.isNotEmpty) {
       try {
@@ -583,39 +659,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _cloudError = '安全存储中的存档凭据不可用，请重新配置';
       _tokenController.clear();
     }
-    if (savedPair != null && savedPair.isNotEmpty) {
-      try {
-        final metadata = jsonDecode(savedPair) as Map<String, dynamic>;
-        final pair = LanQrPayload.fromJson(metadata);
-        if (pair.version != 2) {
-          // v1 carried a long-lived shared token. Do not preserve it as a
-          // trusted-device credential. The owner must explicitly pair again.
-          await prefs.remove('paired_pc');
-          await SecureCredentials.deletePeerToken(pair.irohNodeId);
-          throw const FormatException('旧版配对已失效，请重新扫码');
-        }
-        final token = await SecureCredentials.readPeerToken(pair.irohNodeId);
-        if (token == null || !isValidAccessToken(token)) {
-          await prefs.remove('paired_pc');
-        } else {
-          // Store only non-secret metadata in preferences.
-          await prefs.setString(
-            'paired_pc',
-            jsonEncode({...pair.toJson(), 'token': ''}),
-          );
-          _fileSource = 0;
-          _pairedPc = LanQrPayload.fromJson({...metadata, 'token': token});
-        }
-      } catch (_) {
-        _pairedPc = null;
-        _lanError = '受保护配对信息不可用，请重新配对';
-      }
-    }
+    await _loadTrustedPeers();
 
     if (!mounted) return;
     setState(() => _archiveLoaded = true);
     if (_configuredArchive != null) unawaited(_refreshCloud());
-    if (_pairedPc != null) await _refreshLanFiles();
+    if (_selectedPc != null) await _refreshLanFiles();
   }
 
   void _archiveDraftChanged({required bool urlChanged}) {
@@ -634,7 +683,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _quota = null;
       _loadingCloud = false;
       _cloudError = '配置尚未保存，请保存并连接';
-      if (_lastFailedSource == 1) { _lastTransferError = null; _lastFailedSource = null; _lastFailedTitle = null; }
+      if (_lastFailedSource == 1) { _lastTransferError = null; _lastFailedSource = null; _lastFailedTitle = null; _lastFailedPeer=null; }
     });
   }
 
@@ -907,10 +956,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  DownloadJob? _startTrackedDownload(String key, String title, {GalleryScope? scope}) {
+  DownloadJob? _startTrackedDownload(Object key,String title,{GalleryScope? scope,SelectedPeerSnapshot? pc}) {
     if(_activeDownloads.contains(key))return null;
     if(_activeDownloads.length>=4){
       _showSnack('最多同时下载四个文件，请等待现有任务完成');
+      return null;
+    }
+    if(pc!=null && (!_peerCurrent(pc)||_claimingPair||
+      (_pendingPair!=null && canonicalPeerNodeId(_pendingPair!.irohNodeId)==pc.nodeId))) {
+      _showSnack('该电脑授权正在变化，请先完成配对再操作。');
       return null;
     }
     late final DownloadJob job;
@@ -918,25 +972,30 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if(mounted && identical(_downloadJobs[key],job)) setState((){});
       scope?.jobChanged();
     });
+    if(pc!=null) {
+      if(key is! PeerTransferKey || _peerTransfers.begin(pc,key.relativePath,job)!=key) return null;
+    }
+    final sourceLabel=pc?.metadata.displayName??'服务器存档';
     setState((){
       _activeDownloads.add(key);
       _downloadJobs[key]=job;
       _historyTickets[key]=_history.begin();
-      _transferViews[key]=_ActiveDownload(title,'正在连接',null);
-      _lastTransferError=null;
-      _lastFailedSource=null;_lastFailedTitle=null;
+      _transferViews[key]=_ActiveDownload(title,'正在连接',null,sourceLabel);
+      _lastTransferError=null;_lastFailedSource=null;_lastFailedTitle=null;_lastFailedPeer=null;
     });
     scope?.attachJob(job);
     return job;
   }
 
-  void _trackDownload(String key,DownloadJob job,String title,String route,[DownloadProgress? progress]){
+  void _trackDownload(Object key,DownloadJob job,String title,String route,[DownloadProgress? progress]){
     if(!mounted||!identical(_downloadJobs[key],job)||job.cancelRequested)return;
-    setState(()=>_transferViews[key]=_ActiveDownload(title,route,progress));
+    final source=_transferViews[key]!.sourceLabel;
+    setState(()=>_transferViews[key]=_ActiveDownload(title,route,progress,source));
   }
 
-  void _finishTrackedDownload(String key,DownloadJob job) {
+  void _finishTrackedDownload(Object key,DownloadJob job) {
     if(!identical(_downloadJobs[key],job))return;
+    if(key is PeerTransferKey && !_peerTransfers.finish(key,job))return;
     _activeDownloads.remove(key);
     _downloadJobs.remove(key);
     _historyTickets.remove(key);
@@ -945,34 +1004,32 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if(mounted)setState((){});
   }
 
-  void _recordDownloadError(Object error, FileEntry file, {required int source}) {
+  void _recordDownloadError(Object error,FileEntry file,{required int source,SelectedPeerSnapshot? pc}) {
     if(error is TransferCancelled) {
-      // Explicit cancellation is a terminal outcome, never a failure/retry.
       _showSnack(error.toString());
       return;
     }
-    final message = safeDownloadError(error);
+    // A late PC-A response cannot create a retry scoped to PC-B (including
+    // A -> B -> A with an older selection generation).
+    if(source==0 && !_peerCurrent(pc)) return;
+    final message=safeDownloadError(error);
     if(mounted)setState(() {
-      _lastTransferError = message;
-      _lastFailedTitle = file.fileName;
-      _lastFailedSource = source;
+      _lastTransferError=message;_lastFailedTitle=file.fileName;_lastFailedSource=source;_lastFailedPeer=pc;
     });
     _showSnack(message);
   }
 
   void _returnToRetryFile() {
-    final source = _lastFailedSource;
-    final title = _lastFailedTitle;
-    if (source == null || title == null) return;
+    final source=_lastFailedSource,title=_lastFailedTitle;
+    if(source==null||title==null||(source==0&&!_peerCurrent(_lastFailedPeer)))return;
     setState(() {
-      _tabIndex = 0;
+      _tabIndex=0;
       _changeFileSource(source);
-      _searchController.text = title;
-      _searchBySource[source] = title;
-      _fileBrowseOptions[source] = _fileBrowseOptions[source].withFilter(FileTypeFilter.all);
+      _searchController.text=title;
+      _searchBySource[source]=title;
+      _fileBrowseOptions[source]=_fileBrowseOptions[source].withFilter(FileTypeFilter.all);
     });
-    // Refresh under the *current* authorization and ask the user to select
-    // the file again. Never retry a stale saved path/token automatically.
+    if(source==0)_rememberPcBrowse();
     unawaited(_refreshSelectedFiles());
   }
 
@@ -983,7 +1040,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     return '${(bytes/(1024*1024*1024)).toStringAsFixed(2)} GiB';
   }
 
-  void _completeTrackedDownload(String key,DownloadJob job,String title,DownloadReceipt receipt) {
+  void _completeTrackedDownload(Object key,DownloadJob job,String title,DownloadReceipt receipt) {
     if (!identical(_downloadJobs[key],job)) return;
     final ticket=_historyTickets[key];
     final elapsed=receipt.attemptElapsedMs;
@@ -1010,7 +1067,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (_transferViews.isEmpty)
           _infoCard(Icons.swap_vert, '没有正在传输的文件', '打开文件时可以在这里查看实际下载进度。'),
         for (final entry in _transferViews.entries)
-          ActiveTransferCard(title:entry.value.title,route:entry.value.route,
+          ActiveTransferCard(title:entry.value.title,route:'${entry.value.sourceLabel} · ${entry.value.route}',
             progress:entry.value.progress,job:_downloadJobs[entry.key]!),
         if (_lastTransferError != null)
           TransferRecoveryNotice(
@@ -1031,12 +1088,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _openImageGallery(FileEntry selected, int source) async {
-    final pc = _pairedPc;
+  Future<void> _openImageGallery(FileEntry selected,int source,{SelectedPeerSnapshot? pc}) async {
+    if(source==0&&!_peerCurrent(pc)) return;
     final archive = _verifiedArchive;
     final epoch = _galleryEpochs[source].value;
     bool current() => mounted && _galleryEpochs[source].value == epoch &&
-      (source == 0 ? pc != null && identical(pc, _pairedPc) :
+      (source == 0 ? _peerCurrent(pc) :
         archive != null && identical(archive, _configuredArchive) &&
         identical(archive, _verifiedArchive) && _archiveSession?.mobileAllowed == true);
     final scope = GalleryScope(current, _galleryEpochs[source]);
@@ -1051,10 +1108,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<GalleryDocument> _loadGalleryImage(FileEntry file, int source,
-      LanQrPayload? pc, ArchiveApiClient? archive, GalleryScope scope) async {
+      SelectedPeerSnapshot? pc, ArchiveApiClient? archive, GalleryScope scope) async {
     scope.requireActive();
-    final key = '${source == 0 ? 'lan' : 'cloud'}:${file.relativePath}';
-    final job=_startTrackedDownload(key,file.fileName,scope:scope);
+    final Object key=source==0?PeerTransferKey.fromSnapshot(pc!,file.relativePath):'cloud:${file.relativePath}';
+    final job=_startTrackedDownload(key,file.fileName,scope:scope,pc:pc);
     if(job==null) throw StateError('download busy');
     File? destination;
     var keep = false;
@@ -1069,11 +1126,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       scope.requireActive();
       final receipt=await downloadWithFallback(routes:routes,file:file,
         destPath:destination.path,archive:source==1?archive:null,
-        p2pTransfer:RustBridge.p2pDownloadFile,p2pProgressTransfer:RustBridge.p2pDownloadFile,
-        job:job,cancellableP2pTransfer:_cancellableP2p,isCurrent:()=>scope.active,
-        onAttempt:(r){if(scope.active) _trackDownload(key,job,file.fileName,_routeLabel(r));},
-        onProgress:(r,p){if(scope.active) _trackDownload(key,job,file.fileName,_routeLabel(r),p);});
+        p2pTransfer:_pcTransport.transfer,p2pProgressTransfer:_pcTransport.progressTransfer,
+        job:job,cancellableP2pTransfer:_pcTransport.cancellableTransfer,isCurrent:()=>scope.active,
+        onAttempt:(r)=>_trackDownload(key,job,file.fileName,_routeLabel(r)),
+        onProgress:(r,p)=>_trackDownload(key,job,file.fileName,_routeLabel(r),p));
       scope.requireActive();
+      if(key is PeerTransferKey&&!_peerTransfers.mayPresent(pc!,key,job))throw const GalleryScopeExpired();
       final document = VerifiedDocument.fromDownload(destination.path, receipt);
       _completeTrackedDownload(key, job, file.fileName, receipt);
       keep = true;
@@ -1081,12 +1139,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     } on PublishedTransferFailure {
       keep=true;
       rethrow;
+    } on TransferCancelled catch(error) {
+      if(!scope.active)_showSnack(error.toString());
+      rethrow;
     } finally {
-      _finishTrackedDownload(key,job);
-      if (!keep && destination != null) {
-        try { await destination.parent.delete(recursive: true); }
-        on FileSystemException { if(job.cancelRequested) throw const TransferCancelled(cleanupFailed:true); }
-      }
+      try {
+        if (!keep && destination != null) {
+          try { await destination.parent.delete(recursive: true); }
+          on FileSystemException { if(job.cancelRequested) throw const TransferCancelled(cleanupFailed:true); }
+        }
+      } finally {_finishTrackedDownload(key,job);}
     }
   }
 
@@ -1104,17 +1166,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     var preserveUnconfirmedPublication=false;
     try {
       final api = _api;
-      final paired = _pairedPc;
       job.checkpoint();
-      final peerHints = _pairedPc != null && _rustVersion != null
-          ? await _freshPeerHints()
-          : const <PeerStatus>[];
-      job.checkpoint();
-      final routes = planDownloadRoutes(
-        rustAvailable: _rustVersion != null,
-        paired: paired,
-        onlinePeers: peerHints,
-      );
+      // Archive-list entries are the archive object, never a coincident path
+      // on whichever trusted PC happens to be selected.
+      const routes=[DownloadCandidate('ServerArchive')];
       destination = await createPreviewDestination(
         await getTemporaryDirectory(),
         file.fileName,
@@ -1127,13 +1182,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         archive: api,
         p2pTransfer: RustBridge.p2pDownloadFile,
         p2pProgressTransfer: RustBridge.p2pDownloadFile,
-        job:job,cancellableP2pTransfer:_cancellableP2p,
-        isCurrent:()=>mounted && identical(_verifiedArchive,api) && identical(_pairedPc,paired),
+        job:job,
+        isCurrent:()=>mounted && identical(_verifiedArchive,api),
         onAttempt: (route) => _trackDownload(key,job,file.fileName,_routeLabel(route)),
         onProgress: (route,p) => _trackDownload(key,job,file.fileName,_routeLabel(route),p),
       );
 
-      if (!mounted || !identical(_verifiedArchive,api) || !identical(_pairedPc,paired)) return;
+      if (!mounted || !identical(_verifiedArchive,api)) return;
       final document = VerifiedDocument.fromDownload(destPath, usedRoute);
       _completeTrackedDownload(key, job, file.fileName, usedRoute);
       if (action == DocumentAction.preview) {
@@ -1185,7 +1240,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _scanAndPairLan() async {
-    if (_claimingPair) { _showSnack('正在领取授权，请稍候'); return; }
+    if (_claimingPair||_peerStore.busy) { _showSnack('正在处理电脑授权，请稍候'); return; }
+    if(_peerMutationBlocked(null)){_tellPendingTransfer();return;}
+    if(!_peerStore.ready){_showSnack('请先重新读取电脑配对记录。');return;}
     if (_rustVersion == null) {
       _showSnack('受保护设备身份不可用，不能进行配对');
       return;
@@ -1201,6 +1258,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (raw == null || raw.isEmpty || !mounted) return;
     try {
       final payload = RustBridge.parseQr(raw);
+      final identity=TrustedPeerMetadata.fromApprovedPayload(payload);
+      if(payload.token.isNotEmpty&&identity.displayName.contains(payload.token)) {
+        throw const FormatException('电脑名称不能包含邀请凭据');
+      }
+      if(_peerMutationBlocked(identity.nodeId)){_tellPendingTransfer();return;}
+      if(_peerStore.directory.pendingForgets.containsKey(identity.nodeId)) {
+        _showSnack('请先完成这台电脑的本地凭据清理。');return;
+      }
+      if(!_peerStore.directory.peers.containsKey(identity.nodeId)&&
+        _peerStore.directory.peers.length+_peerStore.directory.pendingForgets.length>=maxTrustedPeers) {
+        _showSnack('可信电脑数量已达上限，请先解除不再使用的电脑。');return;
+      }
       if (payload.version != 2 ||
           !isValidAccessToken(payload.token) ||
           payload.irohNodeId.isEmpty ||
@@ -1210,8 +1279,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       // The QR token is an invite, not a credential. The server URL/Token are
       // independent and must never be overwritten by a QR scan.
       final response = await RustBridge.requestDevicePairing(
-        nodeId: payload.irohNodeId,
-        lanAddrs: payload.lanAddrs,
+        nodeId: identity.nodeId,
+        lanAddrs: identity.lanAddrs,
         invite: payload.token,
         label: 'Android 手机',
       );
@@ -1224,10 +1293,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       }
       setState(() {
         _tabIndex = 2;
-        _pendingPair = LanQrPayload.fromJson({
-          ...payload.toJson(),
-          'token': '',
-        });
+        _pendingPair = LanQrPayload(version:2,deviceName:identity.displayName,
+          irohNodeId:identity.nodeId,lanAddrs:identity.lanAddrs,token:'');
         _pendingRequestId = requestId;
         _pendingFingerprint = fingerprint;
         _autoClaiming = true;
@@ -1250,8 +1317,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final request = _pendingRequestId;
     final fingerprint = _pendingFingerprint;
     if (pending == null || request == null) return PairClaimOutcome.granted;
-    if (_claimingPair) return PairClaimOutcome.busy;
-    if (!mounted) return PairClaimOutcome.error;
+    if (_claimingPair||_peerStore.busy) return PairClaimOutcome.busy;
+    if (!mounted||!_peerStore.ready) return PairClaimOutcome.error;
+    if(_peerMutationBlocked(pending.irohNodeId)) {
+      if(!automatic)_tellPendingTransfer();
+      return PairClaimOutcome.busy;
+    }
     setState(() => _claimingPair = true);
     try {
       final response = await RustBridge.claimDevicePairing(
@@ -1269,48 +1340,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           response['device_node_id'] != fingerprint || fingerprint != _localNodeId) {
         throw const FormatException('授权响应不匹配');
       }
-      final previous = _pairedPc;
-      final prefs = await SharedPreferences.getInstance();
-      await SecureCredentials.writePeerToken(pending.irohNodeId, token);
-      if (!await prefs.setString(
-        'paired_pc',
-        jsonEncode({...pending.toJson(), 'token': ''}),
-      )) {
-        // Preserve an older valid same-PC credential if replacing metadata
-        // fails, instead of silently wiping the existing pairing.
-        if (previous != null && previous.irohNodeId == pending.irohNodeId) {
-          await SecureCredentials.writePeerToken(previous.irohNodeId, previous.token);
-        } else {
-          await SecureCredentials.deletePeerToken(pending.irohNodeId);
-        }
-        throw const FormatException('配对元数据保存失败，请在电脑端撤销旧申请后重试');
-      }
+      if(_peerMutationBlocked(pending.irohNodeId)) return PairClaimOutcome.busy;
+      _rememberPcBrowse();
+      await _peerStore.saveApprovedPair(pending,token);
       _pairPoller.stop();
       if (!mounted) return PairClaimOutcome.granted;
       setState(() {
-        _lanGeneration++;
-        _invalidateGallery(0);
-        _loadingLan = false;
-        _pairedPc = LanQrPayload.fromJson({...pending.toJson(), 'token': token});
-        _pendingPair = null;
-        _pendingRequestId = null;
-        _pendingFingerprint = null;
-        _autoClaiming = false;
-        _pcListPath = null;
-        _lanFiles = const [];
-        _folders[0] = '';
-        _tabIndex = 0;
+        _pendingPair=null;_pendingRequestId=null;_pendingFingerprint=null;_autoClaiming=false;
+        _peerStoreError=null;
+        _tabIndex=0;
         _changeFileSource(0);
-        _searchBySource[0] = '';
-        _searchController.clear();
       });
-      if (previous != null && previous.irohNodeId != pending.irohNodeId) {
-        try { await SecureCredentials.deletePeerToken(previous.irohNodeId); } catch (_) {}
-      }
       _showSnack('配对成功，可以浏览及下载电脑文件，无需存档授权');
       await _refreshLanFiles();
       return PairClaimOutcome.granted;
     } catch (_) {
+      if(mounted&&!_peerStore.ready)setState(()=>_peerStoreError='电脑授权保存未确认，请重新读取电脑列表。');
       if (!automatic) _showSnack('领取授权未确认，请在电脑核对批准状态后重试。');
       return PairClaimOutcome.error;
     } finally {
@@ -1329,45 +1374,43 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     });
   }
 
-  Future<void> _forgetPairing() async {
-    if (_claimingPair || _pendingPair != null) {
-      _showSnack('请先完成或取消正在领取的配对申请。');
-      return;
+  Future<void> _forgetPairing(TrustedPeerMetadata target) async {
+    if(_claimingPair||_pendingPair!=null||_peerStore.busy) {
+      _showSnack('请先完成或取消正在领取的配对申请。');return;
     }
-    final pc = _pairedPc;
-    if (pc == null) return;
-    final confirmed = await showDialog<bool>(context: context, builder: (dialogContext) => AlertDialog(
-      title: const Text('解除本机配对？'),
-      content: const Text('本机会移除保存的配对信息。电脑端授权仍需在电脑上撤销，不会删除文件。'),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
-        FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('解除配对')),
-      ],
-    ));
-    if (!mounted || confirmed != true || _pairedPc?.token != pc.token ||
-        _claimingPair || _pendingPair != null) return;
+    if(_peerMutationBlocked(target.nodeId)){_tellPendingTransfer();return;}
+    final confirmed=await showDialog<bool>(context:context,builder:(ctx)=>AlertDialog(
+      title:const Text('解除本机配对？'),
+      content:Text('仅移除 ${target.displayName}（${target.shortenedId}）的本机配对与凭据。其他电脑不受影响。电脑端授权仍需在该电脑撤销，不会删除文件。'),
+      actions:[
+        TextButton(onPressed:()=>Navigator.pop(ctx,false),child:const Text('取消')),
+        FilledButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('解除配对'))]));
+    if(!mounted||confirmed!=true||_claimingPair||_pendingPair!=null||_peerStore.busy||
+       !identical(_peerStore.directory.peers[target.nodeId],target)) return;
+    if(_peerMutationBlocked(target.nodeId)){_tellPendingTransfer();return;}
+    _rememberPcBrowse();
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await SecureCredentials.deletePeerToken(pc.irohNodeId);
-      await prefs.remove('paired_pc');
-      if (!mounted) return;
-      setState(() {
-        _lanGeneration++;
-        _invalidateGallery(0);
-        _loadingLan = false;
-        _pairedPc = null;
-        _folders[0] = '';
-        _searchBySource[0] = '';
-        if (_fileSource == 0) _searchController.clear();
-        if (_lastFailedSource == 0) { _lastTransferError = null; _lastFailedTitle = null; _lastFailedSource = null; }
-        _pcListPath = null;
-        _lanFiles = const [];
-        _lanError = null;
-      });
-      _showSnack('本机已解除配对；可在电脑端撤销此设备授权');
+      final result=await _peerStore.forget(target.nodeId);
+      _peerBrowse.invalidate(target.nodeId);
+      if(!mounted)return;
+      _showSnack(result==ForgetPeerResult.forgottenLocally?
+       '已解除该电脑的本机配对；电脑端授权仍需在该电脑撤销。':
+       '已移除本机配对，但凭据清理尚未确认，请在「我的」重试清理。');
+      if(_selectedPc!=null)await _refreshLanFiles();
     } catch (_) {
-      _showSnack('解除配对失败');
+      if(mounted)setState(()=>_peerStoreError='解除配对未确认，请重新读取电脑列表。');
+      _showSnack('解除配对未确认，未访问其他电脑。');
     }
+  }
+
+  Future<void> _retryPeerCleanup(String id) async {
+    if(_peerStore.busy||_claimingPair||_peerMutationBlocked(id))return;
+    _rememberPcBrowse();
+    try {
+      final result=await _peerStore.retryForgetCleanup(id);
+      _showSnack(result==ForgetPeerResult.forgottenLocally?'本机凭据清理完成；电脑端授权仍需单独撤销。':'本机凭据清理尚未确认，请重试。');
+      if(_selectedPc!=null)await _refreshLanFiles();
+    }catch(_){_showSnack('本机凭据清理尚未确认，请重新读取。');}
   }
 
   Future<List<PeerStatus>> _freshPeerHints() async {
@@ -1386,74 +1429,63 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  Future<List<DownloadCandidate>> _currentPcRoutes(LanQrPayload pc) async {
-    final peers = await _freshPeerHints();
-    if (_pairedPc?.irohNodeId != pc.irohNodeId ||
-        _pairedPc?.token != pc.token) {
-      return const [];
-    }
-    return planDownloadRoutes(
-      rustAvailable: _rustVersion != null,
-      paired: pc,
-      onlinePeers: peers,
-    ).where((r) => r.nodeId != null).toList();
+  Future<List<DownloadCandidate>> _currentPcRoutes(SelectedPeerSnapshot pc) async {
+    if(!_peerCurrent(pc))return const [];
+    final peers=await _freshPeerHints();
+    if(!_peerCurrent(pc))return const [];
+    final pairing=pc.pairing;
+    return planDownloadRoutes(rustAvailable:_pcTransport.available,paired:pairing,onlinePeers:peers)
+      .where((route)=>route.nodeId==pc.nodeId && route.token==pairing.token).toList();
   }
 
   Future<void> _refreshLanFiles() async {
-    final pc = _pairedPc;
-    if (pc == null || _loadingLan) return;
-    final generation = ++_lanGeneration;
-    setState(() {
-      _loadingLan = true;
-      _lanError = null;
-      _lanFiles = const [];
-      _pcListPath = null;
+    final pc=_selectedPc;
+    if(pc==null||_loadingLan)return;
+    if(!_pcTransport.available){
+      if(mounted)setState(()=>_lanError='安全组件未就绪，暂不能访问该电脑文件。');
+      return;
+    }
+    final generation=++_lanGeneration;
+    bool current()=>_peerCurrent(pc)&&generation==_lanGeneration;
+    setState((){
+      _loadingLan=true;_lanError=null;_lanFiles=const [];_pcListPath=null;
     });
     try {
-      final routes = await _currentPcRoutes(pc);
-      for (final candidate in routes) {
-        if (!mounted || generation != _lanGeneration || _pairedPc?.token != pc.token) return;
+      final routes=await _currentPcRoutes(pc);
+      for(final candidate in routes) {
+        if(!current())return;
         try {
-          final listing = await RustBridge.p2pListFiles(
-            nodeId: candidate.nodeId!,
-            lanAddrs: candidate.lanAddrs,
-            relayUrl: candidate.relayUrl,
-            useFreshHints: candidate.useFreshHints,
-            token: candidate.token,
-          );
-          listing.files.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
-          if (mounted && generation == _lanGeneration && _pairedPc?.token == pc.token) {
-            setState(() {
-              _lanFiles = listing.files;
-              _pcListPath = listing.transport.label;
-            });
-          }
+          final listing=await _pcTransport.list(candidate);
+          if(!current())return;
+          final files=List<FileEntry>.of(listing.files)..sort((a,b)=>b.modifiedAt.compareTo(a.modifiedAt));
+          setState((){
+            _lanFiles=List.unmodifiable(files);_pcListPath=listing.transport.label;
+            _folders[0]=FileTree(_lanFiles).nearestDirectory(_folders[0]);
+          });
+          _rememberPcBrowse();
           return;
-        } catch (_) {
-          /* Try next address of the exact trusted PC only. */
-        }
+        }catch(_){if(!current())return;/* retry exact PC route only */}
       }
-      throw StateError('电脑暂不可达，请检查电脑在线状态、自建中继或局域网连接');
-    } catch (_) {
-      if (mounted && generation == _lanGeneration && _pairedPc?.token == pc.token)
-        setState(() {
-          _lanFiles = const [];
-          _lanError = "电脑暂不可达，请检查电脑是否在线、局域网或私有中继后重试。";
-        });
-    } finally {
-      if (mounted && generation == _lanGeneration) setState(() => _loadingLan = false);
+      throw StateError('电脑暂不可达');
+    }catch(_){
+      if(current())setState((){
+        _lanFiles=const [];_lanError='电脑暂不可达，请检查电脑是否在线、局域网或私有中继后重试。';
+      });
+    }finally{
+      if(current())setState(()=>_loadingLan=false);
     }
   }
 
-  Future<void> _openLanFile(FileEntry file, {DocumentAction action = DocumentAction.preview}) async {
+  Future<void> _openLanFile(FileEntry file, {DocumentAction action = DocumentAction.preview,required SelectedPeerSnapshot pc}) async {
+    if(!_peerCurrent(pc))return;
     if (action == DocumentAction.preview && isGalleryImage(file)) {
-      await _openImageGallery(file, 0);
+      await _openImageGallery(file,0,pc:pc);
       return;
     }
-    final pc = _pairedPc;
-    final key = 'lan:${file.relativePath}';
-    if(pc==null) return;
-    final job=_startTrackedDownload(key,file.fileName);
+    final PeerTransferKey key;
+    try {key=PeerTransferKey.fromSnapshot(pc,file.relativePath);}
+    catch(_){_showSnack('文件路径无效，请刷新列表。');return;}
+    final job=_startTrackedDownload(key,file.fileName,pc:pc);
     if(job==null) return;
     File? destination;
     var previewOpened = false;
@@ -1470,14 +1502,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         file: file,
         destPath: destPath,
         archive: null,
-        p2pTransfer: RustBridge.p2pDownloadFile,
-        p2pProgressTransfer: RustBridge.p2pDownloadFile,
-        job:job,cancellableP2pTransfer:_cancellableP2p,
-        isCurrent:()=>mounted && identical(_pairedPc,pc),
+        p2pTransfer:_pcTransport.transfer,
+        p2pProgressTransfer:_pcTransport.progressTransfer,
+        job:job,cancellableP2pTransfer:_pcTransport.cancellableTransfer,
+        isCurrent:()=>_peerCurrent(pc),
         onAttempt: (route) => _trackDownload(key,job,file.fileName,_routeLabel(route)),
         onProgress: (route,p) => _trackDownload(key,job,file.fileName,_routeLabel(route),p),
       );
-      if (!mounted || !identical(_pairedPc,pc)) return;
+      if (!_peerCurrent(pc)||!_peerTransfers.mayPresent(pc,key,job)) return;
       final document = VerifiedDocument.fromDownload(destPath, usedRoute);
       _completeTrackedDownload(key, job, file.fileName, usedRoute);
       if (action == DocumentAction.preview) {
@@ -1485,12 +1517,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         await Navigator.push(
           context,
           MaterialPageRoute(
-            builder: (_) => PreviewPage(
-              title: file.fileName,
-              document: document,
-              routeLabel: usedRoute.displayLabel,
-              listedModifiedAt: file.modifiedAt,
-            ),
+            builder: (_) => ListenableBuilder(listenable:_peerStore,builder:(context,child)=>
+              _peerCurrent(pc)?PreviewPage(title:file.fileName,document:document,
+                routeLabel:usedRoute.displayLabel,listedModifiedAt:file.modifiedAt,
+                canAct:()=>_peerCurrent(pc)):
+              Scaffold(appBar:AppBar(title:const Text('电脑来源已变化')),
+                body:const Center(child:Text('请返回当前电脑文件列表重新打开。')))),
+
           ),
         );
       } else {
@@ -1503,16 +1536,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         try { await destination.parent.delete(recursive:true); destination=null; }
         on FileSystemException { error=const TransferCancelled(cleanupFailed:true); }
       }
-      _recordDownloadError(error, file, source: 0);
+      _recordDownloadError(error,file,source:0,pc:pc);
     } finally {
-      _finishTrackedDownload(key,job);
-      if (!previewOpened && !preserveUnconfirmedPublication && destination != null) {
-        try {
-          await destination.parent.delete(recursive: true);
-        } on FileSystemException {
-          // Cache cleanup is best-effort.
+      try {
+        if (!previewOpened && !preserveUnconfirmedPublication && destination != null) {
+          try {await destination.parent.delete(recursive:true);}
+          on FileSystemException {if(job.cancelRequested)_showSnack('取消后无法确认临时数据已清理');}
         }
-      }
+      }finally{_finishTrackedDownload(key,job);}
     }
   }
 
@@ -1527,6 +1558,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _pairPoller.stop();
     if (Platform.isAndroid) _inboundDocuments.setOnChanged(null);
     _history.dispose();
+    _peerStore.removeListener(_peerStoreChanged);
+    _peerStore.dispose();
     for (final epoch in _galleryEpochs) { epoch.dispose(); }
     _serverUrlController.dispose();
     _tokenController.dispose();
@@ -1575,7 +1608,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         selectedIndex: _tabIndex,
         onDestinationSelected: (idx) {
           setState(() => _tabIndex = idx);
-          if (idx == 0 && _fileSource == 0 && _pairedPc != null && _pcListPath == null && !_loadingLan) {
+          if (idx == 0 && _fileSource == 0 && _selectedPc != null && _pcListPath == null && !_loadingLan) {
             unawaited(_refreshLanFiles());
           }
         },
@@ -1622,7 +1655,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> _refreshSelectedFiles() async {
     if (_fileSource == 0) {
-      if (_pairedPc != null) await _refreshLanFiles();
+      if (_selectedPc != null) await _refreshLanFiles();
     } else if (_configuredArchive != null) {
       await _refreshCloud();
     }
@@ -1630,6 +1663,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   void _changeFileSource(int index) {
     _searchBySource[_fileSource] = _searchController.text;
+    if(_fileSource==0)_rememberPcBrowse();
     _fileSource = index;
     _searchController.text = _searchBySource[index];
   }
@@ -1648,8 +1682,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Widget _buildFilesTab() {
-    final pc = _pairedPc;
-    final archive = _fileSource == 1;
+    final pc=_selectedPc;
+    final archive=_fileSource==1;
+    final archiveApi=_verifiedArchive;
+    final cloudGeneration=_cloudGeneration;
+    bool currentView()=>mounted && (archive?_fileSource==1&&identical(_verifiedArchive,archiveApi)&&_cloudGeneration==cloudGeneration:
+      _fileSource==0&&_peerCurrent(pc));
     final loading = archive ? _loadingCloud : _loadingLan;
     final error = archive ? _cloudError : _lanError;
     final source = archive ? _cloudFiles : _lanFiles;
@@ -1660,26 +1698,42 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final folder = browse.folder;
     final files = loading ? const <FileEntry>[] : browse.rows;
     void clearFilters() {
+      if(!currentView())return;
       setState(() {
         _searchController.clear();
         _searchBySource[_fileSource] = '';
         _fileBrowseOptions[_fileSource] = browse.options.withFilter(FileTypeFilter.all);
       });
+      if(!archive)_rememberPcBrowse();
     }
     void enterFolder(String path) {
+      if(!currentView())return;
       setState(() {
         _folders[_fileSource] = tree.nearestDirectory(path);
         _searchController.clear();
         _searchBySource[_fileSource] = '';
       });
+      if(!archive)_rememberPcBrowse();
     }
     final scheme = Theme.of(context).colorScheme;
     final hasAccess = archive ? _verifiedArchive != null : pc != null && _pcListPath != null;
     final headers = <Widget>[
       FileSourceSelector(source:_fileSource,onChanged:_selectSource),
       const SizedBox(height: 12),
-      if (!_archiveLoaded)
+      if(!archive&&_peerStore.peers.isNotEmpty) ...[
+        TrustedPeerSelector(peers:_peerStore.peers,selectedNodeId:_peerStore.directory.activeNodeId,
+          onSelected:_peerStore.busy||_claimingPair?null:(id)=>unawaited(_selectTrustedPc(id))),
+        const SizedBox(height:8),
+      ],
+      if (!_archiveLoaded||!archive&&_peerStore.busy)
         _infoCard(Icons.hourglass_empty, '正在读取配置', '正在初始化本机身份和访问设置。')
+      else if(!archive&&_peerStoreError!=null)
+        _infoCard(Icons.error_outline,'电脑配对记录不可用',_peerStoreError!,
+          action:OutlinedButton(onPressed:()async{await _loadTrustedPeers();if(_selectedPc!=null)await _refreshLanFiles();},child:const Text('重新读取电脑列表')))
+      else if(!archive&&pc==null&&_peerStore.peers.isNotEmpty)
+        _infoCard(Icons.devices,'请选择可信电脑',
+          _peerStore.directory.activeNodeId==null?'请从上方选择电脑，不会自动切换到其他电脑。':'当前电脑的凭据不可用，请重新配对或显式选择另一台电脑。',
+          action:OutlinedButton(onPressed:_scanAndPairLan,child:const Text('扫码添加或重新配对')))
       else if (!archive && pc == null)
         _infoCard(Icons.devices, _pendingPair == null ? '尚未配对电脑' : '等待电脑批准',
           _pendingPair == null ? '首次请在同一局域网。电脑设置共享文件夹后扫码配对，即可浏览及下载文件，不会修改电脑文件。' :
@@ -1693,9 +1747,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           action: OutlinedButton(onPressed: () => _openMy(advanced: true), child: const Text('连接存档服务')))
       else
         _infoCard(archive ? Icons.cloud_outlined : Icons.computer,
-          archive ? '服务器存档' : pc!.deviceName,
+          archive ? '服务器存档' : pc!.metadata.displayName,
           loading ? '正在读取文件列表' : hasAccess ?
-            (archive ? '设备读取授权已验证' : '可浏览、下载 · 不修改电脑文件 · 最近一次列表读取成功') :
+            (archive ? '设备读取授权已验证' : '可浏览、下载 · 不修改电脑文件 · 最近一次列表读取成功${selectOnlinePeer(_onlinePeers,pc!.pairing)!=null?' · 最近心跳在线':''}') :
             '尚未取得文件列表，请检查连接',
           action: !archive && _pcListPath != null ? Text('最近一次读取路径：$_pcListPath',
             style: Theme.of(context).textTheme.bodySmall) : null),
@@ -1717,19 +1771,24 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _infoCard(Icons.error_outline, '无法读取文件', error,
           action: OutlinedButton.icon(onPressed: _refreshSelectedFiles, icon: const Icon(Icons.refresh), label: const Text('重试'))),
       if (hasAccess || source.isNotEmpty) ...[
-        TextField(controller: _searchController, onChanged: (value) => setState(() {
-          _searchBySource[_fileSource] = value;
-        }),
+        TextField(controller: _searchController, onChanged: (value) {
+          if(!currentView())return;
+          setState(()=>_searchBySource[_fileSource]=value);
+          if(!archive)_rememberPcBrowse();
+        },
           decoration: InputDecoration(prefixIcon: const Icon(Icons.search), hintText: '搜索文件名称或路径',
             suffixIcon: query.isEmpty ? null : IconButton(icon: const Icon(Icons.clear), tooltip: '清除搜索',
-              onPressed: () => setState(() {
-                _searchController.clear();
-                _searchBySource[_fileSource] = '';
-              })))),
+              onPressed: () {
+                if(!currentView())return;
+                setState((){_searchController.clear();_searchBySource[_fileSource]='';});
+                if(!archive)_rememberPcBrowse();
+              }))),
         const SizedBox(height: 8),
-        FileBrowseControls(options:browse.options,onChanged:(options) => setState(() {
-          _fileBrowseOptions[_fileSource] = options;
-        })),
+        FileBrowseControls(options:browse.options,onChanged:(options) {
+          if(!currentView())return;
+          setState(()=>_fileBrowseOptions[_fileSource]=options);
+          if(!archive)_rememberPcBrowse();
+        }),
         const SizedBox(height: 10),
         if (query.isNotEmpty)
           Text('搜索全部文件夹', style: Theme.of(context).textTheme.bodySmall)
@@ -1765,29 +1824,36 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     return RefreshIndicator(
       onRefresh: _refreshSelectedFiles,
       child: ListView.builder(
+        key:const ValueKey('files-list'),
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
         itemCount: headers.length + files.length,
         itemBuilder: (context, index) {
           if (index < headers.length) return headers[index];
           final file = files[index - headers.length];
-          final key = '${archive ? "cloud" : "lan"}:${file.relativePath}';
-          return ColoredBox(color: scheme.surface, child: Column(children: [
+          Object? key;
+          if(archive) {key='cloud:${file.relativePath}';}
+          else if(pc!=null&&!file.isDir) {
+            try {key=PeerTransferKey.fromSnapshot(pc,file.relativePath);} catch (_) {}
+          }
+          return Material(color: scheme.surface, child: Column(children: [
             FileBrowseRow(
               entry:file,
               searching:query.isNotEmpty,
-              enabled:hasAccess&&!loading,
-              busy:_activeDownloads.contains(key),
+              enabled:hasAccess&&!loading&&(file.isDir||key!=null),
+              busy:key!=null&&_activeDownloads.contains(key),
               onAction:(action) {
+                if(!currentView())return;
                 if (archive) { unawaited(_openCloudFile(file, action: action)); }
-                else { unawaited(_openLanFile(file, action: action)); }
+                else if(pc!=null) { unawaited(_openLanFile(file, action: action,pc:pc)); }
               },
               onDelete:archive && _archiveSession?.canDelete == true ?
-                () => unawaited(_deleteCloudFile(file)) : null,
+                () {if(currentView())unawaited(_deleteCloudFile(file));} : null,
               onOpen:() {
+                if(!currentView())return;
                 if (file.isDir) { enterFolder(file.relativePath); }
                 else if (archive) { unawaited(_openCloudFile(file)); }
-                else { unawaited(_openLanFile(file)); }
+                else if(pc!=null) { unawaited(_openLanFile(file,pc:pc)); }
               },
             ),
             Divider(height: 1, color: scheme.outlineVariant),
@@ -1798,7 +1864,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   String _diagnosticSnapshot() => formatMobileDiagnostic(
-    loaded: _archiveLoaded, coreReady: _rustVersion != null, paired: _pairedPc != null,
+    loaded: _archiveLoaded, coreReady: _rustVersion != null, paired: _selectedPc != null,
+    hasSavedPeers:_peerStore.peers.isNotEmpty,peerReadFailed:_peerStoreError!=null,
     pcRead: _pcListPath != null, pcLoading: _loadingLan, pcFailed: _lanError != null,
     archiveConfigured: _configuredArchive != null, archiveVerified: _verifiedArchive != null,
     archiveLoading: _loadingCloud, archiveFailed: _cloudError != null,
@@ -1831,7 +1898,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             updateDialog(() { busy = true; feedback = '正在重新检查已配置连接…'; });
             try {
               await Future.wait([
-                if (_pairedPc != null) _refreshLanFiles(),
+                if (_selectedPc != null) _refreshLanFiles(),
                 if (_configuredArchive != null) _refreshCloud(),
               ]);
               if (!dialogContext.mounted || !mounted) return;
@@ -1855,36 +1922,55 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Widget _buildMyTab() {
-    final pc = _pairedPc;
-    final scheme = Theme.of(context).colorScheme;
+    final scheme=Theme.of(context).colorScheme;
+    final peers=_peerStore.peers;
+    final activeId=_peerStore.directory.activeNodeId;
+    final pendingActive=_pendingOn(activeId);
     return ListView(
-      key: const ValueKey("my-settings"),
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
-      children: [
+      key:const ValueKey("my-settings"),
+      padding:const EdgeInsets.fromLTRB(16,4,16,24),
+      children:[
         _sectionLabel('P2P 可信设备'),
-        _infoCard(Icons.computer, pc == null ? '尚未配对电脑' : pc.deviceName,
-          pc == null ? '在电脑生成邀请，扫码后由电脑确认身份。' :
-            (_onlinePc != null ? '可信配对 · 最近心跳在线 · 可浏览、下载，不改电脑文件' : '可信配对 · 可浏览、下载，不改电脑文件'),
-          action: Wrap(spacing: 8, runSpacing: 8, children: [
-            FilledButton.icon(onPressed: _scanAndPairLan, icon: const Icon(Icons.qr_code_scanner),
-              label: Text(pc == null ? '扫码配对' : '重新配对')),
-            if (pc != null) OutlinedButton(onPressed: _forgetPairing, child: const Text('解除本机配对')),
-            if (_pendingPair != null) FilledButton(onPressed: _claimingPair ? null : () => _claimPairing(),
-              child: Text(_claimingPair ? '正在领取授权' : '手动领取授权')),
-            if (_pendingPair != null) OutlinedButton(onPressed: _claimingPair ? null : _cancelPendingPair,
-              child: const Text('取消申请')),
+        _infoCard(Icons.computer,peers.isEmpty?'尚未配对电脑':'已配对设备 · ${peers.length} 台',
+          peers.isEmpty?'在电脑生成邀请，扫码后由电脑确认身份。':'每台电脑独立授权，可显式切换或解除本机配对。其他电脑不受影响。',
+          action:Wrap(spacing:8,runSpacing:8,children:[
+            FilledButton.icon(onPressed:_peerStore.busy||_claimingPair||pendingActive?null:_scanAndPairLan,
+              icon:const Icon(Icons.qr_code_scanner),label:Text(peers.isEmpty?'扫码配对':'扫码添加或重新配对')),
+            if(_pendingPair!=null) FilledButton(onPressed:_claimingPair?null:()=>_claimPairing(),
+              child:Text(_claimingPair?'正在领取授权':'手动领取授权')),
+            if(_pendingPair!=null) OutlinedButton(onPressed:_claimingPair?null:_cancelPendingPair,child:const Text('取消申请')),
           ])),
-        if (_pendingPair != null) ...[
-          const SizedBox(height: 8),
-          _infoCard(Icons.shield_outlined, '请在电脑核对设备指纹',
-            '${_pendingFingerprint ?? '等待安全配对信息'}\n'
-            '${_autoClaiming ? '批准后手机将自动领取。' : '自动领取已暂停，可手动领取或重新扫码。'}'),
+        if(pendingActive) const Padding(padding:EdgeInsets.all(8),child:Text('当前电脑有传输尚未停止，请先取消或等候完成再重新配对或解除。')),
+        if(_peerStoreError!=null) _infoCard(Icons.error_outline,'配对记录未确认',_peerStoreError!,
+          action:OutlinedButton(onPressed:_peerStore.busy||pendingActive?null:()async{
+            await _loadTrustedPeers();if(_selectedPc!=null)await _refreshLanFiles();
+          },child:const Text('重新读取电脑列表'))),
+        if(_peerStore.legacyStatus==LegacyPeerStatus.preservedInvalid||
+           _peerStore.legacyStatus==LegacyPeerStatus.preservedUnavailable||
+           _peerStore.legacyStatus==LegacyPeerStatus.preservedConflict||
+           _peerStore.legacyStatus==LegacyPeerStatus.cleanupPending)
+          const Padding(padding:EdgeInsets.all(8),child:Text('旧配对记录已保留，未使用未确认的授权；若凭据不可用，请重新扫码。')),
+        if(_pendingPair!=null)...[
+          const SizedBox(height:8),
+          _infoCard(Icons.shield_outlined,'请在电脑核对设备指纹',
+            '${_pendingFingerprint??'等待安全配对信息'}\n'
+            '${_autoClaiming?'批准后手机将自动领取。':'自动领取已暂停，可手动领取或重新扫码。'}'),
         ],
-        if (pc != null)
-          ExpansionTile(title: const Text('配对详情'), children: [
-            Padding(padding: const EdgeInsets.all(12), child: SelectableText(
-              '局域网地址：${pc.lanAddrs.join(", ")}\n设备公钥：${pc.irohNodeId}')),
-          ]),
+        for(final peer in peers)...[
+          const SizedBox(height:8),
+          TrustedPeerManagementCard(peer:peer,selected:activeId==peer.metadata.nodeId,
+            busy:_peerStore.busy||_claimingPair,canForget:!_peerMutationBlocked(peer.metadata.nodeId)&&_pendingPair==null,
+            pending:_peerTransfers.pendingFor(peer.metadata.nodeId),
+            onSelect:()=>unawaited(_selectTrustedPc(peer.metadata.nodeId)),
+            onForget:()=>unawaited(_forgetPairing(peer.metadata))),
+        ],
+        for(final pending in _peerStore.directory.pendingForgets.values)...[
+          const SizedBox(height:8),
+          _infoCard(Icons.warning_amber_outlined,'本机凭据待清理',
+            '电脑 ${pending.nodeId.substring(0,12)} 已从本机列表移除；电脑端授权不会自动撤销。',
+            action:OutlinedButton(onPressed:_peerStore.busy||_claimingPair||_peerMutationBlocked(pending.nodeId)?null:()=>_retryPeerCleanup(pending.nodeId),
+              child:const Text('重试本机凭据清理'))),
+        ],
         const SizedBox(height: 14),
         _sectionLabel('存档服务器独立授权（可选）'),
         Card(child: Column(children: [

@@ -13,12 +13,14 @@ class SegmentedTextPreview extends StatefulWidget {
   final int expectedSize;
   final int pageBytes;
   final bool markdownAsText;
+  final bool Function()? canAct;
   const SegmentedTextPreview({
     super.key,
     required this.file,
     required this.expectedSize,
     this.pageBytes = maxPreviewSegmentBytes,
     this.markdownAsText = false,
+    this.canAct,
   });
   @override
   State<SegmentedTextPreview> createState() => _SegmentedTextPreviewState();
@@ -113,6 +115,7 @@ class _SegmentedTextPreviewState extends State<SegmentedTextPreview> {
   }
 
   Future<void> _openExternal() async {
+    if (widget.canAct?.call() == false) return;
     try {
       final result = await OpenFilex.open(widget.file.path);
       if (mounted && result.type != ResultType.done)
