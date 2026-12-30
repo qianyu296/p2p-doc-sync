@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:p2p_doc_sync_mobile/api_client.dart';
 import 'package:p2p_doc_sync_mobile/download_service.dart';
 import 'package:p2p_doc_sync_mobile/models.dart';
+import 'package:p2p_doc_sync_mobile/transfer_failure.dart';
 
 const serverUrl = 'http://127.0.0.1:8080';
 final paired = LanQrPayload(
@@ -286,10 +287,30 @@ void main() {
               throw StateError('P2P offline');
             },
       ),
-      throwsStateError,
+      throwsA(isA<DownloadAttemptsException>()),
     );
     expect(await dest.exists(), isFalse);
   });
+
+  test(
+    'download errors retain actionable categories but never raw native details',
+    () {
+      final kinds = [
+        TransferFailure.native('unauthorized device token=secret').kind,
+        TransferFailure.httpStatus(404).kind,
+        TransferFailure.native('SHA-256 mismatch /private/source').kind,
+        TransferFailure.native('P2P connection timeout at https://secret.test')
+            .kind,
+      ];
+      final message = safeDownloadError(DownloadAttemptsException(kinds));
+      expect(message, contains('授权'));
+      expect(message, contains('文件不存在'));
+      expect(message, contains('完整性'));
+      expect(message, contains('超时'));
+      expect(message, isNot(contains('secret')));
+      expect(message, isNot(contains('/private/')));
+    },
+  );
 
   test(
     'same-name previews are isolated and path separators sanitized',

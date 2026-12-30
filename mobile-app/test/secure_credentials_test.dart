@@ -76,4 +76,19 @@ void main() {
       expect(await SecureCredentials.loadArchiveToken(prefs, archive), isNull);
     },
   );
+  test('malformed stored credential removal never crashes or deletes an unknown record', () async {
+    final prefs = await SharedPreferences.getInstance();
+    for (final damaged in ['invalid json', '[]', 'null']) {
+      FlutterSecureStorage.setMockInitialValues({'archive_config_v1': damaged});
+      await SecureCredentials.removeArchiveTokenIfMatches(
+        archive,
+        token,
+        prefs,
+      );
+      expect(
+        await const FlutterSecureStorage().read(key: 'archive_config_v1'),
+        damaged,
+      );
+    }
+  });
 }
