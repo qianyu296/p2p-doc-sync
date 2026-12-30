@@ -679,15 +679,23 @@ impl TrustedSession {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         tokio::fs::create_dir_all(directory).await?;
-        let stage = tempfile::NamedTempFile::new_in(directory)?;
-        let mut output = tokio::fs::File::from_std(stage.reopen()?);
+        let directory = directory.to_path_buf();
+        let (stage, handle) = tokio::task::spawn_blocking(move || {
+            let stage = tempfile::NamedTempFile::new_in(directory)?;
+            let handle = stage.reopen()?;
+            Ok::<_, std::io::Error>((stage, handle))
+        })
+        .await??;
+        let mut output = tokio::fs::File::from_std(handle);
         let (received, digest) = receive_verified_file(&mut recv, &mut output, size, || {
             transport.sample(&self.conn)
         })
         .await?;
         output.sync_all().await?;
         drop(output);
-        stage.persist(destination).map_err(|e| e.error)?;
+        let destination = destination.to_path_buf();
+        tokio::task::spawn_blocking(move || stage.persist(destination).map_err(|e| e.error))
+            .await??;
         transport.sample(&self.conn);
         Ok(TransferReceipt {
             size_bytes: received,
@@ -761,7 +769,7 @@ async fn handle<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
     recv: &mut R,
     peer: NodeId,
     sandbox: &RwLock<Option<SharedSandbox>>,
-    owner: &Mutex<OwnerDeviceState>,
+    owner: &Arc<Mutex<OwnerDeviceState>>,
 ) -> Result<()> {
     let request: Request = read_frame(recv, REQUEST_LIMIT).await?;
     let response = match request {
@@ -791,15 +799,17 @@ async fn handle<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
             }
         }
         Request::Claim { request_id } => {
-            let mut state = owner.lock().await;
-            let matching_pending = state
-                .pairing
-                .pending(Instant::now())
-                .is_some_and(|p| p.node_id == peer && p.request_id == request_id);
-            if !matching_pending && state.pairing_failures.limited(&peer, Instant::now()) {
-                error("too many pairing attempts; retry later")
-            } else {
-                // Persist the digest/permissions before returning the credential.
+            let mut state = owner.clone().lock_owned().await;
+            // Registry atomic write/fsync can block. Keep the exclusive owner
+            // guard inside the blocking task through durable claim completion.
+            tokio::task::spawn_blocking(move || {
+                let matching_pending = state
+                    .pairing
+                    .pending(Instant::now())
+                    .is_some_and(|p| p.node_id == peer && p.request_id == request_id);
+                if !matching_pending && state.pairing_failures.limited(&peer, Instant::now()) {
+                    return error("too many pairing attempts; retry later");
+                }
                 let OwnerDeviceState {
                     pairing, registry, ..
                 } = &mut *state;
@@ -816,7 +826,8 @@ async fn handle<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
                         error("pairing claim rejected")
                     }
                 }
-            }
+            })
+            .await?
         }
 
         Request::List { token } => {
@@ -861,7 +872,9 @@ async fn handle<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
             {
                 response
             } else if let Some(sb) = sandbox.read().await.as_ref().cloned() {
-                let file = match sb.open_read(&relative_path) {
+                let file = match tokio::task::spawn_blocking(move || sb.open_read(&relative_path))
+                    .await?
+                {
                     Ok(file) => tokio::fs::File::from_std(file),
                     Err(_) => {
                         return write_frame(
@@ -1121,7 +1134,7 @@ mod tests {
         request: Request,
         authenticated_peer: NodeId,
         sandbox: &RwLock<Option<SharedSandbox>>,
-        owner: &Mutex<OwnerDeviceState>,
+        owner: &Arc<Mutex<OwnerDeviceState>>,
     ) -> (Response, Vec<u8>) {
         let (mut client, server) = tokio::io::duplex(16 * 1024);
         let (mut recv, mut send) = tokio::io::split(server);
@@ -1195,7 +1208,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(dir.path(), share.join("outside")).unwrap();
         let registry_path = dir.path().join("devices.json");
-        let owner = Mutex::new(OwnerDeviceState::open(&registry_path).unwrap());
+        let owner = Arc::new(Mutex::new(OwnerDeviceState::open(&registry_path).unwrap()));
         let sandbox = RwLock::new(Some(SharedSandbox::new(share).unwrap()));
         let phone = SecretKey::from_bytes(&[21; 32]).public();
         let stranger = SecretKey::from_bytes(&[22; 32]).public();
@@ -1566,7 +1579,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("share");
         std::fs::create_dir(&root).unwrap();
-        let owner = Mutex::new(OwnerDeviceState::open(temp.path().join("registry.json")).unwrap());
+        let owner = Arc::new(Mutex::new(
+            OwnerDeviceState::open(temp.path().join("registry.json")).unwrap(),
+        ));
         let sandbox = RwLock::new(Some(SharedSandbox::new(root).unwrap()));
         let invite = owner.lock().await.issue_invite().unwrap();
         for i in 0..160u32 {
@@ -1621,7 +1636,9 @@ mod tests {
         let root = temp.path().join("share");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("x.txt"), b"fixture").unwrap();
-        let owner = Mutex::new(OwnerDeviceState::open(temp.path().join("registry.json")).unwrap());
+        let owner = Arc::new(Mutex::new(
+            OwnerDeviceState::open(temp.path().join("registry.json")).unwrap(),
+        ));
         let sandbox = RwLock::new(Some(SharedSandbox::new(root).unwrap()));
         let bad = SecretKey::from_bytes(&[31; 32]).public();
         let good = SecretKey::from_bytes(&[32; 32]).public();
