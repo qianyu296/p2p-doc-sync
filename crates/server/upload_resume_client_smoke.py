@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 
 
@@ -28,14 +29,14 @@ def run(server, client):
                    ARCHIVE_STORAGE_DIR=str(archive), ARCHIVE_STATE_DIR=str(base / "state"),
                    ARCHIVE_AUTH_TOKEN=token, ARCHIVE_AUTO_CLEANUP="false")
 
-        def request(path, body=None, digest=None):
+        def request(path, body=None, digest=None, method=None):
             headers = {"Authorization": "Bearer " + token}
             if isinstance(body, dict):
                 headers["Content-Type"] = "application/json"
                 body = json.dumps(body).encode()
             if digest:
                 headers["X-P2P-SHA256"] = digest
-            with urllib.request.urlopen(urllib.request.Request(url + path, data=body, headers=headers), timeout=10) as response:
+            with urllib.request.urlopen(urllib.request.Request(url + path, data=body, headers=headers, method=method), timeout=10) as response:
                 return json.loads(response.read())
 
         @contextlib.contextmanager
@@ -105,17 +106,60 @@ def run(server, client):
             # Exact Windows transport sends a stricter version precondition
             # only for the administrator-approved replacement.
             preview=request("/api/admin/conflict-preview",{"path":copy_path})
+            desired=copy_source.read_bytes()
+            desired_hash=hashlib.sha256(desired).hexdigest()
+            old_stage=request("/api/files/upload-resume/start",{
+                "path":copy_path,"size_bytes":len(desired),"sha256":desired_hash,
+                "guarded":True,"base_sha256":preview["sha256"]})
+            request(f"/api/files/upload-resume/chunk/{old_stage['id']}?offset=0",
+                    desired[:4],hashlib.sha256(desired[:4]).hexdigest())
+            remote_edit=b"new remote bytes"
+            request("/api/files/upload?"+urllib.parse.urlencode({"path":copy_path}),
+                    remote_edit,hashlib.sha256(remote_edit).hexdigest())
+            preview=request("/api/admin/conflict-preview",{"path":copy_path})
+            implicit=subprocess.run([client,url,token,str(copy_source),copy_path,preview["sha256"]],
+                                    capture_output=True,text=True,timeout=30)
+            assert implicit.returncode!=0
+            assert (archive/copy_path).read_bytes()==remote_edit
             args=[client,url,token,str(copy_source),copy_path,preview["sha256"],preview["version"]]
             explicit=subprocess.run(args,capture_output=True,text=True,timeout=30)
             assert explicit.returncode==0,explicit.stderr
+            assert "resumed_bytes=0" in explicit.stdout,explicit.stdout
+            assert not (base/"state"/"upload-resume"/(old_stage["id"]+".part")).exists()
             assert (archive/copy_path).read_bytes()==b"different content"
             stale=subprocess.run(args,capture_output=True,text=True,timeout=30)
             assert stale.returncode!=0
             assert (archive/copy_path).read_bytes()==b"different content"
             assert (archive/"folder/document.bin").read_bytes()==payload
+
+            # Explicit absence uses its own wire guard; omitting the
+            # baseline on an ordinary create must not silently rebind an
+            # interrupted upload after a remote deletion.
+            absent_path="folder/deleted-preview.bin"
+            original=b"remote before deletion"
+            raw_path="/api/files/upload?"+urllib.parse.urlencode({"path":absent_path})
+            request(raw_path,original,hashlib.sha256(original).hexdigest())
+            absent_stage=request("/api/files/upload-resume/start",{
+                "path":absent_path,"size_bytes":len(desired),"sha256":desired_hash,
+                "guarded":True,"base_sha256":hashlib.sha256(original).hexdigest()})
+            request(f"/api/files/upload-resume/chunk/{absent_stage['id']}?offset=0",
+                    desired[:4],hashlib.sha256(desired[:4]).hexdigest())
+            request("/api/files/"+urllib.parse.quote(absent_path,safe="/"),method="DELETE")
+            assert request("/api/admin/conflict-preview",{"path":absent_path})=={"state":"absent"}
+            implicit=subprocess.run([client,url,token,str(copy_source),absent_path],
+                                    capture_output=True,text=True,timeout=30)
+            assert implicit.returncode!=0 and not (archive/absent_path).exists()
+            explicit=subprocess.run([client,url,token,str(copy_source),absent_path,"--expect-absent"],
+                                    capture_output=True,text=True,timeout=30)
+            assert explicit.returncode==0,explicit.stderr
+            assert "resumed_bytes=0" in explicit.stdout,explicit.stdout
+            assert (archive/absent_path).read_bytes()==desired
+            assert not (base/"state"/"upload-resume"/(absent_stage["id"]+".part")).exists()
+            print("PASS exact desktop transport fences stale sessions after remote edit and explicitly confirmed absence")
         print("PASS exact desktop upload helper resumed at 4194304 bytes after server restart; 6 MiB full SHA-256 verified; duplicate retry did not reupload")
         print("PASS guarded conflict copy leaves original and existing copy intact; repeated copy idempotent; explicit snapshot overwrite succeeds only with fresh preview")
 
 
 if __name__ == "__main__":
     run(str(pathlib.Path(sys.argv[1]).resolve()), str(pathlib.Path(sys.argv[2]).resolve()))
+

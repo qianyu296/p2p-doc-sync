@@ -49,6 +49,33 @@ async fn main() {
         .await
         .expect("history list");
     assert!(page.versions.iter().any(|v| v.id == a[3]));
+    if a.get(4).is_some_and(|mode| mode == "purge") {
+        let size = page.versions.iter().find(|v| v.id == a[3]).unwrap().size_bytes;
+        let (view, intent) = history_client::preview_purge(&cfg, a[3].clone())
+            .await
+            .expect("history purge preview");
+        let serialized = serde_json::to_value(view).unwrap();
+        let nonce = serialized["nonce"].as_str().unwrap();
+        assert!(intent.matches(nonce, &cfg));
+        let different = config::PcConfig {
+            server_url: cfg.server_url.clone(),
+            auth_token: "0".repeat(64),
+        };
+        assert!(!intent.matches(nonce, &different));
+        assert!(!intent.matches("wrong", &cfg));
+        assert!(!serialized.to_string().contains(&cfg.auth_token));
+        assert!(serialized.get("confirmation").is_none());
+        let unchanged = history_client::list(&cfg, None, None).await.expect("history before purge");
+        assert_eq!(unchanged.total_records, page.total_records);
+        let result = history_client::purge(&cfg, intent).await.expect("explicit history purge");
+        assert_eq!(result.history_used_bytes, page.history_used_bytes - size);
+        assert_eq!(result.total_records, page.total_records - 1);
+        let refreshed = history_client::list(&cfg, None, None).await.expect("history after purge");
+        assert!(!refreshed.versions.iter().any(|v| v.id == a[3]));
+        assert_eq!(refreshed.history_used_bytes, result.history_used_bytes);
+        println!("PASS exact desktop history purge preview, scope binding and capacity refresh");
+        return;
+    }
     let (view, intent) = history_client::preview(&cfg, a[3].clone())
         .await
         .expect("history preview");
@@ -67,3 +94,4 @@ async fn main() {
         .expect("history restore");
     println!("PASS exact desktop history list, intended preview, scope binding and restore");
 }
+

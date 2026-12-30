@@ -176,6 +176,66 @@ def verify(executable, desktop=None):
             assert request("DELETE","/api/admin/devices/"+history_restorer["device"]["id"])[0]==204
             assert request("GET","/api/history",auth=history_restorer["token"])[0] in (401,429)
             print("PASS separate opt-in history read/restore grants, restart persistence, precondition and revocation")
+            # The history capacity is again full. Preview is read-only and
+            # even an independent history reader cannot permanently delete.
+            page = json.loads(request("GET","/api/admin/history")[1])
+            assert page["history_used_bytes"] == 20
+            assert upload("other.txt",b"eeee") == 507
+            assert request("DELETE","/api/files/other.txt")[0] == 507
+            purge_id = page["versions"][-1]["id"]
+            purge_route = "/api/admin/history/"+purge_id
+            assert request("GET",purge_route+"/purge-preview",auth=history_reader["token"])[0]==403
+            assert request("POST",purge_route+"/purge",{"confirmation":"0"*64},auth=history_reader["token"])[0]==403
+            assert request("GET","/api/admin/history/not-a-sha/purge-preview")[0]==400
+            preview = json.loads(request("GET",purge_route+"/purge-preview")[1])
+            assert preview["version"]["id"]==purge_id
+            assert request("POST",purge_route+"/purge",{})[0]==422
+            assert request("POST",purge_route+"/purge",{"confirmation":"0"*64})[0]==409
+            assert json.loads(request("GET","/api/admin/history")[1])["history_used_bytes"]==20
+            assert request("GET","/api/files/download/other.txt")[1]==b"dddd"
+        with running():
+            # Preview issued for the previous process is no longer valid.
+            assert request("POST",purge_route+"/purge",{"confirmation":preview["confirmation"]})[0]==409
+            before=json.loads(request("GET","/api/admin/history")[1])
+            confirmed=json.loads(request("GET",purge_route+"/purge-preview")[1])
+            if desktop:
+                lab=subprocess.run([desktop,url,token,purge_id,"purge"],capture_output=True,text=True,timeout=60)
+                assert lab.returncode==0,lab.stderr
+                assert "PASS exact desktop history purge" in lab.stdout
+                print(lab.stdout.strip())
+                capacity=json.loads(request("GET","/api/admin/history")[1])
+            else:
+                code,result=request("POST",purge_route+"/purge",{"confirmation":confirmed["confirmation"]})
+                assert code == 200,(code,result)
+                capacity=json.loads(result)
+            assert capacity["history_used_bytes"]==before["history_used_bytes"]-confirmed["version"]["size_bytes"]
+            assert capacity["total_records"]==before["total_records"]-1
+            assert request("GET",purge_route+"/purge-preview")[0]==404
+            assert request("POST",purge_route+"/purge",{"confirmation":confirmed["confirmation"]})[0]==404
+            assert request("GET","/api/files/download/other.txt")[1]==b"dddd"
+            assert request("GET","/api/files/download/doc.txt")[1]==b"aaaa"
+            # Capacity returns and ordinary replacement can preserve its old
+            # bytes. Free another explicit record so deletion can do the same.
+            assert upload("other.txt",b"eeee")==200
+            assert request("GET","/api/files/download/other.txt")[1]==b"eeee"
+            assert request("DELETE","/api/files/other.txt")[0]==507
+            page=json.loads(request("GET","/api/admin/history")[1])
+            second="/api/admin/history/"+page["versions"][-1]["id"]
+            p2=json.loads(request("GET",second+"/purge-preview")[1])
+            assert request("POST",second+"/purge",{"confirmation":p2["confirmation"]})[0]==200
+            assert request("DELETE","/api/files/other.txt")[0]==200
+            assert request("GET","/api/files/download/other.txt")[0]==404
+            assert request("GET","/api/files/download/doc.txt")[1]==b"aaaa"
+            print("PASS admin-only explicit purge, stale/missing confirmation, restored overwrite/delete capacity, current archive untouched")
+        with running():
+            page=json.loads(request("GET","/api/admin/history")[1])
+            records=[json.loads((d/"version.json").read_bytes()) for d in (state/"archive-history").iterdir()]
+            # One intentionally tampered fixture may still be present; the
+            # metadata size index remains consistent on restart.
+            assert page["total_records"]==len(records)
+            assert page["history_used_bytes"]==sum(v["size_bytes"] for v in records)
+            assert request("GET","/api/files/download/doc.txt")[1]==b"aaaa"
 
 if __name__ == "__main__":
     verify(str(pathlib.Path(sys.argv[1]).resolve()),str(pathlib.Path(sys.argv[2]).resolve()) if len(sys.argv)>2 else None)
+

@@ -370,6 +370,12 @@ def verify(executable: pathlib.Path) -> None:
                            extra_headers={"X-P2P-SHA256":digest or hashlib.sha256(data).hexdigest()})
             def upload_finish(token,id):
                 return req("POST",f"/api/files/upload-resume/finish/{id}",token,b"")
+            def upload_cancel(token,id):
+                return req("DELETE",f"/api/upload-resume/{id}",token)
+            def resume_part(id):
+                return state/"upload-resume"/(id+".part")
+            def resume_meta(id):
+                return state/"upload-resume"/(id+".json")
             payload=(b"0123456789abcdef"*(384*1024))  # 6 MiB
             assert req("POST","/api/files/upload?path=resume-upload.bin",writer["token"],b"old verified")[0]==200
             code,body=upload_start(writer["token"],"resume-upload.bin",payload)
@@ -396,6 +402,11 @@ def verify(executable: pathlib.Path) -> None:
             assert upload_chunk(writer["token"],conflict,0,b"abcdef")[0]==200
             assert req("POST","/api/files/upload?path=conflict.bin",writer["token"],b"new")[0]==200
             assert upload_finish(writer["token"],conflict)[0]==409
+            assert (archive/"conflict.bin").read_bytes()==b"new"
+            assert upload_cancel(other["token"],conflict)[0]==404
+            assert upload_cancel(writer["token"],conflict)[0]==204
+            assert upload_cancel(writer["token"],conflict)[0]==404
+            assert not resume_part(conflict).exists() and not resume_meta(conflict).exists()
             assert (archive/"conflict.bin").read_bytes()==b"new"
             # Each block may be correct by itself but the full file must match.
             code,body=upload_start(writer["token"],"bad-upload.bin",b"good")
@@ -478,6 +489,70 @@ def verify(executable: pathlib.Path) -> None:
             assert json.loads(req("POST",preview_path,master,{"path":path})[1])=={"state":"absent"}
             print("PASS admin-only conflict preview binds exact snapshot and old digest; stale preview rejected; old version retained")
 
+            # P1-2: a disconnected source is identical, but the original
+            # destination changed. One explicitly previewed replacement
+            # must create a new scope, not leave the confirmed overwrite
+            # blocked for the staging TTL or rebind silently.
+            for changed in ("modified","deleted"):
+                path="stale-resume-"+changed+".txt"
+                old_bytes=b"original remote"
+                desired=b"same source bytes"
+                assert req("POST","/api/files/upload?path="+path,master,old_bytes)[0]==200
+                plan={"path":path,"size_bytes":len(desired),"sha256":hashlib.sha256(desired).hexdigest(),
+                      "guarded":True,"base_sha256":hashlib.sha256(old_bytes).hexdigest()}
+                code,body=req("POST","/api/files/upload-resume/start",master,plan)
+                assert code==200,(code,body)
+                stale_id=json.loads(body)["id"]
+                assert upload_chunk(master,stale_id,0,desired[:4])[0]==200
+                if changed=="modified":
+                    replacement=b"edited by other writer"
+                    assert req("POST","/api/files/upload?path="+path,writer["token"],replacement)[0]==200
+                else:
+                    assert req("DELETE","/api/files/"+path,master)[0]==200
+                assert req("POST","/api/files/upload-resume/start",master,plan)[0]==409
+                preview=json.loads(req("POST",preview_path,master,{"path":path})[1])
+                if changed=="modified":
+                    assert preview["state"]=="present"
+                    latest={**plan,"base_sha256":preview["sha256"]}
+                    approved={**latest,"expected_base_version":preview["version"]}
+                    # Even knowing the new digest is not a confirmed preview.
+                    assert req("POST","/api/files/upload-resume/start",master,latest)[0]==409
+                    assert req("POST","/api/files/upload-resume/start",master,
+                               {**approved,"expected_base_version":"0"*64})[0]==409
+                    assert (archive/path).read_bytes()==replacement
+                else:
+                    assert preview=={"state":"absent"}
+                    latest={**plan,"base_sha256":None}
+                    approved={**latest,"expected_base_absent":True}
+                    # Ordinary first-sync absent baseline cannot reset the
+                    # stale stage without the explicit confirmation field.
+                    assert req("POST","/api/files/upload-resume/start",master,latest)[0]==409
+                    assert req("POST","/api/files/upload-resume/start",writer["token"],approved)[0]==403
+                    assert req("POST","/api/files/upload-resume/start",master,
+                               {**approved,"base_sha256":"1"*64})[0]==400
+                    # Reappearance invalidates a previewed absence even
+                    # if the reappearing bytes match the desired source.
+                    assert req("POST","/api/files/upload?path="+path,writer["token"],desired)[0]==200
+                    assert req("POST","/api/files/upload-resume/start",master,approved)[0]==409
+                    assert (archive/path).read_bytes()==desired
+                    assert req("DELETE","/api/files/"+path,master)[0]==200
+                    assert not (archive/path).exists()
+                assert resume_part(stale_id).read_bytes()==desired[:4]
+                code,body=req("POST","/api/files/upload-resume/start",master,approved)
+                assert code==200,(code,body)
+                fresh=json.loads(body)
+                fresh_id=fresh["id"]
+                assert fresh_id!=stale_id and fresh["offset"]==0
+                assert not resume_part(stale_id).exists() and not resume_meta(stale_id).exists()
+                assert upload_chunk(master,stale_id,4,desired[4:])[0]==404
+                assert upload_finish(master,stale_id)[0]==404
+                assert upload_chunk(master,fresh_id,0,desired)[0]==200
+                assert upload_finish(master,fresh_id)[0]==200
+                assert (archive/path).read_bytes()==desired
+                assert req("DELETE","/api/files/"+path,master)[0]==200
+            print("PASS interrupted same-source upload can be explicitly re-previewed after remote modification or deletion; old ID is fenced")
+
+
 
             # Revoked access and actual committed-space changes between
             # staging and finish must not publish an unauthorized/overquota file.
@@ -486,7 +561,70 @@ def verify(executable: pathlib.Path) -> None:
             assert code==200
             revoked_id=json.loads(body)["id"]
             assert upload_chunk(revoked_upload["token"],revoked_id,0,b"abc")[0]==200
-            assert req("DELETE","/api/admin/devices/"+revoked_upload["device"]["id"],master)[0]==204
+            # Snapshot only this isolated fixture's private stage to
+            # simulate a crash between durable revoke and cleanup below.
+            revoked_meta_before=resume_meta(revoked_id).read_bytes()
+            revoked_part_before=resume_part(revoked_id).read_bytes()
+            # Fill the bounded staging slots with idle partials from this
+            # one device. The original writer's unrelated resume must stay.
+            idle_ids=[]
+            def add_idle():
+                path=f"idle-revoked-{len(idle_ids)}-{secrets.token_hex(4)}.bin"
+                code,body=upload_start(revoked_upload["token"],path,b"idle bytes")
+                assert code==200,(code,body)
+                idle_ids.append(json.loads(body)["id"])
+            while len(list((state/"upload-resume").glob("*.json")))<8:
+                add_idle()
+            assert idle_ids
+            assert upload_start(other["token"],"staging-fairness.bin",b"healthy")[0]==507
+            assert upload_cancel(active_reader["token"],idle_ids[0])[0]==403
+            assert upload_cancel(other["token"],idle_ids[0])[0]==404
+            own=idle_ids.pop()
+            assert upload_cancel(revoked_upload["token"],own)[0]==204
+            assert not resume_meta(own).exists()
+            code,body=upload_start(other["token"],"staging-fairness.bin",b"healthy")
+            assert code==200,(code,body)
+            admin_cancel_id=json.loads(body)["id"]
+            assert upload_cancel(master,admin_cancel_id)[0]==204
+            assert not resume_part(admin_cancel_id).exists()
+            # The cancel route must not shadow legitimate archive paths
+            # under upload-resume/, including names that look like IDs.
+            archive_name="upload-resume/"+revoked_id
+            assert req("POST","/api/files/upload?path="+archive_name,master,b"archive file")[0]==200
+            assert req("DELETE","/api/files/"+archive_name,master)[0]==200
+            assert resume_meta(revoked_id).exists()
+            add_idle()
+            assert upload_start(other["token"],"staging-fairness.bin",b"healthy")[0]==507
+
+            # Revoke while a same-path chunk is actively reading its body.
+            # A read-only preview probe shows when that lease is in force.
+            inflight=http.client.HTTPConnection("127.0.0.1",port,timeout=4)
+            inflight.putrequest("POST",f"/api/files/upload-resume/chunk/{revoked_id}?offset=3")
+            inflight.putheader("Authorization","Bearer "+revoked_upload["token"])
+            inflight.putheader("Content-Length","3")
+            inflight.putheader("X-P2P-SHA256",hashlib.sha256(b"def").hexdigest())
+            inflight.endheaders()
+            inflight.send(b"d")
+            try:
+                wait_for(lambda: req("POST",preview_path,master,{"path":"revoked-resume.bin"})[0]==503,
+                         "resume chunk did not acquire path lease")
+                assert upload_cancel(master,revoked_id)[0]==503
+                assert req("DELETE","/api/admin/devices/"+revoked_upload["device"]["id"],master)[0]==204
+                assert all(not resume_part(i).exists() and not resume_meta(i).exists() for i in idle_ids)
+                assert resume_part(resume_id).exists(), "unrelated writer's staging lost"
+                # The active stage is protected until its lease drains, but
+                # healthy writers have regained the other slots immediately.
+                assert resume_part(revoked_id).exists()
+                code,body=upload_start(other["token"],"staging-fairness.bin",b"healthy")
+                assert code==200,(code,body)
+                assert upload_cancel(other["token"],json.loads(body)["id"])[0]==204
+                inflight.send(b"ef")
+                assert inflight.getresponse().status==403
+            finally:
+                inflight.close()
+            wait_for(lambda: not resume_part(revoked_id).exists() and not resume_meta(revoked_id).exists(),
+                     "revoked active stage leaked after lease drained")
+            print("PASS owner/admin cancellation isolates live grants; revoke frees idle staging capacity and drains active lease safely")
             # Earlier negative tests may trigger the configured source budget;
             # an explicit 429 is also a denial, never an authorized commit.
             assert upload_chunk(revoked_upload["token"],revoked_id,3,b"def")[0] in (401,403,429)
@@ -544,8 +682,13 @@ def verify(executable: pathlib.Path) -> None:
             unfinished.close()
             assert orphan.exists(), "crash did not leave a stage"
             assert (archive/"crash.txt").read_bytes()==b"verified old"
+            # A simulated previously persisted private stage belonging to
+            # the durably revoked upload owner must not survive startup.
+            resume_meta(revoked_id).write_bytes(revoked_meta_before)
+            resume_part(revoked_id).write_bytes(revoked_part_before)
 
         with running():
+            assert not resume_meta(revoked_id).exists() and not resume_part(revoked_id).exists()
             assert not orphan.exists() and not stages()
             assert (archive/"crash.txt").read_bytes()==b"verified old"
             assert json.loads(req("GET","/api/settings/cleanup",master)[1]) == policy
@@ -593,3 +736,4 @@ def verify(executable: pathlib.Path) -> None:
 
 if __name__ == "__main__":
     verify(pathlib.Path(sys.argv[1]).resolve())
+
