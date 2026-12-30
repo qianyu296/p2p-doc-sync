@@ -91,6 +91,13 @@ jobs:
       - name: Opt-in large-file interruption experiment
         if: github.event_name == 'workflow_dispatch'
         run: python3 crates/server/large_resume_lab.py target/debug/archive-server target/debug/archive-upload-client-lab
+      - name: Opt-in large native direct and forced private relay recovery
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          P2P_LARGE_LAB: '1'
+        run: |
+          cargo test --locked -p shared-core trusted_p2p::tests::real_interrupted_native_resume_persists_partial_and_retries -- --ignored --nocapture
+          cargo test --locked -p shared-core trusted_p2p::tests::real_self_hosted_relay_only_transfer_and_allowlist -- --ignored --nocapture
       - name: Summarize isolated connection metrics
         if: always()
         run: |
