@@ -405,6 +405,39 @@ def verify(executable: pathlib.Path) -> None:
             assert upload_finish(writer["token"],bad)[0]==422
             assert not (archive/"bad-upload.bin").exists()
             print("PASS resumable upload validates chunk digest/offset, full hash, owner isolation and changed destination")
+            # Guarded desktop synchronization must never silently replace a
+            # remote edit or resurrect a remotely deleted confirmed file.
+            def guarded_start(path,data,baseline=None):
+                return req("POST","/api/files/upload-resume/start",writer["token"],
+                           {"path":path,"size_bytes":len(data),"sha256":hashlib.sha256(data).hexdigest(),
+                            "guarded":True,"base_sha256":baseline})
+            assert req("POST","/api/files/upload?path=guarded.txt",writer["token"],b"baseline")[0]==200
+            assert guarded_start("guarded.txt",b"local edit")[0]==409
+            assert (archive/"guarded.txt").read_bytes()==b"baseline"
+            code,body=guarded_start("guarded.txt",b"local edit",hashlib.sha256(b"baseline").hexdigest())
+            assert code==200,(code,body)
+            guarded_id=json.loads(body)["id"]
+            assert upload_chunk(writer["token"],guarded_id,0,b"local edit")[0]==200
+            assert upload_finish(writer["token"],guarded_id)[0]==200
+            assert (archive/"guarded.txt").read_bytes()==b"local edit"
+            previous=hashlib.sha256(b"local edit").hexdigest()
+            assert req("POST","/api/files/upload?path=guarded.txt",writer["token"],b"remote edit")[0]==200
+            assert guarded_start("guarded.txt",b"new local",previous)[0]==409
+            assert (archive/"guarded.txt").read_bytes()==b"remote edit"
+            assert req("DELETE","/api/files/guarded.txt",master)[0]==200
+            assert guarded_start("guarded.txt",b"new local",previous)[0]==409
+            assert not (archive/"guarded.txt").exists()
+            code,body=guarded_start("guarded-new.txt",b"new")
+            assert code==200
+            guarded_id=json.loads(body)["id"]
+            assert upload_chunk(writer["token"],guarded_id,0,b"new")[0]==200
+            assert upload_finish(writer["token"],guarded_id)[0]==200
+            # If exact bytes already exist, first guarded retry is idempotent.
+            code,body=guarded_start("guarded-new.txt",b"new")
+            assert code==200 and json.loads(body)["completed"]
+            assert req("DELETE","/api/files/guarded-new.txt",master)[0]==200
+            print("PASS guarded first sync conflict, matched baseline update, remote edit/delete protection and idempotency")
+
             # Revoked access and actual committed-space changes between
             # staging and finish must not publish an unauthorized/overquota file.
             revoked_upload=issue("revoke staged upload",role_writer)

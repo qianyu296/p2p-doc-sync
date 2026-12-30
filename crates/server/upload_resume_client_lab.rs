@@ -17,7 +17,7 @@ async fn main() {
         .build()
         .unwrap();
     let result = archive_upload::upload(
-        &client, &args[1], &args[2], &mut file, &args[4], size, &digest,
+        &client, &args[1], &args[2], &mut file, &args[4], size, &digest, None,
     )
     .await;
     let result = match result {
