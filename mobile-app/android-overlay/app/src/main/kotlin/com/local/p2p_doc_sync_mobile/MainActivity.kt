@@ -6,6 +6,7 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
@@ -27,11 +28,52 @@ class MainActivity : FlutterActivity() {
     private val updater = Executors.newSingleThreadExecutor()
     private val installing = AtomicBoolean(false)
     private val documents by lazy { DocumentActions(this) }
+    private val inbound by lazy { InboundDocuments(this) }
+    private var handledInboundShare = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        val original = intent
+        val isShare = InboundDocuments.isShare(original)
+        handledInboundShare = savedInstanceState?.getBoolean("p2p.inboundHandled", false) ?: false
+        // Keep the grant-bearing original for the local receiver only. Do not
+        // propagate its content URI into Flutter's deep-link/plugin handling.
+        if (isShare) setIntent(Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN))
+        super.onCreate(savedInstanceState)
+        if (isShare && !handledInboundShare && original != null) {
+            handledInboundShare = true
+            inbound.acceptShare(original)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        if (InboundDocuments.isShare(intent)) {
+            val clean = Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN)
+            setIntent(clean)
+            super.onNewIntent(clean)
+            handledInboundShare = true
+            inbound.acceptShare(intent)
+        } else {
+            setIntent(intent)
+            super.onNewIntent(intent)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        inbound.activate()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("p2p.inboundHandled", handledInboundShare)
+        super.onSaveInstanceState(outState)
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         documents.install(MethodChannel(flutterEngine.dartExecutor.binaryMessenger,
             "com.local.p2p_doc_sync_mobile/documents"))
+        inbound.install(MethodChannel(flutterEngine.dartExecutor.binaryMessenger,
+            "com.local.p2p_doc_sync_mobile/inbound_documents"))
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger,
             "com.local.p2p_doc_sync_mobile/app_update").setMethodCallHandler { call, result ->
             when (call.method) {
@@ -199,11 +241,13 @@ class MainActivity : FlutterActivity() {
 
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (!documents.onActivityResult(requestCode, resultCode, data))
+        if (!inbound.onActivityResult(requestCode, resultCode, data) &&
+            !documents.onActivityResult(requestCode, resultCode, data))
             super.onActivityResult(requestCode, resultCode, data)
     }
 
     override fun onDestroy() {
+        inbound.destroy()
         documents.destroy()
         updater.shutdown()
         super.onDestroy()
