@@ -289,6 +289,32 @@ async fn copy_conflict_revision(
 }
 
 #[tauri::command]
+async fn preview_conflict_overwrite(
+    state: tauri::State<'_, Arc<PcState>>, path: String, action_id: String,
+) -> Result<sync::OverwritePreviewView, String> {
+    let manager = state.sync_manager.read().await.clone()
+        .ok_or_else(|| "同步组件正在初始化".to_string())?;
+    let sb = state.sandbox.read().await.clone()
+        .ok_or_else(|| "未配置共享文件夹".to_string())?;
+    manager.preview_overwrite(sb, path, action_id).await
+}
+#[tauri::command]
+async fn confirm_conflict_overwrite(
+    state: tauri::State<'_, Arc<PcState>>, nonce: String,
+) -> Result<(), String> {
+    let manager = state.sync_manager.read().await.clone()
+        .ok_or_else(|| "同步组件正在初始化".to_string())?;
+    manager.confirm_overwrite(nonce).await
+}
+#[tauri::command]
+async fn cancel_conflict_overwrite(state: tauri::State<'_, Arc<PcState>>) -> Result<(), String> {
+    let manager = state.sync_manager.read().await.clone()
+        .ok_or_else(|| "同步组件正在初始化".to_string())?;
+    manager.cancel_overwrite().await;
+    Ok(())
+}
+
+#[tauri::command]
 async fn retry_sync_pending(state: tauri::State<'_, Arc<PcState>>) -> Result<(), String> {
     let manager = state
         .sync_manager
@@ -966,6 +992,9 @@ fn main() {
             retry_sync_pending,
             keep_remote_revision,
             copy_conflict_revision,
+            preview_conflict_overwrite,
+            confirm_conflict_overwrite,
+            cancel_conflict_overwrite,
             toggle_sync_pause,
             list_shared_files,
             fetch_server_quota,

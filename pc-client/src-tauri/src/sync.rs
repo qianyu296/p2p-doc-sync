@@ -1,6 +1,6 @@
 use crate::config::PcConfig;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use shared_core::sync_journal::{
     unix_ms, ConflictInfo, FileStamp, JournalScope, QueueSummary, SyncJournal,
 };
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tracing::{info, warn};
 
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(120);
@@ -66,10 +66,61 @@ pub struct SyncStatusEvent {
     pub quota: Option<QuotaStatus>,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum RemotePreview {
+    Absent,
+    Present { version: String, sha256: String, size_bytes: u64 },
+}
+impl RemotePreview {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Absent => true,
+            Self::Present { version, sha256, .. } =>
+                shared_core::integrity::is_valid_sha256(version) &&
+                shared_core::integrity::is_valid_sha256(sha256),
+        }
+    }
+    fn baseline(&self) -> Option<&str> {
+        match self { Self::Absent => None, Self::Present { sha256, .. } => Some(sha256) }
+    }
+    fn version(&self) -> Option<&str> {
+        match self { Self::Absent => None, Self::Present { version, .. } => Some(version) }
+    }
+    fn size(&self) -> Option<u64> {
+        match self { Self::Absent => None, Self::Present { size_bytes, .. } => Some(*size_bytes) }
+    }
+}
+#[derive(Serialize)]
+pub struct OverwritePreviewView {
+    nonce: String,
+    local_size_bytes: u64,
+    remote_size_bytes: Option<u64>,
+}
+struct OverwriteIntent {
+    nonce: String,
+    path: String,
+    action_id: String,
+    root: String,
+    url: String,
+    token: String,
+    remote: RemotePreview,
+    local_sha256: String,
+    created: Instant,
+}
+impl OverwriteIntent {
+    fn matches(&self, cfg: &PcConfig) -> bool {
+        self.created.elapsed() <= Duration::from_secs(120) &&
+        cfg.shared_dir.as_deref() == Some(self.root.as_str()) &&
+        cfg.server_url == self.url && cfg.auth_token == self.token
+    }
+}
+
 struct DeferAction {
     path: String,
     action_id: String,
     copy: bool,
+    overwrite: Option<OverwriteIntent>,
     created: Instant,
     reply: oneshot::Sender<Result<Option<String>, String>>,
 }
@@ -83,6 +134,7 @@ pub struct SyncManager {
     force_scan: Arc<AtomicBool>,
     retry_requested: Arc<AtomicBool>,
     status: Arc<RwLock<SyncQueueStatus>>,
+    overwrite_intent: Mutex<Option<OverwriteIntent>>,
 }
 
 impl SyncManager {
@@ -160,6 +212,7 @@ impl SyncManager {
             force_scan,
             retry_requested,
             status,
+            overwrite_intent: Mutex::new(None),
         })
     }
 
@@ -197,21 +250,24 @@ impl SyncManager {
         path: String,
         action_id: String,
         copy: bool,
+        overwrite: Option<OverwriteIntent>,
     ) -> Result<Option<String>, String> {
         if path.len() > 4096 || !shared_core::integrity::is_valid_sha256(&action_id) {
             return Err("无效冲突任务".into());
         }
+        let long_action = copy || overwrite.is_some();
         let (reply, rx) = oneshot::channel();
         self.defer_tx
             .try_send(DeferAction {
                 path,
                 action_id,
                 copy,
+                overwrite,
                 created: Instant::now(),
                 reply,
             })
             .map_err(|_| "同步任务繁忙，请稍后重试".to_string())?;
-        let wait = if copy {
+        let wait = if long_action {
             Duration::from_secs(4 * 3600 + 180)
         } else {
             Duration::from_secs(30)
@@ -222,14 +278,93 @@ impl SyncManager {
             .map_err(|_| "同步任务暂不可用".to_string())?
     }
     pub async fn keep_remote(&self, path: String, action_id: String) -> Result<(), String> {
-        self.conflict_choice(path, action_id, false)
+        self.conflict_choice(path, action_id, false, None)
             .await
             .map(|_| ())
     }
     pub async fn copy_conflict(&self, path: String, action_id: String) -> Result<String, String> {
-        self.conflict_choice(path, action_id, true)
+        self.conflict_choice(path, action_id, true, None)
             .await?
             .ok_or_else(|| "未确认副本保存，请刷新状态".to_string())
+    }
+
+    async fn still_conflict(&self, path: &str, action_id: &str) -> bool {
+        let state = self.status.read().await;
+        state.available && state.conflict_actions.iter().any(|item|
+            item.relative_path == path && item.action_id == action_id)
+    }
+
+    pub async fn preview_overwrite(
+        &self, sb: SharedSandbox, path: String, action_id: String,
+    ) -> Result<OverwritePreviewView, String> {
+        *self.overwrite_intent.lock().await = None;
+        if !self.still_conflict(&path, &action_id).await {
+            return Err("冲突任务已变化，请刷新".into());
+        }
+        let cfg = self.config.read().await.clone();
+        crate::config::validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+        let root = sb.root().to_str().ok_or_else(|| "共享范围不可用".to_string())?.to_owned();
+        if cfg.shared_dir.as_deref() != Some(root.as_str()) {
+            return Err("共享范围已变化，请刷新".into());
+        }
+        let source = sb.open_read(&path).map_err(|_| "源文件不可访问".to_string())?;
+        let mut opened = tokio::fs::File::from_std(source);
+        let (local_size, local_sha256) = shared_core::integrity::hash_open_file_and_rewind(&mut opened)
+            .await.map_err(|_| "本地文件无法校验".to_string())?;
+        let mut response = crate::config::archive_upload_client()
+            .map_err(|_| "归档连接暂不可用".to_string())?
+            .post(format!("{}/api/admin/conflict-preview", cfg.server_url.trim_end_matches('/')))
+            .bearer_auth(&cfg.auth_token)
+            .json(&serde_json::json!({"path":path}))
+            .send().await.map_err(|_| "无法查询远端版本".to_string())?;
+        if !response.status().is_success() {
+            return Err(match response.status().as_u16() {
+                401 | 403 => "仅管理员可明确覆盖远端",
+                404 => "服务器不支持明确覆盖预览",
+                409 => "远端文件正在变化，请重试预览",
+                507 => "远端文件超过预览容量",
+                _ => "远端版本暂不可用，请稍后重试",
+            }.into());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "远端预览读取失败".to_string())? {
+            if bytes.len().saturating_add(chunk.len()) > 65536 {
+                return Err("远端预览响应过大".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let remote: RemotePreview = serde_json::from_slice(&bytes)
+            .map_err(|_| "远端预览格式不符合预期".to_string())?;
+        if !remote.valid() || !self.still_conflict(&path, &action_id).await {
+            return Err("冲突任务已变化，请重新预览".into());
+        }
+        let remote_size_bytes = remote.size();
+        let nonce = shared_core::integrity::sha256_hex(&rand::random::<[u8; 32]>());
+        let intent = OverwriteIntent {
+            nonce: nonce.clone(), path, action_id, root, url: cfg.server_url,
+            token: cfg.auth_token, remote, local_sha256, created: Instant::now(),
+        };
+        let current = self.config.read().await;
+        if !intent.matches(&current) {
+            return Err("服务器或共享路径已变化，请重新预览".into());
+        }
+        *self.overwrite_intent.lock().await = Some(intent);
+        Ok(OverwritePreviewView { nonce, local_size_bytes: local_size, remote_size_bytes })
+    }
+
+    pub async fn confirm_overwrite(&self, nonce: String) -> Result<(), String> {
+        let cfg = self.config.read().await.clone();
+        let intent = self.overwrite_intent.lock().await.take()
+            .ok_or_else(|| "覆盖预览已失效，请重新预览".to_string())?;
+        if intent.nonce != nonce || !intent.matches(&cfg) {
+            return Err("覆盖预览已失效，请重新预览".into());
+        }
+        self.conflict_choice(intent.path.clone(), intent.action_id.clone(), false, Some(intent))
+            .await.map(|_| ())
+    }
+
+    pub async fn cancel_overwrite(&self) {
+        *self.overwrite_intent.lock().await = None;
     }
 
     pub async fn queue_status(&self) -> SyncQueueStatus {
@@ -526,7 +661,19 @@ async fn run_sync_worker(
                 } else {
                     None
                 };
-                let digest = if let Some(target) = destination.as_deref() {
+                let digest = if let Some(intent) = action.overwrite.as_ref() {
+                    {
+                        let latest = config.read().await;
+                        if !intent.matches(&latest) || !intent.matches(&cfg) || action.reply.is_closed() {
+                            return Err("覆盖预览过期或同步范围变化，请重新确认".into());
+                        }
+                    }
+                    upload_single_file(&app, &client, &cfg, file, &action.path,
+                        UploadGuard { base_sha256: intent.remote.baseline(),
+                            base_version: intent.remote.version(),
+                            local_sha256: Some(&intent.local_sha256) })
+                        .await.map_err(|failure| failure.message)?
+                } else if let Some(target) = destination.as_deref() {
                     {
                         let latest = config.read().await;
                         if latest.shared_dir.as_deref() != Some(root)
@@ -539,7 +686,7 @@ async fn run_sync_worker(
                     }
                     // Guarded upload without any remote baseline: a different
                     // existing destination is a conflict, never an overwrite.
-                    upload_single_file(&app, &client, &cfg, file, target, None)
+                    upload_single_file(&app, &client, &cfg, file, target, UploadGuard::default())
                         .await
                         .map_err(|failure| failure.message)?
                 } else {
@@ -554,7 +701,7 @@ async fn run_sync_worker(
                     .ok()
                     .and_then(|f| f.metadata().ok())
                     .and_then(|m| FileStamp::from_metadata(&m).ok());
-                if current != Some(stamp) || action.reply.is_closed() {
+                if action.overwrite.is_none() && (current != Some(stamp) || action.reply.is_closed()) {
                     return Err(if action.copy {
                         "副本可能已保存，但源文件或操作变化；原冲突仍保留，请刷新".into()
                     } else {
@@ -568,7 +715,9 @@ async fn run_sync_worker(
                 {
                     return Err("同步范围已变化，请刷新列表".into());
                 }
-                let saved = if let Some(target) = destination.as_ref() {
+                let saved = if action.overwrite.is_some() {
+                    j.complete_conflict_overwrite(&action.path, &action.action_id, digest, current, unix_ms())
+                } else if let Some(target) = destination.as_ref() {
                     j.defer_conflict_copy(&action.path, &action.action_id, digest, target.clone())
                 } else {
                     j.defer_conflict(&action.path, &action.action_id, digest)
@@ -586,7 +735,9 @@ async fn run_sync_worker(
                     Some(j),
                     paused,
                     true,
-                    if action.copy {
+                    if action.overwrite.is_some() {
+                        "已明确覆盖并安全确认远端版本"
+                    } else if action.copy {
                         "已安全保存副本，本地及原远端文件保持不变"
                     } else {
                         "已保留远端，本地文件原样保留"
@@ -677,7 +828,7 @@ async fn run_sync_worker(
             &cfg,
             opened,
             &task.relative_path,
-            baseline.as_deref(),
+            UploadGuard { base_sha256: baseline.as_deref(), ..UploadGuard::default() },
         )
         .await
         {
@@ -784,13 +935,20 @@ fn relative_watch_path(root: &Path, path: &Path) -> Option<String> {
     None
 }
 
+#[derive(Default)]
+struct UploadGuard<'a> {
+    base_sha256: Option<&'a str>,
+    base_version: Option<&'a str>,
+    local_sha256: Option<&'a str>,
+}
+
 async fn upload_single_file(
     app: &AppHandle,
     client: &reqwest::Client,
     cfg: &PcConfig,
     opened: std::fs::File,
     rel_path: &str,
-    base_sha256: Option<&str>,
+    guard: UploadGuard<'_>,
 ) -> Result<String, UploadFailure> {
     crate::config::validate_archive_settings(&cfg.server_url, &cfg.auth_token).map_err(
         |message| UploadFailure {
@@ -808,6 +966,13 @@ async fn upload_single_file(
             minimum_delay: Duration::from_secs(5),
         })?;
 
+    if guard.local_sha256.is_some_and(|expected| expected != digest.as_str()) {
+        return Err(UploadFailure {
+            state: "conflict",
+            message: "本地内容已变化，明确覆盖需要重新预览".into(),
+            minimum_delay: MAX_RETRY_DELAY,
+        });
+    }
     use crate::archive_upload::UploadTransferError;
     let result = crate::archive_upload::upload(
         client,
@@ -817,7 +982,8 @@ async fn upload_single_file(
         rel_path,
         content_len,
         &digest,
-        base_sha256,
+        guard.base_sha256,
+        guard.base_version,
         |progress| {
             let _ = app.emit(
                 "upload-progress",

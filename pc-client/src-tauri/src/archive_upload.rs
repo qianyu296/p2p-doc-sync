@@ -53,6 +53,7 @@ async fn checked(response: reqwest::Response) -> Result<reqwest::Response, Uploa
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn upload(
     client: &reqwest::Client,
     base: &str,
@@ -62,13 +63,19 @@ pub(crate) async fn upload(
     size: u64,
     digest: &str,
     base_sha256: Option<&str>,
+    expected_base_version: Option<&str>,
     mut report: impl FnMut(UploadProgress) + Send,
 ) -> Result<Outcome, UploadTransferError> {
     let root = format!("{}/api/files/upload-resume", base.trim_end_matches('/'));
+    let mut body = serde_json::json!({"path":path,"size_bytes":size,"sha256":digest,"guarded":true,"base_sha256":base_sha256});
+    // Leave the new field absent for normal uploads to preserve old-server compatibility.
+    if let Some(version) = expected_base_version {
+        body["expected_base_version"] = serde_json::Value::String(version.into());
+    }
     let start = client
         .post(format!("{root}/start"))
         .bearer_auth(token)
-        .json(&serde_json::json!({"path":path,"size_bytes":size,"sha256":digest,"guarded":true,"base_sha256":base_sha256}))
+        .json(&body)
         .timeout(Duration::from_secs(4 * 3600))
         .send()
         .await
