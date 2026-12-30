@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:crypto/crypto.dart';
 
 import 'models.dart';
+import 'resume_cache_hygiene.dart';
 import 'transfer_failure.dart';
 
 /// Keep this bootstrap format in sync with Rust's shared-core protocol.
@@ -67,7 +68,16 @@ class ArchiveApiClient {
   /// App-private cache; a restart may reuse only the same origin, credential
   /// and relative path. The system is allowed to evict this cache.
   final Directory? resumeRoot;
-  static final _active = <String>{};
+  /// App startup/resume maintenance of the dedicated archive partial root.
+  /// Neither open documents nor destination files belong to this root.
+  static Future<void> pruneResumeCache(Directory root) async {
+    final segments = root.uri.pathSegments.where((segment) => segment.isNotEmpty);
+    if (segments.isEmpty || segments.last != 'archive-resume') {
+      throw const FormatException('无效的存档续传缓存目录');
+    }
+    await ArchiveResumeLease.prune(root);
+  }
+
 
   ArchiveApiClient({
     required String baseUrl,
@@ -244,31 +254,50 @@ class ArchiveApiClient {
         .toString();
     final persistent = resumeRoot != null;
     final dir = persistent
-        ? await resumeRoot!.create(recursive: true)
+        ? resumeRoot!
         : await destination.parent.createTemp('.p2p-download-');
-    final prefix = '${dir.absolute.path}${Platform.pathSeparator}$key';
-    final partial = File('$prefix.part');
-    final manifest = File('$prefix.json');
-    final newManifest = File('$prefix.json.tmp');
-    RandomAccessFile? lock;
-    if (!_active.add(prefix)) {
-      throw StateError('此文件正在下载');
-    }
-    Future<void> discard() async {
-      for (final file in [partial, manifest, newManifest]) {
-        if (await file.exists()) await file.delete();
-      }
-    }
+    ArchiveResumeLease? lease;
 
     try {
-      lock = await File('$prefix.lock').open(mode: FileMode.append);
-      await lock.lock(FileLock.exclusive);
+      if (persistent) {
+        // Validate the destination BEFORE cache maintenance might run. A
+        // caller must never place a user-visible document in the cache root.
+        var type = await FileSystemEntity.type(dir.path, followLinks: false);
+        if (type == FileSystemEntityType.notFound) {
+          await dir.create(recursive: true);
+          type = await FileSystemEntity.type(dir.path, followLinks: false);
+        }
+        if (type != FileSystemEntityType.directory) {
+          throw const FileSystemException('无效的存档续传缓存目录');
+        }
+        var cache = await dir.resolveSymbolicLinks();
+        var destDir = await destination.parent.resolveSymbolicLinks();
+        if (Platform.isWindows) {
+          cache = cache.toLowerCase();
+          destDir = destDir.toLowerCase();
+        }
+        if (destDir == cache ||
+            destDir.startsWith('$cache${Platform.pathSeparator}')) {
+          throw const FormatException('目标文件不能位于续传缓存目录');
+        }
+      }
+      final held = await ArchiveResumeLease.acquire(
+        dir, key, maintain: persistent,
+      );
+      lease = held;
+      final partial = held.partial;
+      final manifest = held.manifest;
+      final newManifest = held.newManifest;
+      Future<void> discard() => held.discard();
       for (var attempt = 0; attempt < 2; attempt++) {
         String? version;
         int? savedSize;
         var offset = 0;
         try {
           if (await partial.exists() && await manifest.exists()) {
+            if (await manifest.length() > 4096) {
+              throw const FormatException('Invalid partial manifest');
+            }
             final saved = jsonDecode(await manifest.readAsString()) as Map;
             version = saved['version'] as String;
             savedSize = saved['size'] as int;
@@ -442,9 +471,8 @@ class ArchiveApiClient {
       throw const FormatException('文件版本已变化，请重试下载');
     } finally {
       try {
-        await lock?.close();
+        await lease?.release();
       } finally {
-        _active.remove(prefix);
         if (!persistent) {
           try {
             await dir.delete(recursive: true);

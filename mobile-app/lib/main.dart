@@ -209,6 +209,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool _advancedOpen = false;
   final _searchController = TextEditingController();
   bool _resumingNetwork = false;
+  bool _pruningCaches = false;
 
   final _serverUrlController = TextEditingController();
   final _tokenController = TextEditingController();
@@ -255,12 +256,30 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _initialize();
+    unawaited(_pruneDownloadCaches());
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && _archiveLoaded) {
-      unawaited(_onAppResumed());
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_pruneDownloadCaches());
+      if (_archiveLoaded) unawaited(_onAppResumed());
+    }
+  }
+
+  Future<void> _pruneDownloadCaches() async {
+    if (_pruningCaches) return;
+    _pruningCaches = true;
+    try {
+      final tmp = await getTemporaryDirectory();
+      await Future.wait<void>([
+        ArchiveApiClient.pruneResumeCache(Directory('${tmp.path}/archive-resume')),
+        RustBridge.pruneResumeCache(),
+      ]);
+    } catch (_) {
+      // Cache hygiene must not gate pairing, startup or access to valid files.
+    } finally {
+      _pruningCaches = false;
     }
   }
 

@@ -199,6 +199,32 @@ class RustBridge {
     if (result['ok'] != true) throw StateError('P2P 网络刷新暂不可用');
   });
 
+  /// Scan the private native P2P partial cache in a worker isolate. Existing
+  /// older native libraries may not export the optional maintenance ABI.
+  static Future<void> pruneResumeCache() async {
+    final root = '${(await getTemporaryDirectory()).path}/p2p-resume';
+    await Isolate.run(() {
+      final lib = _openLibrary();
+      _ParseQrDart fn;
+      try {
+        fn = lib.lookupFunction<_ParseQrC, _ParseQrDart>(
+          'mobile_core_prune_resume_cache',
+        );
+      } on ArgumentError {
+        return;
+      }
+      final path = root.toNativeUtf8();
+      try {
+        final result = _decodeAndFree(lib, fn(path));
+        if (result['ok'] != true) {
+          throw StateError('P2P 缓存清理暂不可用');
+        }
+      } finally {
+        calloc.free(path);
+      }
+    });
+  }
+
   static LanQrPayload parseQr(String rawJson) {
     final lib = _openLibrary();
     final fn = lib.lookupFunction<_ParseQrC, _ParseQrDart>(
