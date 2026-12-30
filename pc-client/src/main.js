@@ -391,10 +391,11 @@ const historyMore=document.getElementById("historyMore");
 const historyPath=document.getElementById("historyPath");
 const historyRestore=document.getElementById("historyRestore");
 const historyCancel=document.getElementById("historyCancel");
-let historyAfter=null, historyFilter=null, historyGeneration=0, historyNonce=null, historyBusy=false;
+const historyPurge=document.getElementById("historyPurge");
+let historyAfter=null, historyFilter=null, historyGeneration=0, historyNonce=null, historyBusy=false, historyAction=null;
 function resetHistory() {
   historyGeneration++;
-  historyAfter=null; historyFilter=null; historyNonce=null; historyPanel.hidden=true; historyMore.hidden=true;
+  historyAfter=null; historyFilter=null; historyNonce=null; historyAction=null; historyPanel.hidden=true; historyMore.hidden=true;
   historyBody.replaceChildren();
   historyStatus.textContent="按需查看已保存的旧版本和回收站记录";
 }
@@ -406,14 +407,14 @@ function historyEmpty(text) {
 function setHistoryBusy(busy) {
   historyBusy=busy; historyRefresh.disabled=busy; historyMore.disabled=busy; historyPath.disabled=busy;
   document.getElementById("saveServerBtn").disabled=busy;
-  historyRestore.disabled=busy; historyCancel.disabled=busy;
+  historyRestore.disabled=busy; historyPurge.disabled=busy; historyCancel.disabled=busy;
   for(const button of historyBody.querySelectorAll("button"))button.disabled=busy;
 }
 async function readHistory(more=false){
   if(!invoke || historyBusy)return;
   const generation=++historyGeneration;
   if(!more){historyFilter=historyPath.value.trim()||null;historyAfter=null;}
-  historyNonce=null; historyPanel.hidden=true;
+  historyNonce=null; historyAction=null; historyPanel.hidden=true;
   setHistoryBusy(true);
   try{
     await invoke("cancel_history_restore");
@@ -433,7 +434,10 @@ async function readHistory(more=false){
       const cell=document.createElement("td"),button=document.createElement("button");
       button.className="secondary";button.textContent="预览恢复";
       button.addEventListener("click",()=>previewHistory(v.id));
-      cell.append(button);row.append(cell);historyBody.append(row);
+      const purge=document.createElement("button");
+      purge.className="secondary";purge.textContent="预览永久删除";
+      purge.addEventListener("click",()=>previewHistoryPurge(v.id));
+      cell.append(button,purge);row.append(cell);historyBody.append(row);
     }
   }catch(err){if(generation===historyGeneration){historyAfter=null;historyMore.hidden=true;historyEmpty("历史暂不可用");historyStatus.textContent=String(err);}}
   finally{setHistoryBusy(false);}
@@ -441,11 +445,11 @@ async function readHistory(more=false){
 async function previewHistory(id){
   if(!invoke || historyBusy)return;
   const generation=++historyGeneration;
-  historyNonce=null;historyPanel.hidden=true;setHistoryBusy(true);
+  historyNonce=null;historyAction=null;historyPanel.hidden=true;setHistoryBusy(true);
   try{
     const view=await invoke("preview_history_restore",{id});
     if(generation!==historyGeneration)return;
-    historyNonce=view.nonce;
+    historyNonce=view.nonce;historyAction="restore";historyRestore.hidden=false;historyPurge.hidden=true;
     document.getElementById("historyPreviewText").textContent=`恢复 ${view.version.relative_path} 的 ${new Date(view.version.saved_at*1000).toLocaleString()} 版本（${formatSize(view.version.size_bytes)}）。`+
       (view.current_exists?"当前服务器文件会先保存为历史版本，再替换。":"目标已不存在，将恢复原路径。")+
       " 本地文件不变，预览2分钟内有效。";
@@ -453,16 +457,30 @@ async function previewHistory(id){
   }catch(err){if(generation===historyGeneration)historyStatus.textContent=String(err);}
   finally{setHistoryBusy(false);}
 }
+async function previewHistoryPurge(id){
+  if(!invoke || historyBusy)return;
+  const generation=++historyGeneration;
+  historyNonce=null;historyAction=null;historyPanel.hidden=true;setHistoryBusy(true);
+  try{
+    const view=await invoke("preview_history_purge",{id});
+    if(generation!==historyGeneration)return;
+    historyNonce=view.nonce;historyAction="purge";historyRestore.hidden=true;historyPurge.hidden=false;
+    document.getElementById("historyPreviewText").textContent=`永久删除 ${view.version.relative_path} 的 ${new Date(view.version.saved_at*1000).toLocaleString()} 历史版本（释放 ${formatSize(view.version.size_bytes)}）。`+
+      " 此历史版本将不可恢复，服务器当前文件与本地文件均不会被修改。预览2分钟内有效。";
+    historyPanel.hidden=false;
+  }catch(err){if(generation===historyGeneration)historyStatus.textContent=String(err);}
+  finally{setHistoryBusy(false);}
+}
 historyRefresh.addEventListener("click",()=>readHistory());
 historyMore.addEventListener("click",()=>readHistory(true));
 historyCancel.addEventListener("click",async()=>{
-  historyGeneration++;historyNonce=null;historyPanel.hidden=true;
+  historyGeneration++;historyNonce=null;historyAction=null;historyPanel.hidden=true;
   if(invoke)try{await invoke("cancel_history_restore");}catch(_){}
 });
 historyRestore.addEventListener("click",async()=>{
-  if(!invoke||!historyNonce||historyBusy)return;
+  if(!invoke||!historyNonce||historyBusy||historyAction!=="restore")return;
   const generation=++historyGeneration,nonce=historyNonce;
-  historyNonce=null;historyPanel.hidden=true;setHistoryBusy(true);historyStatus.textContent="恢复中，正在验证文件...";
+  historyNonce=null;historyAction=null;historyPanel.hidden=true;setHistoryBusy(true);historyStatus.textContent="恢复中，正在验证文件...";
   try{
     const updated=await invoke("restore_history_version",{nonce});
     if(generation!==historyGeneration)return;
@@ -472,6 +490,23 @@ historyRestore.addEventListener("click",async()=>{
     await readHistory();
     historyStatus.textContent="恢复成功。"+historyStatus.textContent;
   }catch(err){if(generation===historyGeneration)historyStatus.textContent=`恢复未确认：${err}。请刷新文件状态并重新预览。`;}
+  finally{setHistoryBusy(false);}
+});
+
+historyPurge.addEventListener("click",async()=>{
+  if(!invoke||!historyNonce||historyBusy||historyAction!=="purge")return;
+  const generation=++historyGeneration,nonce=historyNonce;
+  historyNonce=null;historyAction=null;historyPanel.hidden=true;setHistoryBusy(true);
+  historyStatus.textContent="正在永久删除所选历史版本...";
+  try{
+    await invoke("purge_history_version",{nonce});
+    if(generation!==historyGeneration)return;
+    // History has separate capacity from current archive files, so do not
+    // update the current-file quota or change any local/remote current file.
+    setHistoryBusy(false);
+    await readHistory();
+    historyStatus.textContent="历史版本已永久删除。"+historyStatus.textContent;
+  }catch(err){if(generation===historyGeneration)historyStatus.textContent=`删除未确认：${err}。请刷新历史并重新预览。`;}
   finally{setHistoryBusy(false);}
 });
 
@@ -522,7 +557,7 @@ async function init() {
       bar.max=Math.max(1,total);
       bar.value=total===0 && p.phase==="complete" ? 1 : ack;
       const mib=formatSize;
-      const phase=p.phase==="complete" ? "已提交" : p.phase==="verifying" ? "服务器校验并提交中" : "已确认分块";
+      const phase=p.phase==="complete" ? "已提交" : p.phase==="verifying" ? "服务器校验并提交中" : p.phase==="starting" ? "服务器校验远端版本，准备续传" : "已确认分块";
       document.getElementById("transferProgressText").textContent=`${p.relative_path} · ${phase} ${mib(ack)} / ${mib(total)}${resumed>0 ? " · 断点恢复 "+mib(resumed):""}`;
     });
     await listen("sync-status", (event) => {
@@ -855,11 +890,17 @@ document.getElementById("saveRelayBtn").addEventListener("click", async (event) 
   finally { event.target.disabled = false; }
 });
 
+// Unknown/busy backend state fails closed. A command may still race a fresh
+// idle snapshot; the worker independently rejects admission without running it later.
+let conflictWorkerBusy=true;
+const conflictControlRefresh=new Set();
+function refreshConflictControls(){ for(const refresh of conflictControlRefresh) refresh(); }
 async function refreshSyncQueue() {
   if (!invoke) return;
   const place = document.getElementById("syncQueueStatus");
   try {
     const state = await invoke("sync_queue_status");
+    conflictWorkerBusy=state.available!==true || state.worker_busy!==false;
     workspaceView.pendingCount=state.available===true?state.pending:null;
     workspaceView.retrying=state.available===true?state.retrying:null;workspaceView.conflicts=state.available===true?state.conflicts:null;
     workspaceView.queue=state.available===true?(state.paused===true?"paused":"active"):"unavailable";updateOverview();
@@ -869,11 +910,13 @@ async function refreshSyncQueue() {
     if (state.conflicts > 0 && Array.isArray(state.conflict_paths)) {
       place.textContent += `；冲突文件：${state.conflict_paths.join("、")}${state.conflicts > state.conflict_paths.length ? " 等" : ""}`;
     }
+    if(state.available && conflictWorkerBusy && state.conflicts>0) place.textContent += "；后台正在处理任务，冲突操作暂不可用。可先暂停后续同步，等待当前任务结束。";
     const actions=document.getElementById("conflictActions");
     const conflicts=state.available && Array.isArray(state.conflict_actions) ? state.conflict_actions : [];
     const key=JSON.stringify(conflicts);
     if (actions.dataset.key!==key) {
       actions.dataset.key=key;
+      conflictControlRefresh.clear();
       actions.replaceChildren();
       for (const item of conflicts) {
         const row=document.createElement("div");
@@ -884,10 +927,18 @@ async function refreshSyncQueue() {
         for(const control of [keep,copy,overwrite,cancel])control.className="secondary";
         keep.textContent="保留远端，暂不上传";copy.textContent="另存服务器副本";overwrite.textContent="预览并覆盖远端";cancel.textContent="取消";cancel.hidden=true;
         detail.className="status";detail.hidden=true;copy.hidden=!item.copy_path;
-        let choice=null,overwriteNonce=null;
+        let choice=null,overwriteNonce=null,processing=false;
+        function renderControls(){
+          const disabled=processing||conflictWorkerBusy;
+          keep.disabled=disabled||choice==="copy"||choice==="overwrite";
+          copy.disabled=disabled||choice==="keep"||choice==="overwrite";
+          overwrite.disabled=disabled||choice==="keep"||choice==="copy";
+          cancel.disabled=processing;
+        }
+        conflictControlRefresh.add(renderControls);
         function resetChoice(){
           choice=null;overwriteNonce=null;keep.textContent="保留远端，暂不上传";copy.textContent="另存服务器副本";overwrite.textContent="预览并覆盖远端";
-          detail.hidden=true;cancel.hidden=true;keep.disabled=false;copy.disabled=false;overwrite.disabled=false;cancel.disabled=false;
+          detail.hidden=true;cancel.hidden=true;renderControls();
         }
         function choose(which){
           choice=which;cancel.hidden=false;detail.hidden=false;overwrite.disabled=true;
@@ -896,14 +947,15 @@ async function refreshSyncQueue() {
           }else{
             copy.disabled=true;keep.textContent="确认保留远端";detail.textContent="原本地文件不变，暂不上传此版本";
           }
+          renderControls();
         }
         async function previewOverwrite(){
-          keep.disabled=true;copy.disabled=true;overwrite.disabled=true;cancel.disabled=true;
+          processing=true;renderControls();
           overwrite.textContent="正在校验双方版本...";
           try {
             const view=await invoke("preview_conflict_overwrite",{path:item.relative_path,actionId:item.action_id});
             choice="overwrite";overwriteNonce=view.nonce;
-            detail.hidden=false;cancel.hidden=false;cancel.disabled=false;overwrite.disabled=false;
+            detail.hidden=false;cancel.hidden=false;
             const exists=view.remote_size_bytes!==null && view.remote_size_bytes!==undefined;
             overwrite.textContent=exists?"确认覆盖远端":"确认恢复远端";
             detail.textContent=`本地版本 ${formatSize(view.local_size_bytes)}；`+
@@ -911,13 +963,15 @@ async function refreshSyncQueue() {
                 "远端文件已不存在。确认后重新存档此本地版本。")+
               " 本地文件不变，预览两分钟内有效。";
           }catch(err){syncLog.textContent="无法预览冲突："+err;resetChoice();}
+          finally{processing=false;renderControls();}
         }
         async function processChoice(which){
+          if(processing||conflictWorkerBusy)return;
           if(choice!==which){
             if(which==="overwrite"){await previewOverwrite();return;}
             choose(which);return;
           }
-          keep.disabled=true;copy.disabled=true;overwrite.disabled=true;cancel.disabled=true;
+          processing=true;renderControls();
           if(which==="copy")copy.textContent="正在另存副本...";
           if(which==="overwrite")overwrite.textContent="正在校验并提交...";
           try{
@@ -933,17 +987,24 @@ async function refreshSyncQueue() {
             actions.dataset.key="";
             await refreshSyncQueue();
           }catch(err){syncLog.textContent="未能处理冲突："+err;resetChoice();}
+          finally{processing=false;renderControls();}
         }
         keep.addEventListener("click",()=>processChoice("keep"));
         copy.addEventListener("click",()=>processChoice("copy"));
         overwrite.addEventListener("click",()=>processChoice("overwrite"));
-        cancel.addEventListener("click",async()=>{if(choice==="overwrite"){try{await invoke("cancel_conflict_overwrite");}catch(_){}}resetChoice();});
+        cancel.addEventListener("click",async()=>{
+          if(processing)return;
+          processing=true;renderControls();
+          try{if(choice==="overwrite"){try{await invoke("cancel_conflict_overwrite");}catch(_){}}resetChoice();}
+          finally{processing=false;renderControls();}
+        });
         row.append(caption,keep,copy,overwrite,cancel,detail);
         actions.append(row);
       }
     }
+    refreshConflictControls();
     document.getElementById("pauseSyncBtn").textContent = state.paused ? "恢复同步" : "暂停同步";
-  } catch (_) {workspaceView.pendingCount=null;workspaceView.retrying=null;workspaceView.conflicts=null;workspaceView.queue="unavailable";updateOverview();place.textContent = "同步任务正在初始化"; }
+  } catch (_) {conflictWorkerBusy=true;refreshConflictControls();workspaceView.pendingCount=null;workspaceView.retrying=null;workspaceView.conflicts=null;workspaceView.queue="unavailable";updateOverview();place.textContent = "同步任务正在初始化"; }
 }
 document.getElementById("pauseSyncBtn").addEventListener("click", async (event) => {
   if (!invoke) return;

@@ -73,7 +73,7 @@
   </div>
   <div class="card">
     <h3>历史版本与回收站</h3>
-    <p class="status">恢复会保留当前服务器文件的版本，不修改本地共享文件夹。此功能仅管理员可用。</p>
+    <p class="status">恢复会保留当前服务器文件的版本，不修改本地共享文件夹。历史空间满时，管理员可预览并明确确认永久删除指定历史版本；不会自动删除历史，也不会修改当前文件。</p>
     <div class="row">
       <input id="historyPath" aria-label="筛选历史文件相对路径" type="text" maxlength="4096" placeholder="按完整文件文件名称 / 路径筛选（可留空）" />
       <button id="historyRefresh" class="secondary">查看历史</button>
@@ -82,7 +82,7 @@
     <p id="historyStatus" class="status" aria-live="polite">按需查看已保存的旧版本和回收站记录</p>
     <div id="historyPreview" class="card" hidden>
       <p id="historyPreviewText" class="status warn"></p>
-      <div class="row"><button id="historyRestore">确认恢复此版本</button><button id="historyCancel" class="secondary">取消</button></div>
+      <div class="row"><button id="historyRestore">确认恢复此版本</button><button id="historyPurge" class="danger" hidden>确认永久删除此历史版本</button><button id="historyCancel" class="secondary">取消</button></div>
     </div>
     <table><thead><tr><th>文件</th><th>容量</th><th>保存时间</th><th>原因</th><th>操作</th></tr></thead>
       <tbody id="historyBody"><tr><td colspan="5" class="status">尚未查询</td></tr></tbody>
