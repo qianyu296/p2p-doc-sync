@@ -13,6 +13,7 @@ import 'download_service.dart';
 import 'document_actions.dart';
 import 'pairing_poll.dart';
 import 'file_tree.dart';
+import 'image_gallery.dart';
 import 'file_browse.dart';
 import 'file_browse_widgets.dart';
 import 'archive_qr.dart';
@@ -241,6 +242,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool _loadingCloud = false;
   bool _loadingLan = false;
   int _lanGeneration = 0;
+  final _galleryEpochs = [ValueNotifier<int>(0), ValueNotifier<int>(0)];
+  void _invalidateGallery(int source) => _galleryEpochs[source].value++;
   String? _cloudError;
   String? _lanError;
 
@@ -559,6 +562,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void _archiveDraftChanged({required bool urlChanged}) {
     if (urlChanged) _tokenController.clear();
     _cloudGeneration++;
+    _invalidateGallery(1);
     setState(() {
       _configuredArchive = null;
       _verifiedArchive = null;
@@ -630,6 +634,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (!await prefs.setString('server_url', candidate.baseUrl)) {
         throw const FormatException('服务器地址未能保存');
       }
+      if (!mounted) return;
+      _invalidateGallery(1);
       _configuredArchive = candidate;
       _showSnack('独立设备凭据已安全保存');
       await _refreshCloud();
@@ -696,6 +702,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         setState(() {
           _serverUrlController.text = candidate.baseUrl;
           _tokenController.text = candidate.authToken;
+          _invalidateGallery(1);
           _configuredArchive = candidate;
           _verifiedArchive = null;
           _folders[1] = '';
@@ -724,6 +731,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _refreshCloud() async {
     if (!mounted) return;
     final generation = ++_cloudGeneration;
+    _invalidateGallery(1);
     final candidate = _configuredArchive;
     setState(() {
       _loadingCloud = true;
@@ -978,7 +986,72 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _openImageGallery(FileEntry selected, int source) async {
+    final pc = _pairedPc;
+    final archive = _verifiedArchive;
+    final epoch = _galleryEpochs[source].value;
+    bool current() => mounted && _galleryEpochs[source].value == epoch &&
+      (source == 0 ? pc != null && identical(pc, _pairedPc) :
+        archive != null && identical(archive, _configuredArchive) &&
+        identical(archive, _verifiedArchive) && _archiveSession?.mobileAllowed == true);
+    final scope = GalleryScope(current, _galleryEpochs[source]);
+    if (!scope.active) return;
+    final entries = galleryEntries(source == 0 ? _lanFiles : _cloudFiles, selected, _fileBrowseOptions[source]);
+    final index = entries.indexWhere((entry) => entry.relativePath == selected.relativePath);
+    if (index < 0) return;
+    await Navigator.push<void>(context, MaterialPageRoute(builder: (_) =>
+      ImageGalleryPage(entries: entries, initialIndex: index, scope: scope,
+        load: (entry, request) => _loadGalleryImage(entry, source, pc, archive, request))));
+    scope.close();
+  }
+
+  Future<GalleryDocument> _loadGalleryImage(FileEntry file, int source,
+      LanQrPayload? pc, ArchiveApiClient? archive, GalleryScope scope) async {
+    scope.requireActive();
+    final key = '${source == 0 ? 'lan' : 'cloud'}:${file.relativePath}';
+    if (!_startTrackedDownload(key, file.fileName)) throw StateError('download busy');
+    File? destination;
+    var keep = false;
+    try {
+      destination = await createPreviewDestination(await getTemporaryDirectory(), file.fileName);
+      scope.requireActive();
+      // Archive gallery entries are downloaded from the archive itself, never
+      // an identically named PC file; PC entries never fall back to archive.
+      final routes = source == 0 ? await _currentPcRoutes(pc!) : [const DownloadCandidate('ServerArchive')];
+      scope.requireActive();
+      DownloadReceipt? receipt;
+      Object? lastFailure;
+      for (final route in routes) {
+        scope.requireActive();
+        try {
+          receipt = await downloadWithFallback(routes: [route], file: file,
+            destPath: destination.path, archive: source == 1 ? archive : null,
+            p2pTransfer: RustBridge.p2pDownloadFile,
+            p2pProgressTransfer: RustBridge.p2pDownloadFile,
+            onAttempt: (r) { if (scope.active) _trackDownload(key, file.fileName, _routeLabel(r)); },
+            onProgress: (r,p) { if (scope.active) _trackDownload(key, file.fileName, _routeLabel(r),p); });
+          break;
+        } catch (error) { lastFailure = error; }
+      }
+      scope.requireActive();
+      if (receipt == null) throw lastFailure ?? StateError('no source route');
+      final document = VerifiedDocument.fromDownload(destination.path, receipt);
+      _completeTrackedDownload(key, file.fileName, receipt);
+      keep = true;
+      return GalleryDocument(document, receipt);
+    } finally {
+      _finishTrackedDownload(key);
+      if (!keep && destination != null) {
+        try { await destination.parent.delete(recursive: true); } on FileSystemException { /* best effort */ }
+      }
+    }
+  }
+
   Future<void> _openCloudFile(FileEntry file, {DocumentAction action = DocumentAction.preview}) async {
+    if (action == DocumentAction.preview && isGalleryImage(file)) {
+      await _openImageGallery(file, 1);
+      return;
+    }
     final key = 'cloud:${file.relativePath}';
     if (!_startTrackedDownload(key,file.fileName)) return;
 
@@ -1160,6 +1233,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (!mounted) return PairClaimOutcome.granted;
       setState(() {
         _lanGeneration++;
+        _invalidateGallery(0);
         _loadingLan = false;
         _pairedPc = LanQrPayload.fromJson({...pending.toJson(), 'token': token});
         _pendingPair = null;
@@ -1223,6 +1297,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (!mounted) return;
       setState(() {
         _lanGeneration++;
+        _invalidateGallery(0);
         _loadingLan = false;
         _pairedPc = null;
         _folders[0] = '';
@@ -1315,6 +1390,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _openLanFile(FileEntry file, {DocumentAction action = DocumentAction.preview}) async {
+    if (action == DocumentAction.preview && isGalleryImage(file)) {
+      await _openImageGallery(file, 0);
+      return;
+    }
     final pc = _pairedPc;
     final key = 'lan:${file.relativePath}';
     if (pc == null || !_startTrackedDownload(key,file.fileName)) return;
@@ -1379,6 +1458,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _pairPoller.stop();
+    for (final epoch in _galleryEpochs) { epoch.dispose(); }
     _serverUrlController.dispose();
     _tokenController.dispose();
     _relayController.dispose();

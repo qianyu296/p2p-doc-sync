@@ -8,6 +8,7 @@ import 'preview_text.dart';
 import 'document_actions.dart';
 import 'segmented_text_preview.dart';
 import 'file_browse.dart';
+import 'bounded_image_preview.dart';
 
 class PreviewPage extends StatelessWidget {
   final String title;
@@ -15,6 +16,9 @@ class PreviewPage extends StatelessWidget {
   String get localPath => document.path;
   final String routeLabel;
   final DateTime? listedModifiedAt;
+  final bool Function()? canAct;
+  final Widget? imageBody, imageNavigation;
+  bool get _allowed => canAct?.call() ?? true;
 
   const PreviewPage({
     super.key,
@@ -22,6 +26,9 @@ class PreviewPage extends StatelessWidget {
     required this.document,
     required this.routeLabel,
     this.listedModifiedAt,
+    this.canAct,
+    this.imageBody,
+    this.imageNavigation,
   });
 
   String get _ext => fileExtension(title);
@@ -131,15 +138,19 @@ class PreviewPage extends StatelessWidget {
       key: const ValueKey('preview-save'),
       icon: const Icon(Icons.download_outlined),
       label: const Text('保存到手机'),
-      onPressed:
-          () => presentDocumentAction(context, document, DocumentAction.save),
+      onPressed: () {
+        if (_allowed)
+          presentDocumentAction(context, document, DocumentAction.save);
+      },
     );
     final share = OutlinedButton.icon(
       key: const ValueKey('preview-share'),
       icon: const Icon(Icons.share_outlined),
       label: const Text('分享'),
-      onPressed:
-          () => presentDocumentAction(context, document, DocumentAction.share),
+      onPressed: () {
+        if (_allowed)
+          presentDocumentAction(context, document, DocumentAction.share);
+      },
     );
     return SafeArea(
       child: Padding(
@@ -196,32 +207,38 @@ class PreviewPage extends StatelessWidget {
             key: const ValueKey('preview-details'),
             tooltip: '文件详情',
             icon: const Icon(Icons.info_outline),
-            onPressed: () => _showDetails(context),
+            onPressed: () {
+              if (_allowed) _showDetails(context);
+            },
           ),
           IconButton(
             tooltip: '用本地应用打开',
             icon: const Icon(Icons.open_in_new),
-            onPressed: () => OpenFilex.open(localPath),
+            onPressed: () {
+              if (_allowed) OpenFilex.open(localPath);
+            },
           ),
         ],
       ),
       body: _buildBody(context, file),
-      bottomNavigationBar: _documentButtons(context),
+      bottomNavigationBar:
+          imageNavigation == null
+              ? _documentButtons(context)
+              : Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [imageNavigation!, _documentButtons(context)],
+              ),
     );
   }
 
   Widget _buildBody(BuildContext context, File file) {
     if (_isImage) {
-      return InteractiveViewer(
-        minScale: 0.5,
-        maxScale: 5.0,
-        child: Center(
-          child: Image.file(
-            file,
-            errorBuilder: (_, __, ___) => const Text('无法预览该图片，请尝试用本地应用打开。'),
-          ),
-        ),
-      );
+      return imageBody ??
+          BoundedImagePreview(
+            key: ValueKey(localPath),
+            file: file,
+            expectedSize: document.sizeBytes,
+          );
     }
 
     if (_isMarkdown) {
