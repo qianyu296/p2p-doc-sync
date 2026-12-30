@@ -35,7 +35,7 @@ const http = require('node:http');
       const fresh = new URLSearchParams(location.search).has("fresh");
       const readOnly = new URLSearchParams(location.search).has("readonly");
       let sharedPath=fresh?null:'D:/fixture/Documents', paired=!fresh, pickerCalls=0;
-      let archiveSaved=!fresh&&!readOnly,cleanupEnabled=false,cleanupFail=false,pendingPairing=null,qrExpirySecs=120;
+      let archiveSaved=!fresh&&!readOnly,cleanupEnabled=false,cleanupFail=false,pendingPairing=null,qrExpirySecs=120,deviceLabel='我的手机',includeArchiveFolder=false,downloadOutcome='cancel';
       const fixtureToken='synthetic-independent-device-token-not-a-real-secret';
       const quota={limit_bytes:10737418240,used_bytes:12345,warning_reached:false,is_full:false};
       const archivedVersion={id:'history-fixture-id',relative_path:'archive.pdf',size_bytes:42,saved_at:1767081600,reason:'replace'};
@@ -58,7 +58,9 @@ const http = require('node:http');
         choose_shared_directory:()=>++pickerCalls===1?null:'D:/fixture/NewDocs',
         set_shared_directory:(args)=>{if(readOnly)throw Error('locked');sharedPath=args.path;return sharedPath;},
         list_shared_files:()=>{if(listFailed)throw Error('fixture list failed');return sharedPath?files:[];},
-        list_server_files:()=>deleted?[]:[{relative_path:'archive.pdf',size_bytes:42,modified_at:'2026-12-30T10:00:00Z'}],
+        list_server_files:()=>deleted?[]:[{relative_path:'archive.pdf',size_bytes:42,modified_at:'2026-12-30T10:00:00Z'},...(includeArchiveFolder?[{relative_path:'项目/嵌套报告.pdf',size_bytes:56,modified_at:'2026-12-30T10:00:00Z'}]:[])],
+        locate_shared_file:()=>{},
+        download_archive_to_local:({path})=>{if(downloadOutcome==='failure')throw Error('文件 SHA-256 完整性校验失败，未保存文件');return downloadOutcome==='cancel'?null:{path:'D:/fixture/Downloads/'+path,bytes:42};},
         fetch_server_quota:()=>{if(serverFailed)throw Error('fixture offline');return quota;},
         get_server_cleanup_settings:()=>({auto_cleanup_enabled:cleanupEnabled}),
         set_server_cleanup_settings:({autoCleanupEnabled,retentionDays})=>{if(cleanupFail)throw Error('fixture cleanup unavailable');if(retentionDays!==3)throw Error('wrong days');cleanupEnabled=autoCleanupEnabled;return {auto_cleanup_enabled:cleanupEnabled};},
@@ -69,9 +71,10 @@ const http = require('node:http');
         toggle_sync_pause:()=>{paused=!paused;},
         retry_sync_pending:()=>{},
         pending_device_pairing:()=>pendingPairing,
-        trusted_devices:()=>paired?[{label:'我的手机',node_id:'fixture-public-id',list:true,download:true,upload:false}]:[],
-        pairing_snapshot:()=>({pending:pendingPairing,devices:paired?[{label:'我的手机',node_id:'fixture-public-id',list:true,download:true,upload:false}]:[]}),
+        trusted_devices:()=>paired?[{label:deviceLabel,node_id:'fixture-public-id',list:true,download:true,upload:false,last_access_seconds_ago:12,active_download_requests:1}]:[],
+        pairing_snapshot:()=>({pending:pendingPairing,devices:paired?[{label:deviceLabel,node_id:'fixture-public-id',list:true,download:true,upload:false,last_access_seconds_ago:12,active_download_requests:1}]:[]}),
         approve_device_pairing:({requestId})=>{if(pendingPairing?.request_id!==requestId)throw Error('wrong request');pendingPairing.approved=true;},
+        rename_trusted_device:({nodeId,label})=>{if(nodeId!=='fixture-public-id')throw Error('wrong node');deviceLabel=label;},
         get_relay_state:()=>({active_url:fresh?'':'https://private-relay.invalid',saved_url:fresh?'':'https://private-relay.invalid',node_id:'fixture-public-id',online:relayOnline}),
         generate_lan_qr:()=>({svg:'<svg viewBox="0 0 40 40"><rect width="40" height="40" fill="black"/></svg>',payload:{fixture:'not-a-credential'}}),
         list_archive_devices:()=>[],
@@ -90,7 +93,7 @@ const http = require('node:http');
         },
       };
       window.__fixture={calls, emit:(event,payload)=>listeners[event]?.({payload}), emitUpdate, failUpdate:()=>finishUpdate?.(),
-        fail:()=>{serverFailed=true;listFailed=true;relayOnline=false;}, relayConnected:()=>{relayOnline=true;}, approve:()=>{paired=true;}, reviewConflict:(busy)=>{showConflict=true;workerBusy=busy;},requestPair:()=>{paired=false;pendingPairing={request_id:'fixture-request',node_id:'fixture-public-id',label:'我的手机',approved:false};},claimPair:()=>{paired=true;pendingPairing=null;},shortQr:()=>{qrExpirySecs=2;},failCleanup:()=>{cleanupFail=true;}};
+        fail:()=>{serverFailed=true;listFailed=true;relayOnline=false;}, relayConnected:()=>{relayOnline=true;}, approve:()=>{paired=true;}, reviewConflict:(busy)=>{showConflict=true;workerBusy=busy;},requestPair:()=>{paired=false;pendingPairing={request_id:'fixture-request',node_id:'fixture-public-id',label:'我的手机',approved:false};},claimPair:()=>{paired=true;pendingPairing=null;},shortQr:()=>{qrExpirySecs=2;},failCleanup:()=>{cleanupFail=true;},archiveFolders:(shown)=>{includeArchiveFolder=shown;},downloadOutcome:(value)=>{downloadOutcome=value;}};
       window.__TAURI__={core:{invoke:async(cmd,args)=>{calls.push({cmd,args});if(!(cmd in data))throw Error('unexpected fixture command: '+cmd);return data[cmd](args);}},
         event:{listen:async(event,fn)=>{listeners[event]=fn;return ()=>delete listeners[event];}}};
     });
@@ -114,8 +117,29 @@ const http = require('node:http');
     await page.locator('#localFileSearch').fill('no-result');
     await page.locator('#fileListBody tr[data-filter-empty]').waitFor();
     await page.locator('#localFileSearch').clear();
-    assert.equal(await page.locator('#fileListBody tr[data-file-row]:visible').count(),2);
+    assert.equal(await page.locator('#fileListBody tr[data-file-row]:visible').count(),1);
+    await page.locator('#fileListBody tr[data-folder-row] button').filter({hasText:'nested'}).click();
+    await page.locator('#fileListBody tr[data-file-row]').filter({hasText:'会议纪要.docx'}).waitFor();
+    await page.getByRole('button',{name:'定位文件',exact:true}).click();
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='locate_shared_file').at(-1)?.args),{path:'nested/会议纪要.docx'});
+    await page.locator('#localBreadcrumb button').filter({hasText:'共享根目录'}).click();
+    await page.locator('#openSharedRootBtn').click();
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='locate_shared_file').at(-1)?.args),{path:null});
+    // Archive folder navigation + search is entirely client side.
+    await page.evaluate(()=>window.__fixture.archiveFolders(true));await page.locator('#refreshServerFilesBtn').click();
+    await page.locator('#serverFileListBody tr[data-folder-row] button').filter({hasText:'项目'}).click();
+    await page.locator('#serverFileListBody tr[data-file-row]').filter({hasText:'嵌套报告.pdf'}).waitFor();
+    await page.locator('#archiveFileSearch').fill('archive.pdf');
+    await page.locator('#serverFileListBody tr[data-file-row]').filter({hasText:'archive.pdf'}).waitFor();
+    await page.locator('#archiveBreadcrumb button').filter({hasText:'存档根目录'}).click();
+    await page.evaluate(()=>window.__fixture.archiveFolders(false));await page.locator('#refreshServerFilesBtn').click();
     await page.locator('#serverFileListBody button[data-del]').waitFor();
+    const download=page.getByRole('button',{name:'下载到本地',exact:true});
+    await download.click();await page.locator('#archiveDownloadStatus').filter({hasText:'已取消选择'}).waitFor();
+    await page.evaluate(()=>window.__fixture.downloadOutcome('success'));await download.click();await page.locator('#archiveDownloadStatus').filter({hasText:'已通过 SHA-256 校验并保存'}).waitFor();
+    await page.evaluate(()=>window.__fixture.downloadOutcome('failure'));await download.click();await page.locator('#archiveDownloadStatus').filter({hasText:'完整性校验失败'}).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='download_archive_to_local').map(c=>c.args)),[{path:'archive.pdf'},{path:'archive.pdf'},{path:'archive.pdf'}]);
+    console.log('PASS #32 P1 virtual folder browse/search, exact native locate and verified archive download result/cancel/failure UI');
     page.once('dialog',d=>d.dismiss());await page.locator('#serverFileListBody button[data-del]').click();
     assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='delete_server_file').length),0);
     page.once('dialog',d=>d.accept());await page.locator('#serverFileListBody button[data-del]').click();
@@ -178,6 +202,14 @@ const http = require('node:http');
     await page.locator('#themeMode').selectOption('dark');assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');
     await page.screenshot({path:'/tmp/desktop-ui-dark.png',fullPage:true});
     await page.getByRole('navigation',{name:'应用导航'}).getByRole('button',{name:'设备',exact:true}).click();
+    const deviceRows=page.locator('#trustedDeviceList');await deviceRows.filter({hasText:'正在处理 1 个下载请求'}).waitFor();
+    page.once('dialog',d=>d.dismiss());await deviceRows.getByRole('button',{name:'修改备注'}).click();
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='rename_trusted_device').length),0);
+    page.once('dialog',d=>d.accept('  中文新备注  '));await deviceRows.getByRole('button',{name:'修改备注'}).click();
+    await deviceRows.filter({hasText:'中文新备注'}).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='rename_trusted_device').map(c=>c.args)),[{nodeId:'fixture-public-id',label:'中文新备注'}]);
+    assert.match(await deviceRows.textContent(),/可浏览.*可下载.*不可回传/);
+    console.log('PASS #32 P1 rename cancel/confirm and authenticated activity display');
     assert.equal(await page.locator('#qrDetails').isVisible(),false);
     await page.locator('#genQrBtn').click();await page.locator('#qrDetails').waitFor();
     assert.equal(await page.locator('#qrPayload').isVisible(),false);
@@ -215,7 +247,7 @@ const http = require('node:http');
     assert.match(firstDiagnostic,/可信设备：1/);
     assert.match(firstDiagnostic,/存档授权：最近验证通过/);
     assert.match(firstDiagnostic,/同步任务：已暂停/);
-    for (const forbidden of ['D:/fixture','mock.invalid','private-relay.invalid','fixture-public-id','产品路线图','会议纪要','archive.pdf','fixture.zip','我的手机','测试队列','not-a-credential']) {
+    for (const forbidden of ['D:/fixture','mock.invalid','private-relay.invalid','fixture-public-id','产品路线图','会议纪要','archive.pdf','fixture.zip','我的手机','中文新备注','测试队列','not-a-credential']) {
       assert.equal(firstDiagnostic.includes(forbidden),false,forbidden);
     }
     // Simulate explicit clipboard permission failure; never claim copied.
