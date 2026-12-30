@@ -81,9 +81,11 @@ jobs:
           New-Item -ItemType Directory -Path (Join-Path $dir "src") -Force | Out-Null
           Copy-Item "crates/shared-core/src/sync_journal.rs" (Join-Path $dir "src/sync_journal.rs")
           Copy-Item "crates/shared-core/src/integrity.rs" (Join-Path $dir "src/integrity.rs")
+          Copy-Item "pc-client/src-tauri/src/sync_admission.rs" (Join-Path $dir "src/sync_admission.rs")
           @'
           pub mod sync_journal;
           pub mod integrity;
+          pub mod sync_admission;
           '@ | Set-Content (Join-Path $dir "src/lib.rs")
           @'
           [package]

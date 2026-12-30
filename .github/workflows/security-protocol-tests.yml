@@ -53,8 +53,9 @@ jobs:
         run: cargo test --locked -p shared-core trusted_p2p::tests::real_interrupted_native_resume_persists_partial_and_retries -- --ignored --nocapture
       - name: Verify fail-closed relay deployment preflight
         run: python3 relay_config_check.py --self-test
-      - name: Actual archive roles, verified upload and version-bound resume checks
+      - name: Actual archive roles, history-full recovery, revoke and guarded resume regressions
         run: |
+          python3 -m py_compile crates/server/archive_auth_smoke.py crates/server/history_smoke.py crates/server/upload_resume_client_smoke.py
           cargo build --locked -p archive-server
           python3 crates/server/archive_auth_smoke.py target/debug/archive-server
           python3 crates/server/history_smoke.py target/debug/archive-server

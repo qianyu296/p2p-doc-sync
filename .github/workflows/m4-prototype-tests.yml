@@ -33,14 +33,16 @@ jobs:
           fi
           node --check M4_UI_PROTOTYPE_TEST.cjs
           node M4_UI_PROTOTYPE_TEST.cjs
-      - name: Verify actual Tauri frontend with isolated backend fixture
+      - name: Verify actual Tauri frontend, explicit history purge and worker busy controls
         env:
           NODE_PATH: /tmp/doc-sync-ui-lab/node_modules
         run: |
           export CHROMIUM_PATH="$(command -v google-chrome || command -v chromium || true)"
           node --check pc-client/src/main.js
           node --check pc-client/desktop-ui-test.cjs
-          node pc-client/desktop-ui-test.cjs
+          set -o pipefail
+          node pc-client/desktop-ui-test.cjs | tee /tmp/review27-desktop-ui.log
+          grep -F "PASS conflict operation UI disables busy admission" /tmp/review27-desktop-ui.log
       - name: Save mock visual evidence
         if: always()
         uses: actions/upload-artifact@v4
