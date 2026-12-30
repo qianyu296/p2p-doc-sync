@@ -1,0 +1,94 @@
+"""Exercise the exact desktop resumable transport against a real isolated archive.
+Usage: python3 upload_resume_client_smoke.py /path/archive-server /path/resume-client-lab
+"""
+import contextlib
+import hashlib
+import json
+import os
+import pathlib
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+
+def run(server, client):
+    with tempfile.TemporaryDirectory(prefix="p2p-desktop-resume-") as tmp:
+        base = pathlib.Path(tmp)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        url = f"http://127.0.0.1:{port}"
+        token = secrets.token_hex(32)
+        archive = base / "archive"
+        env = dict(os.environ, ARCHIVE_LISTEN_ADDR=f"127.0.0.1:{port}",
+                   ARCHIVE_STORAGE_DIR=str(archive), ARCHIVE_STATE_DIR=str(base / "state"),
+                   ARCHIVE_AUTH_TOKEN=token, ARCHIVE_AUTO_CLEANUP="false")
+
+        def request(path, body=None, digest=None):
+            headers = {"Authorization": "Bearer " + token}
+            if isinstance(body, dict):
+                headers["Content-Type"] = "application/json"
+                body = json.dumps(body).encode()
+            if digest:
+                headers["X-P2P-SHA256"] = digest
+            with urllib.request.urlopen(urllib.request.Request(url + path, data=body, headers=headers), timeout=10) as response:
+                return json.loads(response.read())
+
+        @contextlib.contextmanager
+        def running():
+            with open(base / "server.log", "ab") as log:
+                proc = subprocess.Popen([server],env=env,cwd=base,stdout=log,stderr=log)
+                try:
+                    for _ in range(80):
+                        try:
+                            if request("/api/health") == {"status": "ok"}:
+                                break
+                        except OSError:
+                            time.sleep(.1)
+                        if proc.poll() is not None:
+                            raise RuntimeError("archive server exited early")
+                    else:
+                        raise RuntimeError("archive server unavailable")
+                    yield proc
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait(timeout=5)
+
+        payload = bytes(range(256)) * (6 * 1024 * 1024 // 256)
+        source = base / "client-source.bin"
+        source.write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        offset = 4 * 1024 * 1024
+        with running():
+            req = request("/api/files/upload-resume/start",
+                          {"path": "folder/document.bin", "size_bytes": len(payload), "sha256": digest})
+            progress = request(f"/api/files/upload-resume/chunk/{req['id']}?offset=0",
+                               payload[:offset], hashlib.sha256(payload[:offset]).hexdigest())
+            assert progress["offset"] == offset
+            assert not (archive / "folder/document.bin").exists()
+        with running():
+            # Same exact Rust module as the Windows worker, started in a new
+            # process after the server restart; no shared in-memory state.
+            result = subprocess.run([client, url, token, str(source), "folder/document.bin"],
+                                    capture_output=True, text=True, timeout=60)
+            assert result.returncode == 0, "desktop resumable helper failed"
+            assert f"resumed_bytes={offset}" in result.stdout, result.stdout
+            assert (archive / "folder/document.bin").read_bytes() == payload
+            assert request("/api/quota")["used_bytes"] == len(payload)
+            # Simulate a lost completion receipt and the Windows queue retry.
+            duplicate=subprocess.run([client, url, token, str(source), "folder/document.bin"],
+                                     capture_output=True, text=True, timeout=60)
+            assert duplicate.returncode == 0
+            assert "already_committed" in duplicate.stdout and f"resumed_bytes={len(payload)}" in duplicate.stdout,duplicate.stdout
+            assert (archive / "folder/document.bin").read_bytes() == payload
+
+        print("PASS exact desktop upload helper resumed at 4194304 bytes after server restart; 6 MiB full SHA-256 verified; duplicate retry did not reupload")
+
+
+if __name__ == "__main__":
+    run(str(pathlib.Path(sys.argv[1]).resolve()), str(pathlib.Path(sys.argv[2]).resolve()))

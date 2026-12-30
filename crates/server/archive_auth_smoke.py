@@ -360,6 +360,81 @@ def verify(executable: pathlib.Path) -> None:
             assert req("GET", "/api/files", writer["token"])[0] == 200
             print("PASS revoke one device without affecting others")
 
+            # Verify actual private resumable upload state survives the same
+            # process crash used below for orphan-stage recovery.
+            def upload_start(token,path,payload,digest=None):
+                return req("POST","/api/files/upload-resume/start",token,
+                           {"path":path,"size_bytes":len(payload),"sha256":digest or hashlib.sha256(payload).hexdigest()})
+            def upload_chunk(token,id,offset,data,digest=None):
+                return req("POST",f"/api/files/upload-resume/chunk/{id}?offset={offset}",token,data,
+                           extra_headers={"X-P2P-SHA256":digest or hashlib.sha256(data).hexdigest()})
+            def upload_finish(token,id):
+                return req("POST",f"/api/files/upload-resume/finish/{id}",token,b"")
+            payload=(b"0123456789abcdef"*(384*1024))  # 6 MiB
+            assert req("POST","/api/files/upload?path=resume-upload.bin",writer["token"],b"old verified")[0]==200
+            code,body=upload_start(writer["token"],"resume-upload.bin",payload)
+            assert code==200,(code,body)
+            resume_id=json.loads(body)["id"]
+            assert json.loads(body)["offset"]==0
+            chunk_size=4*1024**2
+            assert upload_chunk(writer["token"],resume_id,0,b"bad",digest="0"*64)[0]==422
+            code,body=upload_chunk(writer["token"],resume_id,0,payload[:chunk_size])
+            assert code==200,(code,body)
+            assert json.loads(body)["offset"]==chunk_size
+            assert upload_chunk(writer["token"],resume_id,0,b"bad")[0]==409
+            assert upload_finish(writer["token"],resume_id)[0]==409
+            other=issue("another writer",role_writer)
+            assert upload_chunk(other["token"],resume_id,chunk_size,b"bad")[0]==404
+            assert upload_finish(other["token"],resume_id)[0]==404
+            assert (archive/"resume-upload.bin").read_bytes()==b"old verified"
+            assert not any("upload-resume" in f["relative_path"] for f in json.loads(req("GET","/api/files",master)[1]))
+            # A competing writer changes the original target: never publish stale upload.
+            assert req("POST","/api/files/upload?path=conflict.bin",writer["token"],b"old")[0]==200
+            code,body=upload_start(writer["token"],"conflict.bin",b"abcdef")
+            assert code==200
+            conflict=json.loads(body)["id"]
+            assert upload_chunk(writer["token"],conflict,0,b"abcdef")[0]==200
+            assert req("POST","/api/files/upload?path=conflict.bin",writer["token"],b"new")[0]==200
+            assert upload_finish(writer["token"],conflict)[0]==409
+            assert (archive/"conflict.bin").read_bytes()==b"new"
+            # Each block may be correct by itself but the full file must match.
+            code,body=upload_start(writer["token"],"bad-upload.bin",b"good")
+            assert code==200
+            bad=json.loads(body)["id"]
+            assert upload_chunk(writer["token"],bad,0,b"evil")[0]==200
+            assert upload_finish(writer["token"],bad)[0]==422
+            assert not (archive/"bad-upload.bin").exists()
+            print("PASS resumable upload validates chunk digest/offset, full hash, owner isolation and changed destination")
+            # Revoked access and actual committed-space changes between
+            # staging and finish must not publish an unauthorized/overquota file.
+            revoked_upload=issue("revoke staged upload",role_writer)
+            code,body=upload_start(revoked_upload["token"],"revoked-resume.bin",b"abcdef")
+            assert code==200
+            revoked_id=json.loads(body)["id"]
+            assert upload_chunk(revoked_upload["token"],revoked_id,0,b"abc")[0]==200
+            assert req("DELETE","/api/admin/devices/"+revoked_upload["device"]["id"],master)[0]==204
+            assert upload_chunk(revoked_upload["token"],revoked_id,3,b"def")[0] in (401,403)
+            assert upload_finish(revoked_upload["token"],revoked_id)[0] in (401,403)
+            assert not (archive/"revoked-resume.bin").exists()
+            code,body=upload_start(writer["token"],"quota-resume.bin",b"abcdef")
+            assert code==200
+            quota_id=json.loads(body)["id"]
+            assert upload_chunk(writer["token"],quota_id,0,b"abcdef")[0]==200
+            current=json.loads(req("GET","/api/quota",master)[1])["used_bytes"]
+            filler=archive/"finish-quota.bin"
+            with filler.open("wb") as f:
+                f.truncate(10*1024**3-current-5)
+            try:
+                assert upload_finish(writer["token"],quota_id)[0]==507
+                assert not (archive/"quota-resume.bin").exists()
+            finally:
+                filler.unlink()
+            assert upload_finish(writer["token"],quota_id)[0]==200
+            assert (archive/"quota-resume.bin").read_bytes()==b"abcdef"
+            assert req("DELETE","/api/files/quota-resume.bin",master)[0]==200
+            print("PASS resumable upload revalidates revoked credentials and committed quota at final publication")
+
+
             # Persisted cleanup configuration is independent of environment.
             policy={"auto_cleanup_enabled":False,"retention_days":17}
             assert req("POST","/api/settings/cleanup",master,policy)[0] == 200
@@ -399,6 +474,20 @@ def verify(executable: pathlib.Path) -> None:
             assert (archive/"crash.txt").read_bytes()==b"verified old"
             assert json.loads(req("GET","/api/settings/cleanup",master)[1]) == policy
             print("PASS exclusive archive root, abrupt process kill and orphan-stage recovery; cleanup policy survives restart")
+            code,body=upload_start(writer["token"],"resume-upload.bin",payload)
+            assert code==200,(code,body)
+            progress=json.loads(body)
+            assert progress["id"]==resume_id and progress["offset"]==chunk_size
+            assert (archive/"resume-upload.bin").read_bytes()==b"old verified"
+            code,body=upload_chunk(writer["token"],resume_id,chunk_size,payload[chunk_size:])
+            assert code==200 and json.loads(body)["offset"]==len(payload)
+            assert upload_finish(writer["token"],resume_id)[0]==200
+            assert (archive/"resume-upload.bin").read_bytes()==payload
+            assert not (state/"upload-resume"/(resume_id+".part")).exists()
+            assert not (state/"upload-resume"/(resume_id+".json")).exists()
+            assert req("DELETE","/api/files/resume-upload.bin",master)[0]==200
+            print("PASS actual server restart resumes 6 MiB upload after 4 MiB; verified atomic replacement")
+
             assert req("GET", "/api/files", reader["token"])[0] == 401
             assert req("GET", "/api/files", writer["token"])[0] == 200
             print("PASS revocation and other authorization survive service restart")
