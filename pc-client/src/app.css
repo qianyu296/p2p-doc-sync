@@ -16,3 +16,6 @@
 .update-dot{width:8px;height:8px;border-radius:50%;flex:none;background:#dc3535;margin-left:auto;box-shadow:0 0 0 2px var(--surface)}
 #desktopUpdateProgress{margin-top:10px}
 #desktopUpdateVersion{font-variant-numeric:tabular-nums}
+
+/* Optional archive mode disclosure: neutral fieldset, explicit prerequisite. */
+.archive-controls{margin:0;padding:0;border:0;min-width:0}.archive-guide{display:grid;gap:8px;justify-items:start}.archive-guide .status{margin:0}#archiveQrBox{margin-top:12px}#archiveQrBox svg{display:block;width:min(280px,100%);height:auto;fill:initial;stroke:none;background:#fff;border-radius:5px}

@@ -29,9 +29,24 @@ const serverFileCount = document.getElementById("serverFileCount");
 
 // The shell renders only confirmed backend state. Navigation never changes grants,
 // sync settings or connection policy.
-const workspaceView = { configured: false, sharedPath: null, localFiles: null, pairedCount: null, pendingCount: null, archive: "unknown", readOnly: false, relay: "unknown", quota: "unknown", queue: "unknown", retrying: null, conflicts: null };
+const workspaceView = { configured: false, sharedPath: null, localFiles: null, pairedCount: null, pendingCount: null, archive: "unknown", archiveSaved: null, readOnly: false, relay: "unknown", quota: "unknown", queue: "unknown", retrying: null, conflicts: null };
 const el = (id) => document.getElementById(id);
 let recentRendered, localListRequest=0, archiveListRequest=0, archiveConfigVersion=0, serverChanging=false;
+let cleanupKnown=false,cleanupLastEnabled=false,cleanupChanging=false;
+const archiveReady=()=>workspaceView.archiveSaved===true&&!serverChanging;
+const archiveSetupMessage="当前为纯局域网 P2P 模式，可独立浏览、下载共享文件。如需电脑关机后的离线存档，请先在设置 → 高级连接设置 → 存档服务保存管理员配置。";
+function renderArchiveMode(){
+  const saved=workspaceView.archiveSaved===true;
+  const message=workspaceView.archiveSaved===null?"正在读取存档配置…":workspaceView.readOnly?"当前配置只读，存档操作未启用。局域网 P2P 不需要存档服务器，请备份修复配置后再使用可选存档。":archiveSetupMessage;
+  for(const item of document.querySelectorAll("[data-archive-mode]"))item.textContent=message;
+  for(const guide of document.querySelectorAll("[data-archive-guide]"))guide.hidden=saved;
+  for(const fieldset of document.querySelectorAll("[data-archive-controls]")){fieldset.hidden=!saved;fieldset.disabled=!archiveReady();}
+  el("refreshServerBtn").disabled=!archiveReady();
+  cleanupToggle.disabled=!archiveReady()||!cleanupKnown||cleanupChanging;
+  if(!saved){quotaStatus.textContent=message;quotaBar.style.width="0%";cleanupToggle.checked=false;}
+  if(!saved&&workspaceView.archiveSaved!==null){el("syncQueueStatus").textContent=archiveSetupMessage;}
+}
+
 let wizardStarted=false,wizardDismissed=false,wizardDraft=null,pickerBusy=false,sharedChanging=false;
 let navigateWorkspace=()=>{};
 function safeCount(value) { return Number.isSafeInteger(value) && value >= 0 ? String(value) : "—"; }
@@ -151,12 +166,13 @@ async function refreshDiagnostic() {
   try {
     const jobs=[refreshTrustedDevices(),refreshRelayState(),refreshSyncQueue()];
     if(workspaceView.sharedPath)jobs.push(refreshFileList());
-    if(workspaceView.archive!=="not_configured"&&workspaceView.configured)jobs.push(refreshServerState());
+    if(archiveReady()&&workspaceView.configured)jobs.push(refreshServerState());
     await Promise.allSettled(jobs);
     updateDiagnostic();el("diagnosticStatus").textContent="已更新检查结果；未验证不代表已连通。";
   } finally {diagnosticRefreshing=false;el("diagnosticRefresh").disabled=false;}
 }
 function updateOverview() {
+  renderArchiveMode();
   updateDiagnostic();
   refreshOnboarding();
   el("metricFiles").textContent = safeCount(workspaceView.localFiles?.length);
@@ -166,7 +182,7 @@ function updateOverview() {
   el("overviewTitle").textContent = workspaceView.sharedPath ? "共享位置已设置" : workspaceView.configured ? "开始使用：设置共享位置" : "等待工作区配置";
   const connection = workspaceView.archive === "verified" ? "存档服务已验证" :
     workspaceView.archive === "unavailable" ? "存档暂不可用；局域网仍可独立访问" :
-    workspaceView.archive === "not_configured" ? "未连接存档服务；局域网不受影响" : "正在检查存档状态";
+    workspaceView.archive === "not_configured" ? "纯局域网 P2P 模式；可独立浏览、下载共享文件" : "正在检查存档状态";
   el("overviewConnection").textContent = connection;
   el("railState").textContent = workspaceView.sharedPath ? "本地共享已配置" : workspaceView.configured ? "尚未设置共享" : "配置未读取";
   const files = workspaceView.localFiles;
@@ -224,12 +240,16 @@ function setupWorkspaceShell() {
     if(trigger && !trigger.classList.contains("nav")){
       const heading=selected.querySelector("h1");heading.tabIndex=-1;heading.focus();
     }
+    if(id!=="devices")clearIssuedArchiveToken();
     if(id==="files"&&shouldPoll()) {refreshFileList();refreshServerFiles();}
     if(id==="devices"&&shouldPoll()) pollDevices();
     if(id==="transfer"&&shouldPoll()) pollQueue();
   }
   navigateWorkspace=navigate;
   for(const trigger of document.querySelectorAll("[data-page-target]"))trigger.addEventListener("click",()=>navigate(trigger.dataset.pageTarget,trigger));
+  for(const trigger of document.querySelectorAll("[data-open-archive-settings]"))trigger.addEventListener("click",()=>{
+    navigate("settings",trigger);el("archiveSettingsCard").closest("details").open=true;serverUrlInput.focus();
+  });
   el("localFileSearch").addEventListener("input",()=>applyFileFilter(fileListBody,el("localFileSearch")));
   el("archiveFileSearch").addEventListener("input",()=>applyFileFilter(serverFileListBody,el("archiveFileSearch")));
   el("wizardBrowse").addEventListener("click",()=>browseSharedFolder(true));
@@ -307,8 +327,9 @@ async function refreshFileList() {
 }
 
 async function refreshServerState() {
-  if (!invoke || serverChanging) return;
+  if (!invoke || !archiveReady()) return;
   const configVersion=archiveConfigVersion;
+  if(!cleanupChanging){cleanupKnown=false;renderArchiveMode();}
   try {
     const quota = await invoke("fetch_server_quota");
     if(configVersion!==archiveConfigVersion||serverChanging)return;
@@ -321,19 +342,20 @@ async function refreshServerState() {
     quotaStatus.className = "status";quotaBar.style.width="0%";
   }
 
-  try {
+  if(!cleanupChanging)try {
     const cleanup = await invoke("get_server_cleanup_settings");
     if(configVersion!==archiveConfigVersion||serverChanging)return;
-    cleanupToggle.checked = !!cleanup.auto_cleanup_enabled;
+    if(!cleanupChanging){cleanupKnown=true;cleanupLastEnabled=!!cleanup.auto_cleanup_enabled;cleanupToggle.checked=cleanupLastEnabled;renderArchiveMode();}
   } catch {
-    // Server might be offline
+    // Unknown policy cannot be toggled safely; refresh can retry.
+    if(configVersion===archiveConfigVersion&&!cleanupChanging){cleanupKnown=false;renderArchiveMode();}
   }
 
   if(configVersion===archiveConfigVersion&&!serverChanging)await refreshServerFiles();
 }
 
 async function refreshServerFiles() {
-  if (!invoke||serverChanging) return;
+  if (!invoke||!archiveReady()) return;
   const configVersion=archiveConfigVersion,request=++archiveListRequest;
   serverFileCount.textContent="正在读取存档";
   serverFileListBody.innerHTML='<tr><td colspan="4" class="status">正在读取存档…</td></tr>';
@@ -406,12 +428,12 @@ function historyEmpty(text) {
 }
 function setHistoryBusy(busy) {
   historyBusy=busy; historyRefresh.disabled=busy; historyMore.disabled=busy; historyPath.disabled=busy;
-  document.getElementById("saveServerBtn").disabled=busy;
+  document.getElementById("saveServerBtn").disabled=busy||serverChanging||workspaceView.readOnly;
   historyRestore.disabled=busy; historyPurge.disabled=busy; historyCancel.disabled=busy;
   for(const button of historyBody.querySelectorAll("button"))button.disabled=busy;
 }
 async function readHistory(more=false){
-  if(!invoke || historyBusy)return;
+  if(!invoke || !archiveReady() || historyBusy)return;
   const generation=++historyGeneration;
   if(!more){historyFilter=historyPath.value.trim()||null;historyAfter=null;}
   historyNonce=null; historyAction=null; historyPanel.hidden=true;
@@ -443,7 +465,7 @@ async function readHistory(more=false){
   finally{setHistoryBusy(false);}
 }
 async function previewHistory(id){
-  if(!invoke || historyBusy)return;
+  if(!invoke || !archiveReady() || historyBusy)return;
   const generation=++historyGeneration;
   historyNonce=null;historyAction=null;historyPanel.hidden=true;setHistoryBusy(true);
   try{
@@ -458,7 +480,7 @@ async function previewHistory(id){
   finally{setHistoryBusy(false);}
 }
 async function previewHistoryPurge(id){
-  if(!invoke || historyBusy)return;
+  if(!invoke || !archiveReady() || historyBusy)return;
   const generation=++historyGeneration;
   historyNonce=null;historyAction=null;historyPanel.hidden=true;setHistoryBusy(true);
   try{
@@ -475,10 +497,10 @@ historyRefresh.addEventListener("click",()=>readHistory());
 historyMore.addEventListener("click",()=>readHistory(true));
 historyCancel.addEventListener("click",async()=>{
   historyGeneration++;historyNonce=null;historyAction=null;historyPanel.hidden=true;
-  if(invoke)try{await invoke("cancel_history_restore");}catch(_){}
+  if(invoke&&archiveReady())try{await invoke("cancel_history_restore");}catch(_){}
 });
 historyRestore.addEventListener("click",async()=>{
-  if(!invoke||!historyNonce||historyBusy||historyAction!=="restore")return;
+  if(!invoke||!archiveReady()||!historyNonce||historyBusy||historyAction!=="restore")return;
   const generation=++historyGeneration,nonce=historyNonce;
   historyNonce=null;historyAction=null;historyPanel.hidden=true;setHistoryBusy(true);historyStatus.textContent="恢复中，正在验证文件...";
   try{
@@ -494,7 +516,7 @@ historyRestore.addEventListener("click",async()=>{
 });
 
 historyPurge.addEventListener("click",async()=>{
-  if(!invoke||!historyNonce||historyBusy||historyAction!=="purge")return;
+  if(!invoke||!archiveReady()||!historyNonce||historyBusy||historyAction!=="purge")return;
   const generation=++historyGeneration,nonce=historyNonce;
   historyNonce=null;historyAction=null;historyPanel.hidden=true;setHistoryBusy(true);
   historyStatus.textContent="正在永久删除所选历史版本...";
@@ -516,7 +538,9 @@ async function init() {
     desktopVisible = await invoke("desktop_window_visible");
     const cfg = await invoke("get_config");
     workspaceView.configured=true;workspaceView.sharedPath=cfg.shared_dir||null;workspaceView.readOnly=!!cfg.config_read_only;
-    workspaceView.archive=cfg.server_url&&cfg.has_archive_token?"unknown":"not_configured";updateOverview();
+    workspaceView.archiveSaved=cfg.archive_configured===true;
+    workspaceView.archive=workspaceView.archiveSaved?"unknown":"not_configured";updateOverview();
+    if(!workspaceView.archiveSaved)syncLog.textContent="纯局域网 P2P 模式，存档同步未启用";
     serverUrlInput.value = cfg.server_url || "";
     authTokenInput.value = "";
     document.getElementById("relayUrl").value = cfg.relay_url || "";
@@ -532,20 +556,22 @@ async function init() {
       dirStatus.textContent = `已启用沙箱隔离目录: ${cfg.shared_dir}`;
       await refreshFileList();
     }
-    if(workspaceView.archive!=="not_configured")await refreshServerState();
+    if(archiveReady())await refreshServerState();
   } catch (err) {
-    workspaceView.configured=false;workspaceView.sharedPath=null;updateOverview();
+    workspaceView.configured=false;workspaceView.sharedPath=null;workspaceView.archiveSaved=false;workspaceView.archive="not_configured";updateOverview();
     syncLog.textContent = `加载配置失败: ${err}`;
   }
 
   if (listen) {
     await listen("desktop-visibility", (event) => {
       desktopVisible = !!event.payload;
+      if(!desktopVisible)clearIssuedArchiveToken();
       if (desktopVisible) {
         pollQueue(); pollDevices(); refreshFileList(); refreshServerFiles();
       }
     });
     await listen("upload-progress", (event) => {
+      if(!archiveReady())return;
       const p=event.payload;
       const total=Math.max(0,Number(p.total_bytes)||0);
       const ack=Math.min(total,Math.max(0,Number(p.acknowledged_bytes)||0));
@@ -562,6 +588,7 @@ async function init() {
     });
     await listen("sync-status", (event) => {
       const { state, message, quota } = event.payload;
+      if(!archiveReady() && !String(message).startsWith("P2P 节点初始化失败"))return;
       syncLog.textContent = `同步状态: ${message}`;
       syncLog.className = state === "full" ? "status danger-text" : state === "warning" || state === "conflict" ? "status warn" : "status";
       if (quota) {
@@ -584,8 +611,8 @@ async function init() {
 serverUrlInput.addEventListener("input", () => { authTokenInput.value = ""; });
 
 document.getElementById("saveServerBtn").addEventListener("click", async () => {
-  if (!invoke||serverChanging) return;
-  serverChanging=true;
+  if (!invoke||serverChanging||workspaceView.readOnly) return;
+  clearIssuedArchiveToken();serverChanging=true;renderArchiveMode();
   el("saveServerBtn").disabled=true;
   try {
     await invoke("save_server_settings", {
@@ -594,36 +621,40 @@ document.getElementById("saveServerBtn").addEventListener("click", async () => {
     });
     archiveConfigVersion++;archiveListRequest++;
     serverFileListBody.replaceChildren();serverFileCount.textContent="";
-    quotaStatus.textContent="正在验证新服务";quotaBar.style.width="0%";cleanupToggle.checked=false;
+    quotaStatus.textContent="正在验证新服务";quotaBar.style.width="0%";cleanupToggle.checked=false;cleanupKnown=false;cleanupLastEnabled=false;
     authTokenInput.value = "";
     authTokenInput.placeholder = "管理员 Token 已安全保存（同地址可留空）";
     resetArchiveDevices();
     resetHistory();
-    workspaceView.archive="unknown";workspaceView.quota="unknown";updateOverview();
+    conflictControlRefresh.clear();el("conflictActions").replaceChildren();el("conflictActions").dataset.key="";conflictWorkerBusy=true;
+    workspaceView.pendingCount=null;workspaceView.retrying=null;workspaceView.conflicts=null;workspaceView.queue="unknown";
+    workspaceView.archiveSaved=true;workspaceView.archive="unknown";workspaceView.quota="unknown";updateOverview();
     syncLog.textContent = "服务器配置已安全保存";
-    serverChanging=false;
+    serverChanging=false;renderArchiveMode();
     await refreshServerState();
   } catch (err) {
     syncLog.textContent = `保存失败: ${err}`;
-  } finally {serverChanging=false;el("saveServerBtn").disabled=historyBusy;}
+  } finally {serverChanging=false;el("saveServerBtn").disabled=historyBusy||workspaceView.readOnly;renderArchiveMode();}
 });
 
 document.getElementById("refreshServerBtn").addEventListener("click", refreshServerState);
 document.getElementById("refreshServerFilesBtn").addEventListener("click", refreshServerFiles);
 
 cleanupToggle.addEventListener("change", async () => {
-  if (!invoke) return;
-  try {
-    const res = await invoke("set_server_cleanup_settings", {
-      autoCleanupEnabled: cleanupToggle.checked,
-      retentionDays: 3,
-    });
-    syncLog.textContent = res.auto_cleanup_enabled
-      ? "已开启服务器自动清理 3 天前文档（按 mtime）"
-      : "已关闭自动清理（服务器默认永久存档）";
-  } catch (err) {
-    syncLog.textContent = `更新清理策略失败: ${err}`;
+  const desired=cleanupToggle.checked;
+  if(!invoke||!archiveReady()||!cleanupKnown||cleanupChanging){cleanupToggle.checked=cleanupLastEnabled;return;}
+  if(desired&&!cleanupLastEnabled&&!window.confirm("开启后，服务器将定期把最后修改超过 3 天的存档文件移入回收站。电脑本地文件不受影响。确认开启自动清理？")){
+    cleanupToggle.checked=cleanupLastEnabled;return;
   }
+  cleanupChanging=true;const version=archiveConfigVersion;renderArchiveMode();
+  try {
+    const res=await invoke("set_server_cleanup_settings", {autoCleanupEnabled:desired,retentionDays:3});
+    if(version!==archiveConfigVersion||!archiveReady())return;
+    cleanupKnown=true;cleanupLastEnabled=!!res.auto_cleanup_enabled;cleanupToggle.checked=cleanupLastEnabled;
+    syncLog.textContent=cleanupLastEnabled?"已开启服务器自动清理 3 天前文档（按最后修改时间移入回收站）":"已关闭自动清理（服务器默认永久存档）";
+  }catch(err){
+    if(version===archiveConfigVersion){cleanupToggle.checked=cleanupLastEnabled;cleanupKnown=false;syncLog.textContent=`更新清理策略未确认：${err}，请刷新服务器状态`;}
+  }finally{cleanupChanging=false;renderArchiveMode();}
 });
 
 el("saveDirBtn").addEventListener("click",()=>saveSharedFolder(sharedDirInput.value));
@@ -631,7 +662,7 @@ el("saveDirBtn").addEventListener("click",()=>saveSharedFolder(sharedDirInput.va
 document.getElementById("refreshFilesBtn").addEventListener("click", refreshFileList);
 
 document.getElementById("syncNowBtn").addEventListener("click", async () => {
-  if (!invoke) return;
+  if (!invoke||!archiveReady()) return;
   try {
     await invoke("sync_now");
     syncLog.textContent = "已触发全量扫描同步...";
@@ -654,6 +685,7 @@ const pendingPair = document.getElementById("pendingPair");
 const trustedDeviceList = document.getElementById("trustedDeviceList");
 let qrTimer;
 let refreshingDevices = false;
+let previouslyPending=null;
 
 function clearInvitation() {
   clearTimeout(qrTimer);
@@ -684,15 +716,14 @@ async function refreshTrustedDevices() {
   if (!invoke || refreshingDevices) return;
   refreshingDevices = true;
   try {
-    const [pending, devices] = await Promise.all([
-      invoke("pending_device_pairing"),
-      invoke("trusted_devices"),
-    ]);
+    const {pending,devices}=await invoke("pairing_snapshot");
     pendingPair.replaceChildren();
     if (pairStatus.textContent.startsWith("可信设备状态暂不可用")) {
       pairStatus.textContent = "等待设备配对";
     }
     if (pending) {
+      if(previouslyPending?.request_id!==pending.request_id)previouslyPending={...pending,alreadyTrusted:devices.some(d=>d.node_id===pending.node_id)};
+      else previouslyPending.approved=previouslyPending.approved||pending.approved;
       clearInvitation();
       pairStatus.textContent = pending.approved ? "等待手机领取授权" : "有设备申请配对，请核对指纹";
       const description = document.createElement("p");
@@ -700,14 +731,18 @@ async function refreshTrustedDevices() {
       pendingPair.append(description);
       if (pending.approved) {
         const waiting = document.createElement("p");
-        waiting.textContent = "已批准只读访问，等待手机领取凭据";
+        waiting.textContent = "已批准浏览和下载，等待手机领取授权；不会修改电脑文件";
         pendingPair.append(waiting);
       } else {
         pendingPair.append(
-          makeButton("批准只读访问", () => invoke("approve_device_pairing", { requestId: pending.request_id })),
+          makeButton("批准浏览和下载", () => invoke("approve_device_pairing", { requestId: pending.request_id })),
           makeButton("拒绝", () => invoke("deny_device_pairing", { requestId: pending.request_id })),
         );
       }
+    } else if(previouslyPending || pairStatus.textContent==="等待手机领取授权" || pairStatus.textContent==="有设备申请配对，请核对指纹") {
+      const claimed=previouslyPending?.approved&&!previouslyPending.alreadyTrusted&&devices.some(d=>d.node_id===previouslyPending.node_id);
+      pairStatus.textContent=claimed?"手机已领取授权，现可浏览及下载电脑文件":"配对申请已结束，请查看已授权设备；如未完成，请重新配对";
+      previouslyPending=null;
     }
     workspaceView.pairedCount=devices.length;updateOverview();
     trustedDeviceList.replaceChildren();
@@ -718,7 +753,7 @@ async function refreshTrustedDevices() {
       const row = document.createElement("div");
       row.className = "row";
       const text = document.createElement("span");
-      text.textContent = `${device.label} · 只读`;
+      text.textContent = `${device.label} · ${device.list===false?"不可浏览":"可浏览"} · ${device.download===false?"不可下载":"可下载"} · ${device.upload===true?"可回传":"不可回传/修改电脑文件"}`;
       const details=document.createElement("details"),summary=document.createElement("summary"),fingerprint=document.createElement("p");
       summary.textContent="设备公钥";fingerprint.className="status identity";fingerprint.textContent=device.node_id;details.append(summary,fingerprint);text.append(details);
       row.append(text, makeButton("撤销访问", async () => {
@@ -760,15 +795,26 @@ const archiveDeviceStatus = document.getElementById("archiveDeviceStatus");
 const archiveDeviceList = document.getElementById("archiveDeviceList");
 const issuedToken = document.getElementById("archiveIssuedToken");
 const issuedPanel = document.getElementById("archiveIssued");
-let archiveTokenTimer;
-let archiveGeneration = 0;
-function clearIssuedArchiveToken() {
-  clearTimeout(archiveTokenTimer);
-  issuedToken.value = "";
-  issuedToken.type = "password";
-  document.getElementById("revealArchiveBtn").textContent = "显示";
-  issuedPanel.hidden = true;
+let archiveTokenTimer, archiveQrSvg=null,archiveExpiresAt=0,archiveDeliveryGeneration=0,archiveIssueBusy=false;
+let archiveGeneration=0;
+function clearIssuedArchiveToken(){
+  archiveDeliveryGeneration++;clearTimeout(archiveTokenTimer);
+  archiveQrSvg=null;archiveExpiresAt=0;
+  issuedToken.value="";issuedToken.type="password";issuedPanel.hidden=true;
+  el("revealArchiveBtn").textContent="显示凭据";
+  el("showArchiveQrBtn").textContent="扫码导入";el("showArchiveQrBtn").disabled=true;
+  el("archiveQrBox").replaceChildren();el("archiveQrBox").hidden=true;el("archiveQrNotice").hidden=true;
 }
+function deliveryIsLive(){
+  if(!archiveReady()||!archiveExpiresAt||Date.now()>=archiveExpiresAt){clearIssuedArchiveToken();return false;}
+  return true;
+}
+function hideArchiveQr(){el("archiveQrBox").replaceChildren();el("archiveQrBox").hidden=true;el("showArchiveQrBtn").textContent="扫码导入";}
+// Do not keep a credential in a background or closed window. Delay cannot
+// extend the absolute expiry (including sleep/background timer throttling).
+document.addEventListener("visibilitychange",()=>{if(document.hidden)clearIssuedArchiveToken();else if(archiveExpiresAt)deliveryIsLive();});
+window.addEventListener("pagehide",clearIssuedArchiveToken);
+window.addEventListener("focus",()=>{if(archiveExpiresAt)deliveryIsLive();});
 function resetArchiveDevices() {
   archiveGeneration++;
   clearIssuedArchiveToken();
@@ -776,7 +822,7 @@ function resetArchiveDevices() {
   archiveDeviceStatus.textContent = "配置已更新，请刷新授权列表";
 }
 async function refreshArchiveDevices() {
-  if (!invoke) return;
+  if (!invoke||!archiveReady()) return;
   const generation = ++archiveGeneration;
   archiveDeviceList.replaceChildren();
   archiveDeviceStatus.textContent = "正在读取设备授权…";
@@ -794,7 +840,7 @@ async function refreshArchiveDevices() {
       revoke.className = "danger";
       revoke.textContent = "撤销";
       revoke.addEventListener("click", async () => {
-        if (generation !== archiveGeneration || !window.confirm(`撤销 ${device.label} 的归档权限？`)) return;
+        if (!archiveReady() || generation !== archiveGeneration || !window.confirm(`撤销 ${device.label} 的归档权限？`)) return;
         revoke.disabled = true;
         try {
           await invoke("revoke_archive_device", { deviceId: device.id });
@@ -816,12 +862,21 @@ async function refreshArchiveDevices() {
 document.getElementById("refreshArchiveBtn").addEventListener("click", refreshArchiveDevices);
 document.getElementById("clearArchiveBtn").addEventListener("click", clearIssuedArchiveToken);
 document.getElementById("revealArchiveBtn").addEventListener("click", (event) => {
-  issuedToken.type = issuedToken.type === "password" ? "text" : "password";
-  event.target.textContent = issuedToken.type === "password" ? "显示" : "遮挡";
-  if (issuedToken.type === "text") issuedToken.select();
+  if(!deliveryIsLive())return;
+  hideArchiveQr();issuedToken.type=issuedToken.type==="password"?"text":"password";
+  event.target.textContent=issuedToken.type==="password"?"显示凭据":"遮挡凭据";
+  if(issuedToken.type==="text")issuedToken.select();
+});
+el("showArchiveQrBtn").addEventListener("click",()=>{
+  if(!deliveryIsLive()||!archiveQrSvg)return;
+  if(!el("archiveQrBox").hidden){hideArchiveQr();return;}
+  issuedToken.type="password";el("revealArchiveBtn").textContent="显示凭据";
+  // Only the native QR renderer supplies SVG, never a server-supplied SVG.
+  el("archiveQrBox").innerHTML=archiveQrSvg;el("archiveQrBox").hidden=false;
+  el("showArchiveQrBtn").textContent="隐藏二维码";
 });
 document.getElementById("issueArchiveBtn").addEventListener("click", async (event) => {
-  if (!invoke) return;
+  if (!invoke||!archiveReady()||archiveIssueBusy) return;
   clearIssuedArchiveToken();
   const label = document.getElementById("archiveDeviceLabel").value.trim();
   const permissions = {
@@ -840,23 +895,23 @@ document.getElementById("issueArchiveBtn").addEventListener("click", async (even
     return;
   }
   if ((permissions.upload || permissions.delete || permissions.history_read || permissions.history_restore) && !window.confirm("此设备将获得写入、删除或历史访问权限。历史可能包含已删除的文件，确认签发？")) return;
-  event.target.disabled = true;
-  const generation = archiveGeneration;
-  try {
-    const result = await invoke("issue_archive_device", { label, permissions });
-    if (generation !== archiveGeneration) {
-      archiveDeviceStatus.textContent = "配置已变化；如已签发，请刷新对应服务器并撤销未交付凭据";
-      return;
+  event.target.disabled=true;archiveIssueBusy=true;
+  const generation=archiveDeliveryGeneration,version=archiveConfigVersion;
+  try{
+    const result=await invoke("issue_archive_device",{label,permissions});
+    if(generation!==archiveDeliveryGeneration||version!==archiveConfigVersion||!archiveReady()||!desktopVisible||document.hidden||el("page-devices").hidden){
+      archiveDeviceStatus.textContent="凭据已签发，但未在当前页面交付。请刷新并撤销未交付凭据后重试。";return;
     }
-    issuedToken.value = result.token;
-    issuedPanel.hidden = false;
-    archiveTokenTimer = setTimeout(clearIssuedArchiveToken, 120_000);
+    archiveExpiresAt=Math.min(Number(result.expires_at)*1000,Date.now()+120000);
+    if(!Number.isFinite(archiveExpiresAt)||archiveExpiresAt<=Date.now()){clearIssuedArchiveToken();archiveDeviceStatus.textContent="凭据显示期限已过，请刷新并撤销未交付凭据后重新签发";return;}
+    issuedToken.value=result.token;archiveQrSvg=typeof result.qr_svg==="string"?result.qr_svg:null;
+    issuedPanel.hidden=false;el("showArchiveQrBtn").disabled=!archiveQrSvg;
+    el("archiveQrNotice").hidden=!!archiveQrSvg;
+    el("archiveQrNotice").textContent="此服务器无法生成 HTTPS 交付码；请安全使用独立设备凭据，不要公开。";
+    archiveTokenTimer=setTimeout(clearIssuedArchiveToken,Math.max(0,archiveExpiresAt-Date.now()));
     await refreshArchiveDevices();
-  } catch (error) {
-    archiveDeviceStatus.textContent = `签发失败：${error}`;
-  } finally {
-    event.target.disabled = false;
-  }
+  }catch(error){if(generation===archiveDeliveryGeneration)archiveDeviceStatus.textContent=`签发失败：${error}`;}
+  finally{archiveIssueBusy=false;event.target.disabled=false;}
 });
 
 const relayStatus = document.getElementById("relayStatus");
@@ -896,10 +951,12 @@ let conflictWorkerBusy=true;
 const conflictControlRefresh=new Set();
 function refreshConflictControls(){ for(const refresh of conflictControlRefresh) refresh(); }
 async function refreshSyncQueue() {
-  if (!invoke) return;
+  if (!invoke||!archiveReady()) return;
+  const archiveVersion=archiveConfigVersion;
   const place = document.getElementById("syncQueueStatus");
   try {
     const state = await invoke("sync_queue_status");
+    if(!archiveReady()||archiveVersion!==archiveConfigVersion)return;
     conflictWorkerBusy=state.available!==true || state.worker_busy!==false;
     workspaceView.pendingCount=state.available===true?state.pending:null;
     workspaceView.retrying=state.available===true?state.retrying:null;workspaceView.conflicts=state.available===true?state.conflicts:null;
@@ -929,7 +986,7 @@ async function refreshSyncQueue() {
         detail.className="status";detail.hidden=true;copy.hidden=!item.copy_path;
         let choice=null,overwriteNonce=null,processing=false;
         function renderControls(){
-          const disabled=processing||conflictWorkerBusy;
+          const disabled=processing||conflictWorkerBusy||!archiveReady();
           keep.disabled=disabled||choice==="copy"||choice==="overwrite";
           copy.disabled=disabled||choice==="keep"||choice==="overwrite";
           overwrite.disabled=disabled||choice==="keep"||choice==="copy";
@@ -966,7 +1023,7 @@ async function refreshSyncQueue() {
           finally{processing=false;renderControls();}
         }
         async function processChoice(which){
-          if(processing||conflictWorkerBusy)return;
+          if(processing||conflictWorkerBusy||!archiveReady())return;
           if(choice!==which){
             if(which==="overwrite"){await previewOverwrite();return;}
             choose(which);return;
@@ -1004,17 +1061,17 @@ async function refreshSyncQueue() {
     }
     refreshConflictControls();
     document.getElementById("pauseSyncBtn").textContent = state.paused ? "恢复同步" : "暂停同步";
-  } catch (_) {conflictWorkerBusy=true;refreshConflictControls();workspaceView.pendingCount=null;workspaceView.retrying=null;workspaceView.conflicts=null;workspaceView.queue="unavailable";updateOverview();place.textContent = "同步任务正在初始化"; }
+  } catch (_) {if(!archiveReady()||archiveVersion!==archiveConfigVersion)return;conflictWorkerBusy=true;refreshConflictControls();workspaceView.pendingCount=null;workspaceView.retrying=null;workspaceView.conflicts=null;workspaceView.queue="unavailable";updateOverview();place.textContent = "同步任务正在初始化"; }
 }
 document.getElementById("pauseSyncBtn").addEventListener("click", async (event) => {
-  if (!invoke) return;
+  if (!invoke||!archiveReady()) return;
   event.target.disabled = true;
   try { await invoke("toggle_sync_pause"); await refreshSyncQueue(); }
   catch (err) { syncLog.textContent = `暂停设置失败: ${err}`; }
   finally { event.target.disabled = false; }
 });
 document.getElementById("retryPendingBtn").addEventListener("click", async () => {
-  if (!invoke) return;
+  if (!invoke||!archiveReady()) return;
   try { await invoke("retry_sync_pending"); await refreshSyncQueue(); }
   catch (err) { syncLog.textContent = `重试失败: ${err}`; }
 });

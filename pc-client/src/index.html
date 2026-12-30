@@ -52,6 +52,7 @@
   </div>
   <div class="card">
     <h3>服务器存档</h3>
+    <div class="archive-guide" data-archive-guide><p class="status" role="status" data-archive-mode>正在读取存档配置…</p><button class="secondary" type="button" data-open-archive-settings>配置可选存档服务</button></div><fieldset id="archiveFileControls" class="archive-controls" data-archive-controls disabled hidden>
     <div class="row">
       <label class="search"><span class="sr-only">搜索服务器存档</span><input id="archiveFileSearch" type="search" placeholder="搜索存档" /></label>
       <button id="refreshServerFilesBtn" class="secondary">刷新服务器存档</button>
@@ -70,9 +71,10 @@
         <tr><td colspan="4" class="status">点击“刷新服务器存档”查看</td></tr>
       </tbody>
     </table>
-  </div>
+  </fieldset></div>
   <div class="card">
     <h3>历史版本与回收站</h3>
+    <div class="archive-guide" data-archive-guide><p class="status" role="status" data-archive-mode>正在读取存档配置…</p><button class="secondary" type="button" data-open-archive-settings>配置可选存档服务</button></div><fieldset id="archiveHistoryControls" class="archive-controls" data-archive-controls disabled hidden>
     <p class="status">恢复会保留当前服务器文件的版本，不修改本地共享文件夹。历史空间满时，管理员可预览并明确确认永久删除指定历史版本；不会自动删除历史，也不会修改当前文件。</p>
     <div class="row">
       <input id="historyPath" aria-label="筛选历史文件相对路径" type="text" maxlength="4096" placeholder="按完整文件文件名称 / 路径筛选（可留空）" />
@@ -87,9 +89,10 @@
     <table><thead><tr><th>文件</th><th>容量</th><th>保存时间</th><th>原因</th><th>操作</th></tr></thead>
       <tbody id="historyBody"><tr><td colspan="5" class="status">尚未查询</td></tr></tbody>
     </table>
-  </div></section><section class="page" id="page-transfer" aria-labelledby="title-transfer" hidden><div class="page-title"><div><h1 id="title-transfer">传输</h1><p class="muted">实际确认字节、同步队列与冲突恢复。</p></div></div>
+  </fieldset></div></section><section class="page" id="page-transfer" aria-labelledby="title-transfer" hidden><div class="page-title"><div><h1 id="title-transfer">传输</h1><p class="muted">实际确认字节、同步队列与冲突恢复。</p></div></div>
   <div class="card">
     <h3>同步任务</h3>
+    <div class="archive-guide" data-archive-guide><p class="status" role="status" data-archive-mode>正在读取存档配置…</p><button class="secondary" type="button" data-open-archive-settings>配置可选存档服务</button></div><fieldset id="archiveTransferControls" class="archive-controls" data-archive-controls disabled hidden>
     <div class="row"><button id="syncNowBtn" class="secondary">检查并同步</button></div>
     <div id="transferProgressArea" hidden>
       <progress aria-label="服务器实际确认的上传字节" id="transferProgressBar" value="0" max="1" style="width:100%;"></progress>
@@ -101,24 +104,25 @@
       <button id="pauseSyncBtn" class="secondary">暂停同步</button>
       <button id="retryPendingBtn" class="secondary">重试待处理任务</button>
     </div>
-  </div></section><section class="page" id="page-devices" aria-labelledby="title-devices" hidden><div class="page-title"><div><h1 id="title-devices">设备</h1><p class="muted">配对可信设备，管理独立存档权限。</p></div></div>
+  </fieldset></div></section><section class="page" id="page-devices" aria-labelledby="title-devices" hidden><div class="page-title"><div><h1 id="title-devices">设备</h1><p class="muted">配对可信设备，管理独立存档权限。</p></div></div>
   <div class="card">
-    <h3>可信电脑与手机</h3>
-    <p class="status">二维码仅有效 120 秒，限用一次。手机请求后请核对身份指纹并确认；不再通过二维码共享归档 Token。</p>
+    <h3>P2P 可信设备（局域网 / 中继）</h3>
+    <p class="status">无需存档服务器或 Token，即可在同一 Wi-Fi 或自建中继下浏览、下载电脑共享文件，不可修改电脑文件。配对二维码 120 秒内有效；收到申请后请核对身份指纹并批准。</p>
     <button id="genQrBtn">配对新设备</button>
     <div id="qrBox" style="margin-top: 12px;"></div>
     <details id="qrDetails" hidden><summary>手动配对（私密邀请，仅交给目标设备）</summary><pre id="qrPayload"></pre></details>
     <p id="pairStatus" class="status">等待设备配对</p>
     <div id="pendingPair"></div>
-    <h4>已授权设备（只读）</h4>
+    <h4>已授权设备（可浏览、下载，不可回传）</h4>
     <div id="trustedDeviceList" class="status">尚无已配对设备</div>
   </div>
   <div class="card">
     <h3>存档设备授权</h3>
-    <p class="status">先保存归档服务器的管理员配置。为每台手机签发独立凭据，默认只读。历史包含已删除文件，须单独授权；恢复历史还需要上传权限。撤销单台设备不会影响其他设备。</p>
+    <div class="archive-guide" data-archive-guide><p class="status" role="status" data-archive-mode>正在读取存档配置…</p><button class="secondary" type="button" data-open-archive-settings>配置可选存档服务</button></div><fieldset id="archiveDeviceControls" class="archive-controls" data-archive-controls disabled hidden>
+    <p class="status">可选的离线存档授权，与上方 P2P 配对独立。为每台手机签发独立凭据，默认允许浏览和下载；管理员 Token 永不发给手机。历史包含已删除文件，须单独授权；恢复历史还需要上传权限。撤销单台设备不会影响其他设备。</p>
     <div class="row" style="margin-top: 10px;">
       <input id="archiveDeviceLabel" aria-label="设备名称" type="text" maxlength="64" placeholder="设备名称，例如 我的手机" />
-      <label><input type="checkbox" id="archiveRead" checked /> 读取</label>
+      <label><input type="checkbox" id="archiveRead" checked /> 浏览及下载</label>
       <label><input type="checkbox" id="archiveUpload" /> 上传</label>
       <label><input type="checkbox" id="archiveDelete" /> 删除</label>
       <label><input type="checkbox" id="archiveHistoryRead" /> 查看历史</label>
@@ -127,12 +131,12 @@
       <button id="refreshArchiveBtn" class="secondary">刷新授权</button>
     </div>
     <div id="archiveIssued" hidden>
-      <p class="status warn">此凭据只显示一次，120 秒后隐藏。请安全传给对应设备，不要公开。</p>
-      <div class="row"><input id="archiveIssuedToken" type="password" readonly autocomplete="off" style="width: 340px;" /><button id="revealArchiveBtn" class="secondary">显示</button><button id="clearArchiveBtn" class="secondary">立即隐藏</button></div>
+      <p class="status warn">此独立设备凭据仅在当前签发后的 120 秒内显示。请仅在私密环境向对应手机出示二维码；显示期限不影响服务器凭据有效期，丢失或泄露请撤销。</p>
+      <div class="row"><input id="archiveIssuedToken" type="password" readonly autocomplete="off" style="width: 340px;" /><button id="revealArchiveBtn" class="secondary">显示凭据</button><button id="showArchiveQrBtn" class="secondary">扫码导入</button><button id="clearArchiveBtn" class="secondary">立即清除</button></div><div id="archiveQrBox" hidden aria-label="独立存档配置二维码（私密）"></div><p id="archiveQrNotice" class="status" hidden></p>
     </div>
     <p id="archiveDeviceStatus" class="status">请刷新授权列表</p>
     <div id="archiveDeviceList"></div>
-  </div></section><section class="page" id="page-settings" aria-labelledby="title-settings" hidden><div class="page-title"><div><h1 id="title-settings">设置</h1><p class="muted">共享位置与后台运行；管理员及中继配置仅在高级区。</p></div></div>
+  </fieldset></div></section><section class="page" id="page-settings" aria-labelledby="title-settings" hidden><div class="page-title"><div><h1 id="title-settings">设置</h1><p class="muted">共享位置与后台运行；管理员及中继配置仅在高级区。</p></div></div>
   <div class="card">
     <h3>共享位置</h3>
     <div class="row">
@@ -167,18 +171,18 @@
     <div class="row"><button id="diagnosticRefresh" class="secondary">重新检查</button><button id="diagnosticCopy">复制脱敏诊断</button></div>
     <p id="diagnosticStatus" class="status" role="status" aria-live="polite">状态以最近检查为准。</p>
   </div>
-<details class="advanced"><summary>高级连接设置 <span class="muted">仅在需要服务器或异地互联时配置</span></summary>  <div class="card">
-    <h3>存档服务</h3>
+<details class="advanced"><summary>高级连接设置 <span class="muted">仅在需要服务器或异地互联时配置</span></summary>  <div class="card" id="archiveSettingsCard">
+    <h3>存档服务（可选）</h3><p class="status">纯局域网 P2P 不需要服务器或管理员 Token。如需电脑关机后仍访问已存档文档，请先在此保存 HTTPS 服务器地址和管理员凭据；手机使用独立设备凭据。</p>
     <div class="row">
       <input type="text" id="serverUrl" aria-label="存档服务器地址" placeholder="HTTPS 服务器地址（本机测试 http://127.0.0.1:8080）" />
       <input type="password" id="authToken" aria-label="管理员独立凭据" autocomplete="off" placeholder="管理员凭据（不可分享给手机）" />
       <button id="saveServerBtn">保存服务器配置</button>
-      <button id="refreshServerBtn" class="secondary">刷新状态</button>
+      <button id="refreshServerBtn" class="secondary" disabled>刷新状态</button>
     </div>
     <p id="quotaStatus" class="status">空间状态：等待同步</p>
     <div class="bar-bg"><div id="quotaBar" class="bar-fill"></div></div>
     <div class="row" style="margin-top: 10px;">
-      <label><input type="checkbox" id="cleanupToggle" /> 自动清理 3 天前文档（按最后修改时间）</label>
+      <label><input type="checkbox" id="cleanupToggle" disabled /> 自动清理 3 天前文档（按最后修改时间）</label>
     </div>
   </div>  <div class="card">
     <h3>私有中继</h3>
