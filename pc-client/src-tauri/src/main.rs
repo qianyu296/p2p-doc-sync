@@ -150,20 +150,38 @@ async fn save_relay_settings(
     Ok(normalized)
 }
 
+fn validate_share_boundary(sandbox: &SharedSandbox) -> Result<(), String> {
+    let private =
+        identity::identity_directory().map_err(|_| "应用私有状态目录不可用".to_string())?;
+    std::fs::create_dir_all(&private).map_err(|_| "应用私有状态目录不可用".to_string())?;
+    let private =
+        std::fs::canonicalize(private).map_err(|_| "应用私有状态目录不可用".to_string())?;
+    if private.starts_with(sandbox.root()) || sandbox.root().starts_with(&private) {
+        return Err("共享目录不能包含应用私有凭据或同步任务记录，请选择文档文件夹".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn set_shared_directory(
     path: String,
     state: tauri::State<'_, Arc<PcState>>,
 ) -> Result<String, String> {
     let sandbox = SharedSandbox::new(&path).map_err(|e| e.to_string())?;
-    let display = sandbox.root().to_string_lossy().to_string();
-    *state.sandbox.write().await = Some(sandbox.clone());
-
+    validate_share_boundary(&sandbox)?;
+    let display = sandbox
+        .root()
+        .to_str()
+        .ok_or_else(|| "不支持此文件夹路径编码".to_string())?
+        .to_owned();
     {
         let mut cfg = state.config.write().await;
-        cfg.shared_dir = Some(display.clone());
-        save_config(&cfg).map_err(|e| e.to_string())?;
+        let mut next = cfg.clone();
+        next.shared_dir = Some(display.clone());
+        save_config(&next).map_err(|_| "共享目录配置保存失败，原配置未改变".to_string())?;
+        *cfg = next;
     }
+    *state.sandbox.write().await = Some(sandbox.clone());
 
     if let Some(mgr) = state.sync_manager.read().await.as_ref() {
         mgr.watch_directory(sandbox.root())
@@ -191,10 +209,50 @@ async fn sync_now(state: tauri::State<'_, Arc<PcState>>) -> Result<(), String> {
     let Some(sb) = sb_guard.as_ref() else {
         return Err("请先设置共享文件夹".to_string());
     };
-    if let Some(mgr) = state.sync_manager.read().await.as_ref() {
-        mgr.enqueue_existing_files(sb.root());
-    }
+    let mgr = state
+        .sync_manager
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "同步组件正在初始化，请稍候".to_string())?;
+    mgr.enqueue_existing_files(sb.root());
     Ok(())
+}
+
+#[tauri::command]
+async fn sync_queue_status(
+    state: tauri::State<'_, Arc<PcState>>,
+) -> Result<sync::SyncQueueStatus, String> {
+    let manager = state
+        .sync_manager
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "同步组件正在初始化".to_string())?;
+    Ok(manager.queue_status().await)
+}
+
+#[tauri::command]
+async fn retry_sync_pending(state: tauri::State<'_, Arc<PcState>>) -> Result<(), String> {
+    let manager = state
+        .sync_manager
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "同步组件正在初始化".to_string())?;
+    manager.retry_pending();
+    Ok(())
+}
+
+#[tauri::command]
+async fn toggle_sync_pause(state: tauri::State<'_, Arc<PcState>>) -> Result<bool, String> {
+    let manager = state
+        .sync_manager
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "同步组件正在初始化".to_string())?;
+    manager.toggle_pause().await
 }
 
 #[tauri::command]
@@ -613,7 +671,20 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     let state = app_handle.state::<Arc<PcState>>();
                     let mgr = state.sync_manager.read().await.clone();
                     if let Some(mgr) = mgr.as_ref() {
-                        let paused = mgr.toggle_pause().await;
+                        let paused = match mgr.toggle_pause().await {
+                            Ok(paused) => paused,
+                            Err(error) => {
+                                let _ = app_handle.emit(
+                                    "sync-status",
+                                    sync::SyncStatusEvent {
+                                        state: "error".into(),
+                                        message: error,
+                                        quota: None,
+                                    },
+                                );
+                                return;
+                            }
+                        };
                         let msg = if paused {
                             "已暂停静默上传"
                         } else {
@@ -656,12 +727,16 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 }
 
 fn main() {
-    let initial_cfg = load_config();
+    let mut initial_cfg = load_config();
     let initial_sandbox = initial_cfg
         .shared_dir
         .as_deref()
-        .and_then(|p| SharedSandbox::new(p).ok());
+        .and_then(|p| SharedSandbox::new(p).ok())
+        .filter(|sandbox| validate_share_boundary(sandbox).is_ok());
 
+    if let Some(sb) = initial_sandbox.as_ref() {
+        initial_cfg.shared_dir = sb.root().to_str().map(str::to_owned);
+    }
     let state = Arc::new(PcState {
         config: Arc::new(RwLock::new(initial_cfg)),
         sandbox: Arc::new(RwLock::new(initial_sandbox.clone())),
@@ -766,6 +841,9 @@ fn main() {
             set_shared_directory,
             set_autostart_enabled,
             sync_now,
+            sync_queue_status,
+            retry_sync_pending,
+            toggle_sync_pause,
             list_shared_files,
             fetch_server_quota,
             list_server_files,

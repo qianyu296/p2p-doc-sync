@@ -1,38 +1,45 @@
 use crate::config::PcConfig;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
+use shared_core::sync_journal::{unix_ms, FileStamp, JournalScope, QueueSummary, SyncJournal};
 use shared_core::{trusted_p2p::TrustedP2pNode, QuotaStatus, SharedSandbox};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, RwLock};
 use tracing::{info, warn};
 
-const DEBOUNCE_WINDOW: Duration = Duration::from_millis(800);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(120);
+const SCAN_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_BUFFERED_EVENTS: usize = 2048;
 
-#[derive(Debug)]
-struct PendingUpload {
-    due: Instant,
-    failures: u32,
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SyncQueueStatus {
+    pub pending: usize,
+    pub retrying: usize,
+    pub completed: usize,
+    pub paused: bool,
+    pub available: bool,
+    pub message: String,
 }
-
-impl PendingUpload {
-    fn new(now: Instant) -> Self {
+impl SyncQueueStatus {
+    fn from_summary(
+        summary: QueueSummary,
+        paused: bool,
+        available: bool,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
-            due: now + DEBOUNCE_WINDOW,
-            failures: 0,
+            pending: summary.pending,
+            retrying: summary.retrying,
+            completed: summary.completed,
+            paused,
+            available,
+            message: message.into(),
         }
-    }
-
-    fn retry(&mut self, now: Instant, minimum_delay: Duration) -> Duration {
-        self.failures = self.failures.saturating_add(1);
-        let exponential = Duration::from_secs(5 * (1_u64 << (self.failures - 1).min(5)));
-        let delay = exponential.max(minimum_delay).min(MAX_RETRY_DELAY);
-        self.due = now + delay;
-        delay
     }
 }
 
@@ -51,8 +58,12 @@ pub struct SyncStatusEvent {
 
 pub struct SyncManager {
     watcher: RwLock<Option<RecommendedWatcher>>,
-    paused: Arc<RwLock<bool>>,
-    tx: mpsc::UnboundedSender<PathBuf>,
+    config: Arc<RwLock<PcConfig>>,
+    tx: mpsc::Sender<PathBuf>,
+    scan_requested: Arc<AtomicBool>,
+    force_scan: Arc<AtomicBool>,
+    retry_requested: Arc<AtomicBool>,
+    status: Arc<RwLock<SyncQueueStatus>>,
 }
 
 impl SyncManager {
@@ -62,89 +73,26 @@ impl SyncManager {
         sandbox: Arc<RwLock<Option<SharedSandbox>>>,
         node: Option<Arc<TrustedP2pNode>>,
     ) -> Arc<Self> {
-        let (tx, mut rx) = mpsc::unbounded_channel::<PathBuf>();
-        let paused = Arc::new(RwLock::new(false));
-        let paused_worker = paused.clone();
-        let config_worker = config.clone();
-        let sandbox_worker = sandbox.clone();
-        let app_worker = app.clone();
-
-        // Background debounced streaming upload worker
-        tauri::async_runtime::spawn(async move {
-            let client = match crate::config::archive_client() {
-                Ok(client) => client,
-                Err(_) => {
-                    warn!("archive client initialization failed");
-                    return;
-                }
-            };
-            let mut pending: HashMap<PathBuf, PendingUpload> = HashMap::new();
-            let mut flush_tick = tokio::time::interval(Duration::from_millis(250));
-
-            loop {
-                tokio::select! {
-                    maybe_path = rx.recv() => {
-                        match maybe_path {
-                            Some(path) => {
-                                if !should_ignore_file(&path) {
-                                    pending.insert(path, PendingUpload::new(Instant::now()));
-                                }
-                            }
-                            None => break,
-                        }
-                    }
-                    _ = flush_tick.tick() => {
-                        if pending.is_empty() || *paused_worker.read().await {
-                            continue;
-                        }
-                        let now = Instant::now();
-                        let ready: Vec<PathBuf> = pending
-                            .iter()
-                            .filter(|(_, item)| item.due <= now)
-                            .map(|(p, _)| p.clone())
-                            .collect();
-
-                        for abs_path in ready {
-                            // Honor a pause requested while the previous file was uploading.
-                            if *paused_worker.read().await {
-                                break;
-                            }
-                            let Some(item) = pending.remove(&abs_path) else {
-                                continue;
-                            };
-                            let (opened, rel_path) = {
-                                let guard = sandbox_worker.read().await;
-                                let Some(sb) = guard.as_ref() else { continue };
-                                let Some(relative) = relative_watch_path(sb.root(), &abs_path) else { continue };
-                                match sb.open_read(&relative) {
-                                    Ok(file) => (file, relative),
-                                    Err(shared_core::SandboxError::PathEscape(_) | shared_core::SandboxError::InvalidRoot(_)) => continue,
-                                    Err(shared_core::SandboxError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                                    Err(e) => {
-                                        let failure = UploadFailure {
-                                            state: "error",
-                                            message: format!("暂时无法读取 {}: {e}", abs_path.display()),
-                                            minimum_delay: Duration::ZERO,
-                                        };
-                                        queue_retry(&app_worker, &mut pending, abs_path, item, failure);
-                                        continue;
-                                    }
-                                }
-                            };
-                            let cfg = config_worker.read().await.clone();
-                            if let Err(failure) =
-                                upload_single_file(&app_worker, &client, &cfg, opened, &rel_path).await
-                            {
-                                queue_retry(&app_worker, &mut pending, abs_path, item, failure);
-                            }
-                        }
-                    }
-                }
-            }
-        });
+        // A burst of watcher events cannot grow unlimited memory. If the
+        // channel fills, periodic reconciliation recovers missed changes.
+        let (tx, rx) = mpsc::channel::<PathBuf>(1024);
+        let scan_requested = Arc::new(AtomicBool::new(true));
+        let force_scan = Arc::new(AtomicBool::new(false));
+        let retry_requested = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(RwLock::new(SyncQueueStatus::default()));
+        tauri::async_runtime::spawn(run_sync_worker(
+            app.clone(),
+            config.clone(),
+            sandbox,
+            rx,
+            scan_requested.clone(),
+            force_scan.clone(),
+            retry_requested.clone(),
+            status.clone(),
+        ));
 
         // Background heartbeat loop so the server knows PC is online for WAN P2P
-        let config_hb = config;
+        let config_hb = config.clone();
         tauri::async_runtime::spawn(async move {
             let Some(node) = node else { return };
             let client = match crate::config::archive_client() {
@@ -174,6 +122,7 @@ impl SyncManager {
                 });
                 let _ = client
                     .post(&url)
+                    .timeout(Duration::from_secs(8))
                     .bearer_auth(&cfg.auth_token)
                     .json(&body)
                     .send()
@@ -183,42 +132,426 @@ impl SyncManager {
 
         Arc::new(Self {
             watcher: RwLock::new(None),
-            paused,
+            config,
             tx,
+            scan_requested,
+            force_scan,
+            retry_requested,
+            status,
         })
     }
 
     pub async fn watch_directory(&self, root: &Path) -> anyhow::Result<()> {
         let tx = self.tx.clone();
-        let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            if let Ok(event) = res {
-                if matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_)) {
+        let rescan = self.scan_requested.clone();
+        let mut watcher =
+            notify::recommended_watcher(move |res: notify::Result<Event>| match res {
+                Ok(event) if matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_)) => {
                     for path in event.paths {
-                        let _ = tx.send(path);
+                        if tx.try_send(path).is_err() {
+                            rescan.store(true, Ordering::Release);
+                        }
                     }
                 }
-            }
-        })?;
+                _ => rescan.store(true, Ordering::Release),
+            })?;
         watcher.watch(root, RecursiveMode::Recursive)?;
         *self.watcher.write().await = Some(watcher);
-        self.enqueue_existing_files(root);
+        self.scan_requested.store(true, Ordering::Release);
         Ok(())
     }
 
-    pub fn enqueue_existing_files(&self, root: &Path) {
-        if let Ok(sb) = SharedSandbox::new(root) {
-            if let Ok(files) = sb.walk_files(10_000) {
-                for path in files {
-                    let _ = self.tx.send(path);
+    /// Explicit user "sync now": full reconciliation including unchanged
+    /// files. Startup/background scans instead preserve completed fingerprints.
+    pub fn enqueue_existing_files(&self, _root: &Path) {
+        self.force_scan.store(true, Ordering::Release);
+        self.scan_requested.store(true, Ordering::Release);
+    }
+    pub fn retry_pending(&self) {
+        self.retry_requested.store(true, Ordering::Release);
+    }
+    pub async fn queue_status(&self) -> SyncQueueStatus {
+        self.status.read().await.clone()
+    }
+
+    pub async fn toggle_pause(&self) -> Result<bool, String> {
+        let mut cfg = self.config.write().await;
+        let mut next = cfg.clone();
+        next.sync_paused = !cfg.sync_paused;
+        crate::config::save_config(&next).map_err(|_| "暂停状态保存失败".to_string())?;
+        let paused = next.sync_paused;
+        *cfg = next;
+        self.status.write().await.paused = paused;
+        Ok(paused)
+    }
+}
+
+async fn set_queue_status(
+    status: &RwLock<SyncQueueStatus>,
+    journal: Option<&SyncJournal>,
+    paused: bool,
+    available: bool,
+    message: impl Into<String>,
+) {
+    *status.write().await = SyncQueueStatus::from_summary(
+        journal.map(SyncJournal::summary).unwrap_or_default(),
+        paused,
+        available,
+        message,
+    );
+}
+
+fn journal_directory(sb: &SharedSandbox) -> anyhow::Result<PathBuf> {
+    let app_dir = crate::identity::identity_directory()?;
+    std::fs::create_dir_all(&app_dir)?;
+    let app_dir = std::fs::canonicalize(&app_dir)?;
+    if app_dir.starts_with(sb.root()) || sb.root().starts_with(&app_dir) {
+        anyhow::bail!("共享目录不能包含应用私有凭据和同步状态");
+    }
+    Ok(app_dir.join("sync-journal"))
+}
+
+// Reconcile disk observations instead of assuming watcher notifications are
+// delivered. On first opening a scope, verify already completed fingerprints
+// by hashing the actual source; offline same-length/same-mtime edits are
+// detected too. Live periodic scans are lighter, and watcher edits force jobs.
+async fn reconcile_current(
+    sb: &SharedSandbox,
+    journal: &mut SyncJournal,
+    force: bool,
+    verify_confirmed: bool,
+    now: u64,
+) -> anyhow::Result<()> {
+    let mut files = Vec::new();
+    let mut changed = Vec::new();
+    let scan_sb = sb.clone();
+    let paths = tokio::task::spawn_blocking(move || scan_sb.walk_files(10_000)).await??;
+    for path in paths {
+        if should_ignore_file(&path) {
+            continue;
+        }
+        let Some(relative) = relative_watch_path(sb.root(), &path) else {
+            continue;
+        };
+        let file = match sb.open_read(&relative) {
+            Ok(file) => file,
+            Err(shared_core::SandboxError::PathEscape(_)) => continue,
+            Err(shared_core::SandboxError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                continue
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let stamp = FileStamp::from_metadata(&file.metadata()?)?;
+        if verify_confirmed && !force {
+            if let Some(confirmed) = journal.confirmed_digest(&relative, stamp) {
+                let mut opened = tokio::fs::File::from_std(file);
+                match shared_core::integrity::hash_open_file_and_rewind(&mut opened).await {
+                    Ok((_, digest)) if digest == confirmed => {}
+                    _ => changed.push((relative.clone(), stamp)),
                 }
             }
         }
+        files.push((relative, stamp));
     }
+    journal.reconcile(files, force, now)?;
+    if !changed.is_empty() {
+        journal.observe_edits(changed, now)?;
+    }
+    Ok(())
+}
 
-    pub async fn toggle_pause(&self) -> bool {
-        let mut p = self.paused.write().await;
-        *p = !*p;
-        *p
+#[allow(clippy::too_many_arguments)]
+async fn run_sync_worker(
+    app: AppHandle,
+    config: Arc<RwLock<PcConfig>>,
+    sandbox: Arc<RwLock<Option<SharedSandbox>>>,
+    mut rx: mpsc::Receiver<PathBuf>,
+    scan_requested: Arc<AtomicBool>,
+    force_scan: Arc<AtomicBool>,
+    retry_requested: Arc<AtomicBool>,
+    status: Arc<RwLock<SyncQueueStatus>>,
+) {
+    let client = match crate::config::archive_client() {
+        Ok(client) => client,
+        Err(_) => {
+            set_queue_status(&status, None, false, false, "同步客户端暂不可用").await;
+            return;
+        }
+    };
+    let mut journal: Option<SyncJournal> = None;
+    let mut pending_edits = HashSet::new();
+    let mut last_scope_attempt = Instant::now() - Duration::from_secs(10);
+    let mut last_scan = Instant::now() - SCAN_INTERVAL;
+    let mut last_wall = unix_ms();
+    let mut verify_startup = false;
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        tokio::select! {
+            event=rx.recv()=>{
+                let Some(path)=event else {break;};
+                if pending_edits.len()<MAX_BUFFERED_EVENTS {
+                    pending_edits.insert(path);
+                } else {
+                    pending_edits.clear();
+                    scan_requested.store(true,Ordering::Release);
+                }
+                continue;
+            }
+            _=tick.tick()=>{}
+        }
+        let cfg = config.read().await.clone();
+        let paused = cfg.sync_paused;
+        let Some(sb) = sandbox.read().await.as_ref().cloned() else {
+            set_queue_status(&status, None, paused, false, "请选择共享文件夹").await;
+            continue;
+        };
+        if crate::config::validate_archive_url(&cfg.server_url).is_err() {
+            set_queue_status(&status, None, paused, false, "等待配置归档服务器").await;
+            continue;
+        }
+        let Some(root) = sb.root().to_str() else {
+            continue;
+        };
+        if cfg.shared_dir.as_deref() != Some(root) {
+            // A settings switch is in progress: never upload from a stale source.
+            continue;
+        }
+
+        let scope = match JournalScope::new(root.to_owned(), cfg.server_url.clone()) {
+            Ok(scope) => scope,
+            Err(_) => {
+                set_queue_status(&status, None, paused, false, "无效同步范围").await;
+                continue;
+            }
+        };
+        let now = unix_ms();
+        let scope_changed = journal
+            .as_ref()
+            .map(|j| j.scope() != &scope)
+            .unwrap_or(true);
+        let unavailable = journal.as_ref().is_some_and(|j| !j.is_healthy());
+        if scope_changed || unavailable {
+            if last_scope_attempt.elapsed() < Duration::from_secs(5) {
+                continue;
+            }
+            last_scope_attempt = Instant::now();
+            match journal_directory(&sb).and_then(|dir| SyncJournal::open(&dir, scope, now)) {
+                Ok(opened) => {
+                    journal = Some(opened);
+                    verify_startup = true;
+                    scan_requested.store(true, Ordering::Release);
+                }
+                Err(_) => {
+                    journal = None;
+                    set_queue_status(
+                        &status,
+                        None,
+                        paused,
+                        false,
+                        "同步任务存储不可用，已停止上传以保护数据",
+                    )
+                    .await;
+                    continue;
+                }
+            }
+        }
+        let Some(j) = journal.as_mut() else { continue };
+        if now < last_wall {
+            if j.clamp_deadlines(now).is_err() {
+                set_queue_status(&status, Some(j), paused, false, "同步任务保存失败").await;
+                continue;
+            }
+        }
+        last_wall = now;
+        if last_scan.elapsed() >= SCAN_INTERVAL {
+            scan_requested.store(true, Ordering::Release);
+        }
+        let force = force_scan.swap(false, Ordering::AcqRel);
+        let should_scan = scan_requested.swap(false, Ordering::AcqRel) || force || verify_startup;
+        if should_scan {
+            if let Err(_) = reconcile_current(&sb, j, force, verify_startup, now).await {
+                // Keep the durable queue intact until a complete scan succeeds.
+                last_scan = Instant::now();
+                if force {
+                    force_scan.store(true, Ordering::Release);
+                }
+                scan_requested.store(true, Ordering::Release);
+                set_queue_status(
+                    &status,
+                    Some(j),
+                    paused,
+                    false,
+                    "共享目录暂无法完整扫描，保留已有同步任务",
+                )
+                .await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            } else {
+                last_scan = Instant::now();
+                verify_startup = false;
+            }
+        }
+        let mut changes = Vec::new();
+        for path in pending_edits.drain() {
+            if should_ignore_file(&path) {
+                continue;
+            }
+            let Some(relative) = relative_watch_path(sb.root(), &path) else {
+                continue;
+            };
+            match sb.open_read(&relative) {
+                Ok(file) => {
+                    if let Ok(stamp) = file
+                        .metadata()
+                        .map_err(anyhow::Error::from)
+                        .and_then(|m| FileStamp::from_metadata(&m))
+                    {
+                        changes.push((relative, stamp));
+                    }
+                }
+                Err(_) => {
+                    scan_requested.store(true, Ordering::Release);
+                }
+            }
+        }
+        if !changes.is_empty() && j.observe_edits(changes, now).is_err() {
+            scan_requested.store(true, Ordering::Release);
+            set_queue_status(&status, Some(j), paused, false, "同步任务无法安全落盘").await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            continue;
+        }
+        if retry_requested.swap(false, Ordering::AcqRel) && j.retry_pending_now(now).is_err() {
+            set_queue_status(&status, Some(j), paused, false, "重试任务保存失败").await;
+            continue;
+        }
+        if !j.is_healthy() {
+            set_queue_status(&status, Some(j), paused, false, "同步任务存储不可用").await;
+            continue;
+        }
+        let configured =
+            crate::config::validate_archive_settings(&cfg.server_url, &cfg.auth_token).is_ok();
+        set_queue_status(
+            &status,
+            Some(j),
+            paused,
+            true,
+            if paused {
+                "已暂停"
+            } else if !configured {
+                "等待管理员凭据"
+            } else {
+                "任务已安全保存"
+            },
+        )
+        .await;
+        if paused || !configured || verify_startup {
+            continue;
+        }
+        let Some(task) = j.next_due(now) else {
+            continue;
+        };
+        let opened = match sb.open_read(&task.relative_path) {
+            Ok(file) => file,
+            Err(
+                shared_core::SandboxError::PathEscape(_)
+                | shared_core::SandboxError::InvalidRoot(_),
+            ) => {
+                let _ = j.remove_local(&task.relative_path);
+                continue;
+            }
+            Err(shared_core::SandboxError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = j.remove_local(&task.relative_path);
+                continue;
+            }
+            Err(_) => {
+                let _ = j.retry(&task, now, 5_000);
+                continue;
+            }
+        };
+        let Ok(stamp) = opened
+            .metadata()
+            .map_err(anyhow::Error::from)
+            .and_then(|m| FileStamp::from_metadata(&m))
+        else {
+            let _ = j.retry(&task, now, 5_000);
+            continue;
+        };
+        if stamp != task.stamp {
+            let _ = j.observe_edits(vec![(task.relative_path.clone(), stamp)], now);
+            continue;
+        }
+        {
+            let latest = config.read().await;
+            if latest.sync_paused
+                || latest.shared_dir.as_deref() != Some(root)
+                || latest.server_url != cfg.server_url
+                || latest.auth_token != cfg.auth_token
+            {
+                continue;
+            }
+        }
+        match upload_single_file(&app, &client, &cfg, opened, &task.relative_path).await {
+            Ok(digest) => {
+                let current = sb
+                    .open_read(&task.relative_path)
+                    .ok()
+                    .and_then(|file| file.metadata().ok())
+                    .and_then(|m| FileStamp::from_metadata(&m).ok());
+                let result = match current {
+                    Some(stamp) if stamp == task.stamp => j.complete(&task, digest).map(|_| ()),
+                    Some(stamp) => {
+                        j.observe_edits(vec![(task.relative_path.clone(), stamp)], unix_ms())
+                    }
+                    None => {
+                        scan_requested.store(true, Ordering::Release);
+                        Ok(())
+                    }
+                };
+                if result.is_err() {
+                    set_queue_status(
+                        &status,
+                        Some(j),
+                        paused,
+                        false,
+                        "上传已返回但同步记录未能安全保存",
+                    )
+                    .await;
+                }
+            }
+            Err(failure) => {
+                match j.retry(
+                    &task,
+                    unix_ms(),
+                    failure.minimum_delay.as_millis().min(u64::MAX as u128) as u64,
+                ) {
+                    Ok((attempt, delay)) => {
+                        let message = format!(
+                            "{}；{} 秒后重试（第 {} 次失败）",
+                            failure.message,
+                            delay / 1000,
+                            attempt
+                        );
+                        warn!(
+                            attempt,
+                            queued = j.summary().pending,
+                            "archive upload scheduled retry"
+                        );
+                        let _ = app.emit(
+                            "sync-status",
+                            SyncStatusEvent {
+                                state: failure.state.into(),
+                                message,
+                                quota: None,
+                            },
+                        );
+                    }
+                    Err(_) => {
+                        set_queue_status(&status, Some(j), paused, false, "重试状态无法安全保存")
+                            .await;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -259,41 +592,13 @@ fn should_ignore_file(path: &Path) -> bool {
         || name.starts_with('.')
 }
 
-fn queue_retry(
-    app: &AppHandle,
-    pending: &mut HashMap<PathBuf, PendingUpload>,
-    path: PathBuf,
-    mut item: PendingUpload,
-    failure: UploadFailure,
-) {
-    let delay = item.retry(Instant::now(), failure.minimum_delay);
-    let attempt = item.failures;
-    pending.insert(path, item);
-    let message = format!(
-        "{}；已保留到待同步队列（{} 个文件），{} 秒后重试（第 {} 次失败）",
-        failure.message,
-        pending.len(),
-        delay.as_secs(),
-        attempt
-    );
-    warn!("{message}");
-    let _ = app.emit(
-        "sync-status",
-        SyncStatusEvent {
-            state: failure.state.to_string(),
-            message,
-            quota: None,
-        },
-    );
-}
-
 async fn upload_single_file(
     app: &AppHandle,
     client: &reqwest::Client,
     cfg: &PcConfig,
     opened: std::fs::File,
     rel_path: &str,
-) -> Result<(), UploadFailure> {
+) -> Result<String, UploadFailure> {
     crate::config::validate_archive_settings(&cfg.server_url, &cfg.auth_token).map_err(
         |message| UploadFailure {
             state: "error",
@@ -316,7 +621,8 @@ async fn upload_single_file(
         .bearer_auth(&cfg.auth_token)
         .query(&[("path", rel_path)])
         .header("Content-Length", content_len)
-        .header("X-P2P-SHA256", digest)
+        .header("X-P2P-SHA256", digest.clone())
+        .timeout(Duration::from_secs(4 * 3600))
         .body(reqwest::Body::from(file));
 
     match req.send().await {
@@ -341,7 +647,7 @@ async fn upload_single_file(
                     quota,
                 },
             );
-            Ok(())
+            Ok(digest)
         }
         Ok(r) if r.status().as_u16() == 507 => Err(UploadFailure {
             state: "full",
@@ -375,33 +681,13 @@ async fn upload_single_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn retry_backoff_increases_and_is_bounded() {
-        let now = Instant::now();
-        let mut item = PendingUpload::new(now);
-        assert_eq!(item.due, now + DEBOUNCE_WINDOW);
-        for seconds in [5, 10, 20, 40, 80, 120, 120, 120] {
-            let delay = item.retry(now, Duration::ZERO);
-            assert_eq!(delay, Duration::from_secs(seconds));
-            assert_eq!(item.due, now + delay);
-        }
-    }
-
-    #[test]
-    fn quota_full_uses_slow_retry_and_new_edit_resets_backoff() {
-        let now = Instant::now();
-        let mut item = PendingUpload::new(now);
-        assert_eq!(item.retry(now, MAX_RETRY_DELAY), MAX_RETRY_DELAY);
-        assert_eq!(item.failures, 1);
-
-        let edited = now + Duration::from_secs(1);
-        let mut pending = HashMap::new();
-        let path = PathBuf::from("document.txt");
-        pending.insert(path.clone(), item);
-        pending.insert(path.clone(), PendingUpload::new(edited));
-        let fresh = pending.get(&path).unwrap();
-        assert_eq!(fresh.failures, 0);
-        assert_eq!(fresh.due, edited + DEBOUNCE_WINDOW);
+    fn watcher_paths_stay_inside_current_root() {
+        assert_eq!(
+            relative_watch_path(Path::new("root"), Path::new("root/doc.txt")).as_deref(),
+            Some("doc.txt")
+        );
+        assert!(relative_watch_path(Path::new("root"), Path::new("other/doc.txt")).is_none());
+        assert!(should_ignore_file(Path::new("root/~$temp.docx")));
     }
 }

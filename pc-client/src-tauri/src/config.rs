@@ -22,6 +22,7 @@ pub struct PcConfig {
     pub auth_token: String,
     pub relay_url: String,
     pub autostart_enabled: bool,
+    pub sync_paused: bool,
     pub device_id: String,
 }
 
@@ -34,6 +35,7 @@ impl Default for PcConfig {
             auth_token: String::new(),
             relay_url: String::new(),
             autostart_enabled: false,
+            sync_paused: false,
             device_id: host,
         }
     }
@@ -52,6 +54,8 @@ struct StoredConfig {
     #[serde(default)]
     relay_url: String,
     autostart_enabled: bool,
+    #[serde(default)]
+    sync_paused: bool,
     device_id: String,
 }
 
@@ -94,6 +98,7 @@ fn load_at(path: &Path) -> Result<PcConfig> {
         auth_token: String::new(),
         relay_url: disk.relay_url,
         autostart_enabled: disk.autostart_enabled,
+        sync_paused: disk.sync_paused,
         device_id: disk.device_id,
     };
     if validate_archive_url(&cfg.server_url).is_err() {
@@ -168,6 +173,7 @@ fn save_at(path: &Path, cfg: &PcConfig) -> Result<()> {
         archive_token_dpapi: protected,
         relay_url: cfg.relay_url.clone(),
         autostart_enabled: cfg.autostart_enabled,
+        sync_paused: cfg.sync_paused,
         device_id: cfg.device_id.clone(),
     };
     let bytes = serde_json::to_vec_pretty(&disk)?;
@@ -273,6 +279,10 @@ mod tests {
         let loaded = load_at(&path).unwrap();
         assert_eq!(loaded.auth_token, TOKEN);
         assert_eq!(loaded.shared_dir.as_deref(), Some("documents"));
+        let mut paused = loaded.clone();
+        paused.sync_paused = true;
+        save_at(&path, &paused).unwrap();
+        assert!(load_at(&path).unwrap().sync_paused);
         let stored = fs::read_to_string(&path).unwrap();
         assert!(!stored.contains(TOKEN));
         assert!(!stored.contains("\"auth_token\""));
