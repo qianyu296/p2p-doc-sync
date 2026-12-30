@@ -1,0 +1,76 @@
+"""Static tests for release orchestration without building or starting a real artifact."""
+import ast
+import re
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).parent / ".github" / "workflows"
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.build_text = (ROOT / "ci-build.yml").read_text()
+        self.lab_text = (ROOT / "artifact-integration-lab.yml").read_text()
+        self.build = yaml.load(self.build_text, Loader=yaml.BaseLoader)
+        self.lab = yaml.load(self.lab_text, Loader=yaml.BaseLoader)
+
+    def test_lab_is_manual_exact_candidate(self):
+        self.assertEqual(set(self.lab["on"]), {"workflow_dispatch"})
+        inputs = self.lab["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), {"build_run_id", "expected_sha"})
+        for v in inputs.values():
+            self.assertEqual(v["required"], "true")
+            self.assertNotIn("default", v)
+        self.assertNotIn("52674215062", self.lab_text)
+        self.assertIn('test "$EXPECTED_SHA" = "$GITHUB_SHA"', self.lab_text)
+        self.assertIn("artifact_manifest.py verify-run", self.lab_text)
+
+    def test_every_artifact_job_depends_on_preflight_and_checks_bytes(self):
+        for name, count in (("linux-server-smoke",1),("windows-client-smoke",1),("android-ui-smoke",3)):
+            job = self.lab["jobs"][name]
+            self.assertEqual(job["needs"], "verify-candidate")
+            steps = job["steps"]
+            downloads = [i for i,s in enumerate(steps) if s.get("uses","").startswith("actions/download-artifact@")]
+            self.assertEqual(len(downloads), count)
+            for i in downloads:
+                self.assertEqual(steps[i]["with"]["run-id"], "${{ env.BUILD_RUN_ID }}")
+            checks = [(i,s["run"]) for i,s in enumerate(steps) if "artifact_manifest.py verify " in s.get("run","")]
+            self.assertTrue(checks and checks[0][0] > max(downloads))
+            self.assertEqual(sum(v.count("artifact_manifest.py verify ") for _,v in checks), count)
+            self.assertEqual(steps[0]["uses"],"actions/checkout@v4")
+
+    def test_build_inventory_before_upload_and_no_feature_autobuild(self):
+        self.assertEqual(self.build["on"]["push"]["branches"], ["main","master"])
+        for name, count in (("windows-build",1),("linux-server",1),("android-apk",2)):
+            steps = self.build["jobs"][name]["steps"]
+            uploads = [i for i,s in enumerate(steps) if s.get("uses","").startswith("actions/upload-artifact@")]
+            manifest = [i for i,s in enumerate(steps) if "artifact_manifest.py create " in s.get("run","")]
+            self.assertEqual(len(uploads),count)
+            self.assertTrue(manifest and max(manifest)<min(uploads))
+            for i in uploads:
+                self.assertEqual(steps[i]["with"]["if-no-files-found"],"error")
+                self.assertTrue(steps[i]["with"]["path"].startswith("dist/"))
+        self.assertIn("cargo build --locked",self.build_text)
+        self.assertIn("mobile-app/pubspec.lock",self.build_text)
+
+    def test_inline_python_syntax_and_current_android_navigation(self):
+        count=0
+        for workflow in (self.build,self.lab):
+            for job in workflow["jobs"].values():
+                for step in job["steps"]:
+                    for script in re.findall(r"(?:<<'PY(?:THON)?'\n|@'\n)(.*?)(?:\nPY(?:THON)?(?:\n|$)|\n'@ \|)",step.get("run",""),re.S):
+                        ast.parse(script)
+                        count+=1
+        self.assertEqual(count,5)
+        self.assertIn("text_is('服务器存档')",self.lab_text)
+        self.assertIn("text_is('我的')",self.lab_text)
+        self.assertIn("设备授权无效或已撤销",self.lab_text)
+        self.assertNotIn("text_is('文档库')",self.lab_text)
+        self.assertNotIn("android-logcat",self.lab_text)
+        self.assertNotIn("android-last-ui.xml",self.lab_text)
+
+
+if __name__ == "__main__":
+    unittest.main()
