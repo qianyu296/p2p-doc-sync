@@ -534,9 +534,16 @@ void main() {
         );
       }
       final dest = '${root.path}/new.txt';
+      final progress=<DownloadProgress>[];
       final result = await client(token: credentialChange ? newVersion : null)
-          .downloadFile('doc', dest);
-      expect(await result.readAsBytes(), changeVersion ? newer : body);
+          .downloadFileWithProgress('doc', dest,onProgress:progress.add);
+      final expectedData=changeVersion ? newer : body;
+      expect(await result.readAsBytes(), expectedData);
+      expect(progress,isNotEmpty);
+      expect(progress.every((p)=>p.valid),isTrue);
+      expect(progress.last.phase,DownloadPhase.published);
+      expect(progress.last.writtenBytes,expectedData.length);
+      expect(progress.last.resumedBytes,(credentialChange||changeVersion||corruptPrefix)?0:expectedOffset);
       expect(
         calls,
         credentialChange
@@ -550,4 +557,26 @@ void main() {
       expect(await old.readAsString(), 'previous valid file');
     });
   }
+  test('oversized archive snapshot is refused before publication', () async {
+    final server=await HttpServer.bind(InternetAddress.loopbackIPv4,0);
+    server.listen((request) async {
+      final total=10*1024*1024*1024+1;
+      request.response.headers.set('X-P2P-File-Size',total.toString());
+      request.response.headers.set('X-P2P-File-Offset','0');
+      request.response.headers.set('X-P2P-Version',List.filled(64,'a').join());
+      request.response.headers.set('X-P2P-Integrity','sha256-trailer-v1');
+      request.response.add([1]);
+      await request.response.close();
+    });
+    final root=await Directory.systemTemp.createTemp('p2p-limit-');
+    final dest=File('${root.path}/previous');
+    await dest.writeAsString('verified old');
+    try {
+      final api=ArchiveApiClient(baseUrl:'http://127.0.0.1:${server.port}',authToken:paired.token);
+      await expectLater(api.downloadFile('too-large',dest.path),
+        throwsA(isA<TransferFailure>().having((e)=>e.kind,'kind',TransferFailureKind.storage)));
+      expect(await dest.readAsString(),'verified old');
+    }finally{await server.close(force:true);await root.delete(recursive:true);}
+  });
+
 }
