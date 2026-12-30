@@ -99,6 +99,47 @@ enum Response {
     },
 }
 
+// Only authenticated and authorized operations contribute to the in-memory
+// activity snapshot. No path, token, address or cross-session identity leaks.
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceActivityView {
+    pub last_access_seconds_ago: Option<u64>,
+    pub active_download_requests: usize,
+}
+
+struct DeviceActivity {
+    // Unique identity for this authorization's activity entry. Holding an Arc
+    // prevents pointer reuse while an old request still owns its guard.
+    identity: Arc<()>,
+    last_access: Instant,
+    active_download_requests: usize,
+}
+type DeviceActivities = Arc<std::sync::Mutex<HashMap<NodeId, DeviceActivity>>>;
+
+struct ActivityGuard {
+    activities: DeviceActivities,
+    peer: NodeId,
+    identity: Option<Arc<()>>,
+    download: bool,
+}
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        if let Ok(mut values) = self.activities.lock() {
+            if let (Some(identity), Some(value)) = (&self.identity, values.get_mut(&self.peer)) {
+                if !Arc::ptr_eq(identity, &value.identity) {
+                    return;
+                }
+                if self.download {
+                    value.active_download_requests =
+                        value.active_download_requests.saturating_sub(1);
+                }
+                value.last_access = Instant::now();
+            }
+        }
+    }
+}
+
 /// Local owner UI only. These controls are never exposed in the wire protocol.
 pub struct OwnerDeviceState {
     pairing: PairingManager,
@@ -106,6 +147,7 @@ pub struct OwnerDeviceState {
     pairing_failures: FailureBudget<NodeId>,
     auth_failures: FailureBudget<NodeId>,
     revocations: broadcast::Sender<NodeId>,
+    activities: DeviceActivities,
 }
 
 impl OwnerDeviceState {
@@ -116,6 +158,7 @@ impl OwnerDeviceState {
             pairing_failures: FailureBudget::new(256, 8, 128, Duration::from_secs(60)),
             auth_failures: FailureBudget::new(256, 8, 128, Duration::from_secs(60)),
             revocations: broadcast::channel(64).0,
+            activities: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
     pub fn issue_invite(&mut self) -> Result<PairInvite, StoreError> {
@@ -142,6 +185,45 @@ impl OwnerDeviceState {
     pub fn devices(&self) -> Vec<DeviceInfo> {
         self.registry.devices()
     }
+    pub fn rename(&mut self, node_id: NodeId, label: &str) -> Result<bool, StoreError> {
+        self.registry.rename(node_id, label)
+    }
+    pub fn activity(&self, node_id: NodeId) -> DeviceActivityView {
+        self.activities
+            .lock()
+            .ok()
+            .and_then(|values| {
+                values.get(&node_id).map(|a| DeviceActivityView {
+                    last_access_seconds_ago: Some(a.last_access.elapsed().as_secs()),
+                    active_download_requests: a.active_download_requests,
+                })
+            })
+            .unwrap_or(DeviceActivityView {
+                last_access_seconds_ago: None,
+                active_download_requests: 0,
+            })
+    }
+    fn begin_activity(&self, peer: NodeId, op: FileOperation) -> ActivityGuard {
+        let download = op == FileOperation::Download;
+        let identity = self.activities.lock().ok().map(|mut values| {
+            let entry = values.entry(peer).or_insert_with(|| DeviceActivity {
+                identity: Arc::new(()),
+                last_access: Instant::now(),
+                active_download_requests: 0,
+            });
+            entry.last_access = Instant::now();
+            if download {
+                entry.active_download_requests = entry.active_download_requests.saturating_add(1);
+            }
+            entry.identity.clone()
+        });
+        ActivityGuard {
+            activities: self.activities.clone(),
+            peer,
+            identity,
+            download,
+        }
+    }
     pub fn revoke(&mut self, node_id: NodeId) -> Result<bool, StoreError> {
         let revoked = self.registry.revoke(node_id)?;
         let pending = self
@@ -150,6 +232,9 @@ impl OwnerDeviceState {
             .filter(|p| p.node_id == node_id)
             .is_some_and(|p| self.pairing.deny(&p.request_id));
         if revoked || pending {
+            if let Ok(mut values) = self.activities.lock() {
+                values.remove(&node_id);
+            }
             let _ = self.revocations.send(node_id);
         }
         Ok(revoked || pending)
@@ -763,7 +848,14 @@ impl TrustedSession {
         destination: &Path,
         private_cache: &Path,
     ) -> Result<TransferReceipt> {
-        self.download_resumable_with_progress(token, relative_path, destination, private_cache, |_| {}).await
+        self.download_resumable_with_progress(
+            token,
+            relative_path,
+            destination,
+            private_cache,
+            |_| {},
+        )
+        .await
     }
 
     pub async fn download_resumable_with_progress(
@@ -867,17 +959,30 @@ impl TrustedSession {
             cache = prepared;
             let mut output = tokio::fs::File::from_std(handle);
             report(DownloadProgress {
-                written_bytes: offset, total_bytes: size, resumed_bytes: offset,
-                phase: if offset == size { DownloadPhase::Verifying } else { DownloadPhase::Receiving },
+                written_bytes: offset,
+                total_bytes: size,
+                resumed_bytes: offset,
+                phase: if offset == size {
+                    DownloadPhase::Verifying
+                } else {
+                    DownloadPhase::Receiving
+                },
             });
-            let verified = receive_resume_body(&mut recv, &mut output, size, offset, |written_bytes| {
-                transport.sample(&self.conn);
-                report(DownloadProgress {
-                    written_bytes, total_bytes: size, resumed_bytes: offset,
-                    phase: if written_bytes == size { DownloadPhase::Verifying } else { DownloadPhase::Receiving },
-                });
-            })
-            .await;
+            let verified =
+                receive_resume_body(&mut recv, &mut output, size, offset, |written_bytes| {
+                    transport.sample(&self.conn);
+                    report(DownloadProgress {
+                        written_bytes,
+                        total_bytes: size,
+                        resumed_bytes: offset,
+                        phase: if written_bytes == size {
+                            DownloadPhase::Verifying
+                        } else {
+                            DownloadPhase::Receiving
+                        },
+                    });
+                })
+                .await;
             match verified {
                 Err(error) => {
                     // Preserve the actual bytes already received, not a claimed count.
@@ -903,7 +1008,9 @@ impl TrustedSession {
                     tokio::task::spawn_blocking(move || cache.publish(&dest)).await??;
                     transport.sample(&self.conn);
                     report(DownloadProgress {
-                        written_bytes: size, total_bytes: size, resumed_bytes: offset,
+                        written_bytes: size,
+                        total_bytes: size,
+                        resumed_bytes: offset,
                         phase: DownloadPhase::Published,
                     });
                     return Ok(TransferReceipt {
@@ -1017,10 +1124,10 @@ async fn check_file_auth(
     peer: NodeId,
     token: &str,
     op: FileOperation,
-) -> Result<(), Response> {
+) -> Result<ActivityGuard, Response> {
     let mut state = owner.lock().await;
     if state.registry.authorize(peer, token, op) {
-        return Ok(());
+        return Ok(state.begin_activity(peer, op));
     }
     let limited = state.auth_failures.record_failure(peer, Instant::now());
     let count = state.auth_failures.window_failures();
@@ -1107,9 +1214,11 @@ async fn handle<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
         }
 
         Request::List { token } => {
-            if let Err(response) = check_file_auth(owner, peer, &token, FileOperation::List).await {
-                response
-            } else if let Some(sb) = sandbox.read().await.as_ref().cloned() {
+            let _activity = match check_file_auth(owner, peer, &token, FileOperation::List).await {
+                Ok(activity) => activity,
+                Err(response) => return write_frame(send, &response, RESPONSE_LIMIT).await,
+            };
+            if let Some(sb) = sandbox.read().await.as_ref().cloned() {
                 match tokio::task::spawn_blocking(move || list_safely(&sb)).await? {
                     Ok(entries) => match list_pages(entries) {
                         Ok(pages) => {
@@ -1153,11 +1262,12 @@ async fn handle<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
                 } => (token, relative_path, Some((offset, version))),
                 _ => unreachable!(),
             };
-            if let Err(response) =
-                check_file_auth(owner, peer, &token, FileOperation::Download).await
-            {
-                response
-            } else if let Some(sb) = sandbox.read().await.as_ref().cloned() {
+            let _activity =
+                match check_file_auth(owner, peer, &token, FileOperation::Download).await {
+                    Ok(activity) => activity,
+                    Err(response) => return write_frame(send, &response, RESPONSE_LIMIT).await,
+                };
+            if let Some(sb) = sandbox.read().await.as_ref().cloned() {
                 send_verified_p2p_file(send, owner, peer, &token, sb, relative_path, resume)
                     .await?;
                 return Ok(());
@@ -1460,6 +1570,167 @@ mod tests {
         })
         .is_err());
     }
+    #[tokio::test]
+    async fn activity_only_tracks_authorized_requests_and_guard_drop_revocation() {
+        let temp = tempfile::tempdir().unwrap();
+        let peer = SecretKey::from_bytes(&[17; 32]).public();
+        let stranger = SecretKey::from_bytes(&[18; 32]).public();
+        let mut owner = OwnerDeviceState::open(temp.path().join("registry.json")).unwrap();
+        let invite = owner.issue_invite().unwrap();
+        let req = owner
+            .pairing
+            .request(&invite.code, peer, "Phone", Instant::now())
+            .unwrap();
+        owner
+            .approve(&req.request_id, DevicePermissions::READ_ONLY)
+            .unwrap();
+        let grant = owner
+            .registry
+            .claim(&mut owner.pairing, &req.request_id, peer, Instant::now())
+            .unwrap();
+        let owner = Mutex::new(owner);
+        assert!(
+            check_file_auth(&owner, stranger, &grant.token, FileOperation::Download)
+                .await
+                .is_err()
+        );
+        assert!(owner
+            .lock()
+            .await
+            .activity(stranger)
+            .last_access_seconds_ago
+            .is_none());
+        assert!(owner
+            .lock()
+            .await
+            .activity(peer)
+            .last_access_seconds_ago
+            .is_none());
+        let list = match check_file_auth(&owner, peer, &grant.token, FileOperation::List).await {
+            Ok(v) => v,
+            Err(_) => panic!("authorized list rejected"),
+        };
+        assert!(owner
+            .lock()
+            .await
+            .activity(peer)
+            .last_access_seconds_ago
+            .is_some());
+        drop(list);
+        let download =
+            match check_file_auth(&owner, peer, &grant.token, FileOperation::Download).await {
+                Ok(v) => v,
+                Err(_) => panic!("authorized download rejected"),
+            };
+        assert_eq!(
+            owner.lock().await.activity(peer).active_download_requests,
+            1
+        );
+        drop(download);
+        assert_eq!(
+            owner.lock().await.activity(peer).active_download_requests,
+            0
+        );
+        let cancelled =
+            match check_file_auth(&owner, peer, &grant.token, FileOperation::Download).await {
+                Ok(v) => v,
+                Err(_) => panic!("authorized download rejected"),
+            };
+        assert!(owner.lock().await.revoke(peer).unwrap());
+        drop(cancelled);
+        assert!(owner
+            .lock()
+            .await
+            .activity(peer)
+            .last_access_seconds_ago
+            .is_none());
+        assert!(
+            check_file_auth(&owner, peer, &grant.token, FileOperation::Download)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn old_guards_do_not_change_activity_after_revoke_and_repair_same_node() {
+        fn enroll(owner: &mut OwnerDeviceState, peer: NodeId) -> String {
+            let invite = owner.issue_invite().unwrap();
+            let req = owner
+                .pairing
+                .request(&invite.code, peer, "Phone", Instant::now())
+                .unwrap();
+            owner
+                .approve(&req.request_id, DevicePermissions::READ_ONLY)
+                .unwrap();
+            owner
+                .registry
+                .claim(&mut owner.pairing, &req.request_id, peer, Instant::now())
+                .unwrap()
+                .token
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let peer = SecretKey::from_bytes(&[19; 32]).public();
+        let mut owner = OwnerDeviceState::open(temp.path().join("registry.json")).unwrap();
+        let old_token = enroll(&mut owner, peer);
+        let owner = Mutex::new(owner);
+        let old_download = check_file_auth(&owner, peer, &old_token, FileOperation::Download)
+            .await
+            .ok()
+            .expect("old download authorized");
+        let old_list = check_file_auth(&owner, peer, &old_token, FileOperation::List)
+            .await
+            .ok()
+            .expect("old list authorized");
+
+        let new_token = {
+            let mut state = owner.lock().await;
+            assert!(state.revoke(peer).unwrap());
+            assert!(state.activity(peer).last_access_seconds_ago.is_none());
+            enroll(&mut state, peer)
+        };
+        assert!(
+            check_file_auth(&owner, peer, &old_token, FileOperation::Download)
+                .await
+                .is_err()
+        );
+        let new_download = check_file_auth(&owner, peer, &new_token, FileOperation::Download)
+            .await
+            .ok()
+            .expect("new download authorized");
+
+        // A stale completion must change neither the count nor last access.
+        let state = owner.lock().await;
+        let unchanged = Instant::now() - Duration::from_secs(30);
+        state
+            .activities
+            .lock()
+            .unwrap()
+            .get_mut(&peer)
+            .unwrap()
+            .last_access = unchanged;
+        drop(old_download);
+        drop(old_list);
+        {
+            let values = state.activities.lock().unwrap();
+            let value = values.get(&peer).unwrap();
+            assert_eq!(value.active_download_requests, 1);
+            assert_eq!(value.last_access, unchanged);
+        }
+        drop(new_download);
+        assert_eq!(state.activity(peer).active_download_requests, 0);
+        assert!(
+            state
+                .activities
+                .lock()
+                .unwrap()
+                .get(&peer)
+                .unwrap()
+                .last_access
+                > unchanged
+        );
+    }
+
     async fn local_node(seed: u8) -> TrustedP2pNode {
         let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(SecretKey::from_bytes(&[seed; 32]))
@@ -1842,24 +2113,33 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"previous verified");
         let mut observed = Vec::new();
         let receipt = session
-            .download_resumable_with_progress("fixture-token", "a", &dest, &cache, |p| observed.push(p))
+            .download_resumable_with_progress("fixture-token", "a", &dest, &cache, |p| {
+                observed.push(p)
+            })
             .await
             .unwrap();
         assert_eq!(observed.first().unwrap().written_bytes, prefix as u64);
         assert_eq!(observed.last().unwrap().phase, DownloadPhase::Published);
-        assert!(observed.iter().all(|p| p.written_bytes<=p.total_bytes && p.resumed_bytes==prefix as u64));
-        assert!(observed.windows(2).all(|w| w[0].written_bytes<=w[1].written_bytes));
+        assert!(observed
+            .iter()
+            .all(|p| p.written_bytes <= p.total_bytes && p.resumed_bytes == prefix as u64));
+        assert!(observed
+            .windows(2)
+            .all(|w| w[0].written_bytes <= w[1].written_bytes));
         assert_eq!(observed.last().unwrap().written_bytes, bytes.len() as u64);
         assert_eq!(receipt.resumed_bytes, prefix as u64);
         assert_eq!(receipt.sha256, digest);
         assert_eq!(std::fs::read(dest).unwrap(), bytes);
         assert!(receipt.transport.observed_direct);
         if large {
-            println!("LARGE_P2P_METRICS {}", serde_json::json!({
-                "scope":"isolated localhost direct QUIC, actual interrupted body and native cache",
-                "file_bytes": size, "prefix_bytes": prefix, "suffix_bytes": size-prefix,
-                "sha256_matched":true,"elapsed_ms":lab_start.elapsed().as_millis()
-            }));
+            println!(
+                "LARGE_P2P_METRICS {}",
+                serde_json::json!({
+                    "scope":"isolated localhost direct QUIC, actual interrupted body and native cache",
+                    "file_bytes": size, "prefix_bytes": prefix, "suffix_bytes": size-prefix,
+                    "sha256_matched":true,"elapsed_ms":lab_start.elapsed().as_millis()
+                })
+            );
         }
         phone.close().await;
         pc.close().await;
@@ -2887,12 +3167,15 @@ mod tests {
         assert!(resumed.transport.observed_relay);
         assert_eq!(std::fs::read(second).unwrap(), fixture);
         if large {
-            println!("LARGE_P2P_METRICS {}", serde_json::json!({
-                "scope":"isolated forced private HTTPS relay, relay restart and native cache",
-                "file_bytes":fixture.len(),"prefix_bytes":relay_prefix,
-                "suffix_bytes":fixture.len()-relay_prefix,"sha256_matched":true,
-                "restart_resume_elapsed_ms":large_resume_start.elapsed().as_millis()
-            }));
+            println!(
+                "LARGE_P2P_METRICS {}",
+                serde_json::json!({
+                    "scope":"isolated forced private HTTPS relay, relay restart and native cache",
+                    "file_bytes":fixture.len(),"prefix_bytes":relay_prefix,
+                    "suffix_bytes":fixture.len()-relay_prefix,"sha256_matched":true,
+                    "restart_resume_elapsed_ms":large_resume_start.elapsed().as_millis()
+                })
+            );
         }
         assert!(owner.lock().await.revoke(phone_id).unwrap());
         assert!(reconnected.list(&token).await.is_err());

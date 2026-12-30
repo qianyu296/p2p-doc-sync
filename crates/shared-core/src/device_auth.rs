@@ -181,6 +181,14 @@ impl DeviceRegistry {
         old != self.devices.len()
     }
 
+    /// Local owner-only display label change; preserve digest and permissions.
+    fn rename(&mut self, authenticated_node: NodeId, label:&str)->Result<bool,PairError>{
+        let label=label.trim();
+        if label.is_empty()||label.chars().count()>MAX_LABEL_CHARS||label.chars().any(char::is_control){return Err(PairError::InvalidLabel);}
+        let Some(device)=self.devices.iter_mut().find(|d|d.info.node_id==authenticated_node) else{return Ok(false);};
+        device.info.label=label.to_string();Ok(true)
+    }
+
     fn enroll(
         &mut self,
         request: &PairRequest,
@@ -439,6 +447,13 @@ impl DeviceRegistryStore {
         }
         self.commit(next)?;
         Ok(true)
+    }
+
+    pub fn rename(&mut self,node_id:NodeId,label:&str)->Result<bool,StoreError>{
+        if !self.healthy{return Err(StoreError::Unavailable);}
+        let mut next=self.registry.clone();
+        if !next.rename(node_id,label)?{return Ok(false);}
+        self.commit(next)?;Ok(true)
     }
 
     fn commit(&mut self, next: DeviceRegistry) -> Result<(), StoreError> {
@@ -726,6 +741,19 @@ mod tests {
             &grant.token,
             FileOperation::List
         ));
+    }
+
+    #[test]
+    fn rename_is_persisted_without_changing_rights_or_token() {
+        let folder=tempfile::tempdir().unwrap();let path=folder.path().join("registry.json");
+        let mut store=DeviceRegistryStore::open(&path).unwrap();let mut manager=PairingManager::default();let now=Instant::now();
+        let invite=manager.issue(now).unwrap();let req=manager.request(&invite.code,peer(1),"Phone",now).unwrap();manager.approve(&req.request_id,DevicePermissions::READ_ONLY,now).unwrap();
+        let grant=store.claim(&mut manager,&req.request_id,peer(1),now).unwrap();
+        let before=std::fs::read(&path).unwrap();
+        assert!(!store.rename(peer(2),"Another").unwrap());assert!(store.rename(peer(1),"bad\nname").is_err());assert!(store.rename(peer(1),&"a".repeat(65)).is_err());assert_eq!(std::fs::read(&path).unwrap(),before);
+        assert!(store.rename(peer(1),"  我的手机  ").unwrap());let reopened=DeviceRegistryStore::open(&path).unwrap();
+        assert_eq!(reopened.devices()[0].label,"我的手机");assert!(reopened.authorize(peer(1),&grant.token,FileOperation::Download));assert!(!reopened.authorize(peer(1),&grant.token,FileOperation::Upload));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(&grant.token));
     }
 
     #[test]
