@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -18,6 +19,44 @@ import 'secure_credentials.dart';
 
 void main() {
   runApp(const P2pDocSyncApp());
+}
+
+// This formatter deliberately has no String, URL, error, credential, device
+// object or document parameter. Only status flags and bounded counts can leave
+// the client in a support snapshot.
+String formatMobileDiagnostic({
+  required bool loaded, required bool coreReady, required bool paired,
+  required bool pcRead, required bool pcLoading, required bool pcFailed,
+  required bool archiveConfigured, required bool archiveVerified,
+  required bool archiveLoading, required bool archiveFailed,
+  required bool historyRead, required bool historyRestore,
+  required bool quotaKnown, required bool quotaFull, required bool quotaWarning,
+  required bool relayConfigured, required bool relayRestartNeeded,
+  required int activeTransfers, required int completedTransfers,
+  required bool transferFailed,
+}) {
+  String count(int value) => value < 0 ? '未知' : value.toString();
+  final archive = !loaded ? '未读取' : archiveLoading ? '正在验证'
+      : archiveVerified ? '最近验证通过（独立授权）'
+      : archiveFailed ? '最近验证失败' : archiveConfigured ? '已配置，未验证' : '未配置';
+  final relay = !loaded ? '未读取' : relayRestartNeeded ? '已保存，尚未生效'
+      : !coreReady ? '安全组件未就绪，连通性未知'
+      : relayConfigured ? '已配置，未证明中继连通' : '关闭';
+  final quota = !archiveVerified || !quotaKnown ? '未验证'
+      : quotaFull ? '已满' : quotaWarning ? '接近上限' : '充足';
+  return [
+    'Doc Sync 连接诊断 v1 · Android',
+    '安全组件：${coreReady ? '已就绪' : '未就绪'}',
+    '电脑授权：${!loaded ? '未读取' : paired ? '已保存可信配对（只读）' : '尚未配对'}',
+    '电脑文件：${!paired ? '未验证' : pcLoading ? '正在读取' : pcRead ? '最近读取成功' : pcFailed ? '最近读取失败' : '未验证'}',
+    '存档授权：$archive',
+    '历史读取：${archiveVerified && historyRead ? '已授权' : '未确认'}',
+    '历史恢复：${archiveVerified && historyRestore ? '已授权' : '未确认'}',
+    '存档空间：$quota',
+    '私有中继：$relay',
+    '正在传输：${count(activeTransfers)}；本次已完成：${count(completedTransfers)}',
+    '待处理失败：${transferFailed ? '有' : '无'}',
+  ].join('\n');
 }
 
 ThemeData docSyncTheme(Brightness brightness) {
@@ -1238,6 +1277,63 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
+  String _diagnosticSnapshot() => formatMobileDiagnostic(
+    loaded: _archiveLoaded, coreReady: _rustVersion != null, paired: _pairedPc != null,
+    pcRead: _pcListPath != null, pcLoading: _loadingLan, pcFailed: _lanError != null,
+    archiveConfigured: _configuredArchive != null, archiveVerified: _verifiedArchive != null,
+    archiveLoading: _loadingCloud, archiveFailed: _cloudError != null,
+    historyRead: _archiveSession?.canHistoryRead == true,
+    historyRestore: _archiveSession?.canHistoryRestore == true,
+    quotaKnown: _quota != null, quotaFull: _quota?.isFull == true,
+    quotaWarning: _quota?.warningReached == true,
+    relayConfigured: _relayActive.isNotEmpty, relayRestartNeeded: _relaySaved != _relayActive,
+    activeTransfers: _transferViews.length, completedTransfers: _recentTransfers.length,
+    transferFailed: _lastTransferError != null,
+  );
+
+  Future<void> _showDiagnostic() async {
+    var snapshot = _diagnosticSnapshot();
+    var feedback = '仅限状态和数量；不含文件名、路径、地址、密钥或凭据。';
+    var busy = false;
+    await showDialog<void>(context: context, builder: (dialogContext) => StatefulBuilder(
+      builder: (context, updateDialog) => AlertDialog(
+        title: const Text('连接诊断'),
+        content: SingleChildScrollView(child: Column(
+          mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(feedback, key: const ValueKey('diagnostic-feedback')),
+            const SizedBox(height: 12),
+            SelectableText(snapshot, key: const ValueKey('diagnostic-text')),
+          ],
+        )),
+        actions: [
+          TextButton(onPressed: busy ? null : () async {
+            updateDialog(() { busy = true; feedback = '正在重新检查已配置连接…'; });
+            try {
+              await Future.wait([
+                if (_pairedPc != null) _refreshLanFiles(),
+                if (_configuredArchive != null) _refreshCloud(),
+              ]);
+              if (!dialogContext.mounted || !mounted) return;
+              updateDialog(() { snapshot = _diagnosticSnapshot(); feedback = '已更新检查；配置不代表已连通。'; });
+            } finally {
+              if (dialogContext.mounted) updateDialog(() { busy = false; });
+            }
+          }, child: const Text('重新检查')),
+          FilledButton(onPressed: busy ? null : () async {
+            try {
+              await Clipboard.setData(ClipboardData(text: snapshot));
+              if (dialogContext.mounted) updateDialog(() => feedback = '已复制脱敏诊断。');
+            } catch (_) {
+              if (dialogContext.mounted) updateDialog(() => feedback = '自动复制不可用，请长按诊断文字手动复制。');
+            }
+          }, child: const Text('复制脱敏诊断')),
+          TextButton(onPressed: () => Navigator.of(dialogContext).pop(), child: const Text('关闭')),
+        ],
+      ),
+    ));
+  }
+
   Widget _buildMyTab() {
     final pc = _pairedPc;
     final scheme = Theme.of(context).colorScheme;
@@ -1292,6 +1388,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               DropdownMenuItem(value: ThemeMode.dark, child: Text('深色')),
             ],
           ))),
+        const SizedBox(height: 10),
+        Card(child: ListTile(
+          key: const ValueKey('open-diagnostic'),
+          leading: const Icon(Icons.monitor_heart_outlined),
+          title: const Text('连接诊断'),
+          subtitle: const Text('检查连接、授权和传输状态；可安全复制'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: _showDiagnostic,
+        )),
         const SizedBox(height: 10),
         Card(child: ListTile(
           leading: const Icon(Icons.settings_outlined),
