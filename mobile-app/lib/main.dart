@@ -13,6 +13,8 @@ import 'download_service.dart';
 import 'document_actions.dart';
 import 'pairing_poll.dart';
 import 'file_tree.dart';
+import 'file_browse.dart';
+import 'file_browse_widgets.dart';
 import 'archive_qr.dart';
 import 'history_page.dart';
 import 'transfer_failure.dart';
@@ -213,6 +215,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   int _tabIndex = 0;
   int _fileSource = 0; // 0: paired computer; 1: archive
   final _folders = ['', ''];
+  final _searchBySource = ['', ''];
+  final _fileBrowseOptions = [const FileBrowseOptions(), const FileBrowseOptions()];
   bool _advancedOpen = false;
   final _searchController = TextEditingController();
   bool _resumingNetwork = false;
@@ -560,6 +564,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _verifiedArchive = null;
       _archiveSession = null;
       _folders[1] = '';
+      _searchBySource[1] = '';
+      if (_fileSource == 1) _searchController.clear();
       _cloudFiles = const [];
       _onlinePeers = const [];
       _quota = null;
@@ -693,6 +699,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           _configuredArchive = candidate;
           _verifiedArchive = null;
           _folders[1] = '';
+          _searchBySource[1] = '';
+          if (_fileSource == 1) _searchController.clear();
           _archiveSession = null;
           _cloudFiles = const [];
           _quota = null;
@@ -874,8 +882,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (source == null || title == null) return;
     setState(() {
       _tabIndex = 0;
-      _fileSource = source;
+      _changeFileSource(source);
       _searchController.text = title;
+      _searchBySource[source] = title;
+      _fileBrowseOptions[source] = _fileBrowseOptions[source].withFilter(FileTypeFilter.all);
     });
     // Refresh under the *current* authorization and ask the user to select
     // the file again. Never retry a stale saved path/token automatically.
@@ -1012,6 +1022,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               title: file.fileName,
               document: document,
               routeLabel: usedRoute.displayLabel,
+              listedModifiedAt: file.modifiedAt,
             ),
           ),
         );
@@ -1159,7 +1170,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _lanFiles = const [];
         _folders[0] = '';
         _tabIndex = 0;
-        _fileSource = 0;
+        _changeFileSource(0);
+        _searchBySource[0] = '';
+        _searchController.clear();
       });
       if (previous != null && previous.irohNodeId != pending.irohNodeId) {
         try { await SecureCredentials.deletePeerToken(previous.irohNodeId); } catch (_) {}
@@ -1213,6 +1226,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _loadingLan = false;
         _pairedPc = null;
         _folders[0] = '';
+        _searchBySource[0] = '';
+        if (_fileSource == 0) _searchController.clear();
         if (_lastFailedSource == 0) { _lastTransferError = null; _lastFailedTitle = null; _lastFailedSource = null; }
         _pcListPath = null;
         _lanFiles = const [];
@@ -1334,6 +1349,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               title: file.fileName,
               document: document,
               routeLabel: usedRoute.displayLabel,
+              listedModifiedAt: file.modifiedAt,
             ),
           ),
         );
@@ -1458,9 +1474,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  void _changeFileSource(int index) {
+    _searchBySource[_fileSource] = _searchController.text;
+    _fileSource = index;
+    _searchController.text = _searchBySource[index];
+  }
+
   void _selectSource(int index) {
     if (_fileSource == index) return;
-    setState(() => _fileSource = index);
+    setState(() => _changeFileSource(index));
     unawaited(_refreshSelectedFiles());
   }
 
@@ -1477,27 +1499,30 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final loading = archive ? _loadingCloud : _loadingLan;
     final error = archive ? _cloudError : _lanError;
     final source = archive ? _cloudFiles : _lanFiles;
-    final query = _searchController.text.trim().toLowerCase();
     final tree = FileTree(source);
-    final folder = tree.nearestDirectory(_folders[_fileSource]);
-    final files = query.isEmpty ? tree.children(folder) : tree.search(query);
+    final browse = FileBrowseView.fromTree(tree, _folders[_fileSource],
+      _searchController.text, _fileBrowseOptions[_fileSource]);
+    final query = browse.query;
+    final folder = browse.folder;
+    final files = loading ? const <FileEntry>[] : browse.rows;
+    void clearFilters() {
+      setState(() {
+        _searchController.clear();
+        _searchBySource[_fileSource] = '';
+        _fileBrowseOptions[_fileSource] = browse.options.withFilter(FileTypeFilter.all);
+      });
+    }
     void enterFolder(String path) {
       setState(() {
         _folders[_fileSource] = tree.nearestDirectory(path);
         _searchController.clear();
+        _searchBySource[_fileSource] = '';
       });
     }
     final scheme = Theme.of(context).colorScheme;
     final hasAccess = archive ? _verifiedArchive != null : pc != null && _pcListPath != null;
     final headers = <Widget>[
-      SegmentedButton<int>(
-        segments: const [
-          ButtonSegment(value: 0, label: Text('电脑文件'), icon: Icon(Icons.computer)),
-          ButtonSegment(value: 1, label: Text('服务器存档'), icon: Icon(Icons.cloud_outlined)),
-        ],
-        showSelectedIcon: false,
-        selected: {_fileSource}, onSelectionChanged: (value) => _selectSource(value.first),
-      ),
+      FileSourceSelector(source:_fileSource,onChanged:_selectSource),
       const SizedBox(height: 12),
       if (!_archiveLoaded)
         _infoCard(Icons.hourglass_empty, '正在读取配置', '正在初始化本机身份和访问设置。')
@@ -1537,12 +1562,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (error != null && (archive ? _configuredArchive != null : pc != null))
         _infoCard(Icons.error_outline, '无法读取文件', error,
           action: OutlinedButton.icon(onPressed: _refreshSelectedFiles, icon: const Icon(Icons.refresh), label: const Text('重试'))),
-      if (loading) const LinearProgressIndicator(),
       if (hasAccess || source.isNotEmpty) ...[
-        TextField(controller: _searchController, onChanged: (_) => setState(() {}),
+        TextField(controller: _searchController, onChanged: (value) => setState(() {
+          _searchBySource[_fileSource] = value;
+        }),
           decoration: InputDecoration(prefixIcon: const Icon(Icons.search), hintText: '搜索文件名称或路径',
             suffixIcon: query.isEmpty ? null : IconButton(icon: const Icon(Icons.clear), tooltip: '清除搜索',
-              onPressed: () => setState(() => _searchController.clear())))),
+              onPressed: () => setState(() {
+                _searchController.clear();
+                _searchBySource[_fileSource] = '';
+              })))),
+        const SizedBox(height: 8),
+        FileBrowseControls(options:browse.options,onChanged:(options) => setState(() {
+          _fileBrowseOptions[_fileSource] = options;
+        })),
         const SizedBox(height: 10),
         if (query.isNotEmpty)
           Text('搜索全部文件夹', style: Theme.of(context).textTheme.bodySmall)
@@ -1564,11 +1597,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               icon: const Icon(Icons.arrow_upward), label: const Text('返回上级目录')),
         ],
         const SizedBox(height: 6),
-        _sectionLabel('文件与文件夹', '${files.length} 项'),
-        if (!loading && files.isEmpty)
-          _infoCard(Icons.folder_open, query.isEmpty ? '当前没有文件' : '没有匹配文件',
-            query.isEmpty ? '文件夹为空或尚无存档。' : '换一个关键词试试。'),
+        if (!loading) _sectionLabel('文件与文件夹', '${files.length} 项'),
+        if (!loading && (browse.noMatch || files.isEmpty))
+          FileBrowseStatus(noMatch:browse.noMatch,hasFolders:files.any((file)=>file.isDir),
+            onClear:browse.noMatch?clearFilters:null),
       ],
+      if (loading) const FileBrowseStatus(loading:true),
       if (archive && _archiveSession?.canHistoryRead == true)
         Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: OutlinedButton.icon(
           onPressed: _openHistory, icon: const Icon(Icons.history), label: const Text('历史版本与回收站'),
@@ -1585,29 +1619,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           final file = files[index - headers.length];
           final key = '${archive ? "cloud" : "lan"}:${file.relativePath}';
           return ColoredBox(color: scheme.surface, child: Column(children: [
-            ListTile(
-              leading: Icon(file.isDir ? Icons.folder_outlined : Icons.insert_drive_file_outlined, color: scheme.primary),
-              title: Text(file.fileName, maxLines: 2, overflow: TextOverflow.ellipsis),
-              subtitle: Text(file.isDir ? (query.isEmpty ? '文件夹' : file.relativePath) :
-                (query.isEmpty ? file.formattedSize : '${file.relativePath} · ${file.formattedSize}'),
-                maxLines: 2, overflow: TextOverflow.ellipsis),
-              trailing: _activeDownloads.contains(key) ? const Icon(Icons.hourglass_top) :
-                file.isDir ? const Icon(Icons.chevron_right) :
-                DocumentOperationMenu(
-                  enabled: hasAccess,
-                  onAction: (action) {
-                    if (archive) { unawaited(_openCloudFile(file, action: action)); }
-                    else { unawaited(_openLanFile(file, action: action)); }
-                  },
-                  onDelete: archive && _archiveSession?.canDelete == true ?
-                    () => unawaited(_deleteCloudFile(file)) : null,
-                ),
-              onTap: !hasAccess || _activeDownloads.contains(key) ? null :
-                () {
-                  if (file.isDir) { enterFolder(file.relativePath); }
-                  else if (archive) { unawaited(_openCloudFile(file)); }
-                  else { unawaited(_openLanFile(file)); }
-                },
+            FileBrowseRow(
+              entry:file,
+              searching:query.isNotEmpty,
+              enabled:hasAccess&&!loading,
+              busy:_activeDownloads.contains(key),
+              onAction:(action) {
+                if (archive) { unawaited(_openCloudFile(file, action: action)); }
+                else { unawaited(_openLanFile(file, action: action)); }
+              },
+              onDelete:archive && _archiveSession?.canDelete == true ?
+                () => unawaited(_deleteCloudFile(file)) : null,
+              onOpen:() {
+                if (file.isDir) { enterFolder(file.relativePath); }
+                else if (archive) { unawaited(_openCloudFile(file)); }
+                else { unawaited(_openLanFile(file)); }
+              },
             ),
             Divider(height: 1, color: scheme.outlineVariant),
           ]));
