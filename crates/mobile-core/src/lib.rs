@@ -368,11 +368,13 @@ pub extern "C" fn mobile_core_p2p_list_files(
             )
             .await
             .map_err(|_| anyhow::anyhow!("P2P 连接超时"))??;
-            session.list(&token).await
+            session.list_with_observation(&token).await
         });
 
         match result {
-            Ok(files) => ok_json(files),
+            Ok((files, transport)) => {
+                ok_json(serde_json::json!({"files":files,"transport":transport}))
+            }
             Err(e) => err_json(e.to_string()),
         }
     })
@@ -409,21 +411,27 @@ pub extern "C" fn mobile_core_p2p_download_file(
         };
 
         let result = runtime().block_on(async {
+            let connect_started = std::time::Instant::now();
             let session = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 dial_node(&node, &node_id, &addrs),
             )
             .await
             .map_err(|_| anyhow::anyhow!("P2P 连接超时"))??;
-            session
-                .download(&token, &relative_path, Path::new(&dest_path))
-                .await
+            let connect_ms = connect_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let receipt = session
+                .download_with_receipt(&token, &relative_path, Path::new(&dest_path))
+                .await?;
+            Ok::<_, anyhow::Error>((receipt, connect_ms))
         });
 
         match result {
-            Ok(bytes) => ok_json(serde_json::json!({
+            Ok((receipt, connect_ms)) => ok_json(serde_json::json!({
                 "dest_path": dest_path,
-                "size_bytes": bytes,
+                "size_bytes": receipt.size_bytes,
+                "elapsed_ms": receipt.elapsed_ms,
+                "connect_ms": connect_ms,
+                "transport": receipt.transport,
             })),
             Err(e) => err_json(e.to_string()),
         }
