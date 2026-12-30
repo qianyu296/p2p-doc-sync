@@ -105,6 +105,27 @@ pub unsafe extern "C" fn mobile_core_set_relay_url(value: *const c_char) -> *mut
     .unwrap_or_else(|_| err_json("relay initialization failed"))
 }
 
+/// Best-effort cleanup of the dedicated private P2P partial-cache root.
+/// Call from a worker isolate, not the Flutter UI thread.
+/// # Safety
+/// The pointer must refer to a valid readable NUL-terminated UTF-8 string
+/// identifying the app's private cache directory for this call.
+#[no_mangle]
+pub unsafe extern "C" fn mobile_core_prune_resume_cache(root: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| match read_c_str(root) {
+        Ok(value) if Path::new(&value).is_absolute()
+            && Path::new(&value).file_name().is_some_and(|name| name == "p2p-resume") =>
+        {
+            match shared_core::prune_resume_cache(Path::new(&value)) {
+                Ok(()) => ok_json(()),
+                Err(_) => err_json("resume cache maintenance failed"),
+            }
+        }
+        _ => err_json("invalid private resume cache path"),
+    })
+    .unwrap_or_else(|_| err_json("resume cache maintenance failed"))
+}
+
 /// Return the effective process-level configuration after Activity recreation.
 #[no_mangle]
 pub extern "C" fn mobile_core_active_relay_url() -> *mut c_char {
