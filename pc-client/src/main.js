@@ -612,38 +612,65 @@ async function refreshSyncQueue() {
         row.className="row";
         const caption=document.createElement("span");
         caption.textContent=item.relative_path;
-        const keep=document.createElement("button"),copy=document.createElement("button"),cancel=document.createElement("button"),detail=document.createElement("span");
-        keep.className="secondary";copy.className="secondary";cancel.className="secondary";
-        keep.textContent="保留远端，暂不上传";copy.textContent="另存服务器副本";cancel.textContent="取消";cancel.hidden=true;
+        const keep=document.createElement("button"),copy=document.createElement("button"),overwrite=document.createElement("button"),cancel=document.createElement("button"),detail=document.createElement("span");
+        for(const control of [keep,copy,overwrite,cancel])control.className="secondary";
+        keep.textContent="保留远端，暂不上传";copy.textContent="另存服务器副本";overwrite.textContent="预览并覆盖远端";cancel.textContent="取消";cancel.hidden=true;
         detail.className="status";detail.hidden=true;copy.hidden=!item.copy_path;
-        let choice=null;
+        let choice=null,overwriteNonce=null;
         function resetChoice(){
-          choice=null;keep.textContent="保留远端，暂不上传";copy.textContent="另存服务器副本";
-          detail.hidden=true;cancel.hidden=true;keep.disabled=false;copy.disabled=false;cancel.disabled=false;
+          choice=null;overwriteNonce=null;keep.textContent="保留远端，暂不上传";copy.textContent="另存服务器副本";overwrite.textContent="预览并覆盖远端";
+          detail.hidden=true;cancel.hidden=true;keep.disabled=false;copy.disabled=false;overwrite.disabled=false;cancel.disabled=false;
         }
         function choose(which){
-          choice=which;cancel.hidden=false;detail.hidden=false;
+          choice=which;cancel.hidden=false;detail.hidden=false;overwrite.disabled=true;
           if(which==="copy"){
             keep.disabled=true;copy.textContent="确认另存副本";detail.textContent="远端原文件与本地原文件不变，将上传到："+item.copy_path;
           }else{
             copy.disabled=true;keep.textContent="确认保留远端";detail.textContent="原本地文件不变，暂不上传此版本";
           }
         }
+        async function previewOverwrite(){
+          keep.disabled=true;copy.disabled=true;overwrite.disabled=true;cancel.disabled=true;
+          overwrite.textContent="正在校验双方版本...";
+          try {
+            const view=await invoke("preview_conflict_overwrite",{path:item.relative_path,actionId:item.action_id});
+            choice="overwrite";overwriteNonce=view.nonce;
+            detail.hidden=false;cancel.hidden=false;cancel.disabled=false;overwrite.disabled=false;
+            const exists=view.remote_size_bytes!==null && view.remote_size_bytes!==undefined;
+            overwrite.textContent=exists?"确认覆盖远端":"确认恢复远端";
+            detail.textContent=`本地版本 ${formatSize(view.local_size_bytes)}；`+
+              (exists?`远端版本 ${formatSize(view.remote_size_bytes)}。确认后先保存远端旧版本，再使用本地版本。`:
+                "远端文件已不存在。确认后重新存档此本地版本。")+
+              " 本地文件不变，预览两分钟内有效。";
+          }catch(err){syncLog.textContent="无法预览冲突："+err;resetChoice();}
+        }
         async function processChoice(which){
-          if(choice!==which){choose(which);return;}
-          keep.disabled=true;copy.disabled=true;cancel.disabled=true;
+          if(choice!==which){
+            if(which==="overwrite"){await previewOverwrite();return;}
+            choose(which);return;
+          }
+          keep.disabled=true;copy.disabled=true;overwrite.disabled=true;cancel.disabled=true;
           if(which==="copy")copy.textContent="正在另存副本...";
+          if(which==="overwrite")overwrite.textContent="正在校验并提交...";
           try{
-            const result=await invoke(which==="copy"?"copy_conflict_revision":"keep_remote_revision",{path:item.relative_path,actionId:item.action_id});
-            if(which==="copy"){syncLog.textContent="副本已保存："+result;await refreshServerFiles();}
+            if(which==="overwrite"){
+              const nonce=overwriteNonce;overwriteNonce=null;
+              await invoke("confirm_conflict_overwrite",{nonce});
+              syncLog.textContent="已明确覆盖并确认远端版本，本地文件原样保留";
+              await refreshServerFiles();
+            }else{
+              const result=await invoke(which==="copy"?"copy_conflict_revision":"keep_remote_revision",{path:item.relative_path,actionId:item.action_id});
+              if(which==="copy"){syncLog.textContent="副本已保存："+result;await refreshServerFiles();}
+            }
             actions.dataset.key="";
             await refreshSyncQueue();
           }catch(err){syncLog.textContent="未能处理冲突："+err;resetChoice();}
         }
         keep.addEventListener("click",()=>processChoice("keep"));
         copy.addEventListener("click",()=>processChoice("copy"));
-        cancel.addEventListener("click",resetChoice);
-        row.append(caption,keep,copy,cancel,detail);
+        overwrite.addEventListener("click",()=>processChoice("overwrite"));
+        cancel.addEventListener("click",async()=>{if(choice==="overwrite"){try{await invoke("cancel_conflict_overwrite");}catch(_){}}resetChoice();});
+        row.append(caption,keep,copy,overwrite,cancel,detail);
         actions.append(row);
       }
     }
