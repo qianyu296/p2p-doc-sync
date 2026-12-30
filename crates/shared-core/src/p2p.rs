@@ -10,6 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// Check the byte count declared in the P2P response, not the potentially
 /// stale archive listing. Incomplete streams must fail so the client can try
 /// its next route instead of opening a truncated file.
+#[cfg(test)]
 pub(crate) async fn copy_download_body<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -19,6 +20,22 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
+    copy_download_body_with_sample(reader, writer, size_bytes, || {}).await
+}
+
+/// Observe the selected transport at bounded read intervals; samples are not
+/// a byte-accounting claim about the underlying multipath QUIC packets.
+pub(crate) async fn copy_download_body_with_sample<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    size_bytes: u64,
+    mut sample: impl FnMut(),
+) -> Result<u64>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    sample();
     let mut remaining = size_bytes;
     let mut buffer = vec![0_u8; 64 * 1024];
     while remaining > 0 {
@@ -37,8 +54,10 @@ where
         }
         writer.write_all(&buffer[..count]).await?;
         remaining -= count as u64;
+        sample();
     }
     writer.flush().await?;
+    sample();
     Ok(size_bytes)
 }
 

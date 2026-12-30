@@ -442,6 +442,63 @@ impl TrustedP2pNode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectedPath {
+    DirectIp,
+    PrivateRelay,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PathObservation {
+    pub first: SelectedPath,
+    pub last: SelectedPath,
+    pub observed_direct: bool,
+    pub observed_relay: bool,
+    pub samples: u32,
+    pub last_rtt_ms: Option<u64>,
+}
+impl PathObservation {
+    fn new() -> Self {
+        Self {
+            first: SelectedPath::Unknown,
+            last: SelectedPath::Unknown,
+            observed_direct: false,
+            observed_relay: false,
+            samples: 0,
+            last_rtt_ms: None,
+        }
+    }
+
+    fn sample(&mut self, conn: &iroh::endpoint::Connection) {
+        let paths = conn.paths();
+        let selected = paths.iter().find(|path| path.is_selected());
+        let (path, rtt) = match selected {
+            Some(path) if path.is_relay() => (SelectedPath::PrivateRelay, Some(path.rtt())),
+            Some(path) if path.is_ip() => (SelectedPath::DirectIp, Some(path.rtt())),
+            _ => (SelectedPath::Unknown, None),
+        };
+        if self.samples == 0 {
+            self.first = path;
+        }
+        self.samples = self.samples.saturating_add(1);
+        self.last = path;
+        self.observed_direct |= path == SelectedPath::DirectIp;
+        self.observed_relay |= path == SelectedPath::PrivateRelay;
+        if let Some(rtt) = rtt {
+            self.last_rtt_ms = Some(rtt.as_millis().min(u64::MAX as u128) as u64);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferReceipt {
+    pub size_bytes: u64,
+    pub elapsed_ms: u64,
+    pub transport: PathObservation,
+}
+
 pub struct TrustedSession {
     conn: iroh::endpoint::Connection,
 }
@@ -493,12 +550,38 @@ impl TrustedSession {
         }
     }
 
+    pub async fn list_with_observation(
+        &self,
+        token: &str,
+    ) -> Result<(Vec<FileEntry>, PathObservation)> {
+        let mut observed = PathObservation::new();
+        observed.sample(&self.conn);
+        let entries = self.list(token).await?;
+        observed.sample(&self.conn);
+        Ok((entries, observed))
+    }
+
     pub async fn download(
         &self,
         token: &str,
         relative_path: &str,
         destination: &Path,
     ) -> Result<u64> {
+        Ok(self
+            .download_with_receipt(token, relative_path, destination)
+            .await?
+            .size_bytes)
+    }
+
+    pub async fn download_with_receipt(
+        &self,
+        token: &str,
+        relative_path: &str,
+        destination: &Path,
+    ) -> Result<TransferReceipt> {
+        let started = Instant::now();
+        let mut transport = PathObservation::new();
+        transport.sample(&self.conn);
         let (mut send, mut recv) = self.conn.open_bi().await?;
         write_frame(
             &mut send,
@@ -522,11 +605,20 @@ impl TrustedSession {
         tokio::fs::create_dir_all(directory).await?;
         let stage = tempfile::NamedTempFile::new_in(directory)?;
         let mut output = tokio::fs::File::from_std(stage.reopen()?);
-        let received = crate::p2p::copy_download_body(&mut recv, &mut output, size).await?;
+        let received =
+            crate::p2p::copy_download_body_with_sample(&mut recv, &mut output, size, || {
+                transport.sample(&self.conn)
+            })
+            .await?;
         output.sync_all().await?;
         drop(output);
         stage.persist(destination).map_err(|e| e.error)?;
-        Ok(received)
+        transport.sample(&self.conn);
+        Ok(TransferReceipt {
+            size_bytes: received,
+            elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            transport,
+        })
     }
 
     async fn exchange(&self, req: Request) -> Result<Response> {
@@ -1272,13 +1364,15 @@ mod tests {
             "fixture.bin"
         );
         let destination = temp.path().join("download.bin");
-        assert_eq!(
-            session
-                .download(&token, "fixture.bin", &destination)
-                .await
-                .unwrap(),
-            fixture.len() as u64
-        );
+        let receipt = session
+            .download_with_receipt(&token, "fixture.bin", &destination)
+            .await
+            .unwrap();
+        assert_eq!(receipt.size_bytes, fixture.len() as u64);
+        assert!(receipt.transport.observed_relay);
+        assert!(!receipt.transport.observed_direct);
+        assert_eq!(receipt.transport.last, SelectedPath::PrivateRelay);
+
         assert_eq!(std::fs::read(destination).unwrap(), fixture);
         assert!(session
             .conn
@@ -1383,13 +1477,15 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].relative_path, "hello.txt");
         let out = directory.path().join("received.txt");
-        assert_eq!(
-            phone_session
-                .download(&token, "hello.txt", &out)
-                .await
-                .unwrap(),
-            15
-        );
+        let receipt = phone_session
+            .download_with_receipt(&token, "hello.txt", &out)
+            .await
+            .unwrap();
+        assert_eq!(receipt.size_bytes, 15);
+        assert!(receipt.transport.observed_direct);
+        assert!(!receipt.transport.observed_relay);
+        assert_eq!(receipt.transport.last, SelectedPath::DirectIp);
+
         assert_eq!(std::fs::read(&out).unwrap(), b"trusted fixture");
         assert!(phone_session
             .download(&token, "../devices.json", &out)
