@@ -11,6 +11,33 @@ use tokio::sync::{mpsc, RwLock};
 use tracing::{info, warn};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(800);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(120);
+
+#[derive(Debug)]
+struct PendingUpload {
+    due: Instant,
+    failures: u32,
+}
+
+impl PendingUpload {
+    fn new(now: Instant) -> Self {
+        Self { due: now + DEBOUNCE_WINDOW, failures: 0 }
+    }
+
+    fn retry(&mut self, now: Instant, minimum_delay: Duration) -> Duration {
+        self.failures = self.failures.saturating_add(1);
+        let exponential = Duration::from_secs(5 * (1_u64 << (self.failures - 1).min(5)));
+        let delay = exponential.max(minimum_delay).min(MAX_RETRY_DELAY);
+        self.due = now + delay;
+        delay
+    }
+}
+
+struct UploadFailure {
+    state: &'static str,
+    message: String,
+    minimum_delay: Duration,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncStatusEvent {
@@ -41,8 +68,11 @@ impl SyncManager {
 
         // Background debounced streaming upload worker
         tauri::async_runtime::spawn(async move {
-            let client = reqwest::Client::new();
-            let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
+            let client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
+            let mut pending: HashMap<PathBuf, PendingUpload> = HashMap::new();
             let mut flush_tick = tokio::time::interval(Duration::from_millis(250));
 
             loop {
@@ -51,7 +81,7 @@ impl SyncManager {
                         match maybe_path {
                             Some(path) => {
                                 if !should_ignore_file(&path) {
-                                    pending.insert(path, Instant::now() + DEBOUNCE_WINDOW);
+                                    pending.insert(path, PendingUpload::new(Instant::now()));
                                 }
                             }
                             None => break,
@@ -64,30 +94,51 @@ impl SyncManager {
                         let now = Instant::now();
                         let ready: Vec<PathBuf> = pending
                             .iter()
-                            .filter(|(_, due)| **due <= now)
+                            .filter(|(_, item)| item.due <= now)
                             .map(|(p, _)| p.clone())
                             .collect();
 
                         for abs_path in ready {
-                            pending.remove(&abs_path);
-                            let rel_path = {
+                            // Honor a pause requested while the previous file was uploading.
+                            if *paused_worker.read().await {
+                                break;
+                            }
+                            let Some(item) = pending.remove(&abs_path) else {
+                                continue;
+                            };
+                            let (canon, rel_path) = {
                                 let guard = sandbox_worker.read().await;
                                 let Some(sb) = guard.as_ref() else {
                                     continue;
                                 };
-                                let Ok(canon) = std::fs::canonicalize(&abs_path) else {
-                                    continue;
+                                let canon = match std::fs::canonicalize(&abs_path) {
+                                    Ok(path) => path,
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                                    Err(e) => {
+                                        let failure = UploadFailure {
+                                            state: "error",
+                                            message: format!("暂时无法读取 {}: {e}", abs_path.display()),
+                                            minimum_delay: Duration::ZERO,
+                                        };
+                                        queue_retry(&app_worker, &mut pending, abs_path, item, failure);
+                                        continue;
+                                    }
                                 };
                                 if !canon.starts_with(sb.root()) || !canon.is_file() {
                                     continue;
-                                };
+                                }
                                 let Ok(rel) = canon.strip_prefix(sb.root()) else {
                                     continue;
                                 };
-                                rel.to_string_lossy().replace('\\', "/")
+                                let relative = rel.to_string_lossy().replace('\\', "/");
+                                (canon, relative)
                             };
                             let cfg = config_worker.read().await.clone();
-                            upload_single_file(&app_worker, &client, &cfg, &abs_path, &rel_path).await;
+                            if let Err(failure) =
+                                upload_single_file(&app_worker, &client, &cfg, &canon, &rel_path).await
+                            {
+                                queue_retry(&app_worker, &mut pending, abs_path, item, failure);
+                            }
                         }
                     }
                 }
@@ -175,16 +226,43 @@ fn should_ignore_file(path: &Path) -> bool {
         || name.starts_with('.')
 }
 
+fn queue_retry(
+    app: &AppHandle,
+    pending: &mut HashMap<PathBuf, PendingUpload>,
+    path: PathBuf,
+    mut item: PendingUpload,
+    failure: UploadFailure,
+) {
+    let delay = item.retry(Instant::now(), failure.minimum_delay);
+    let attempt = item.failures;
+    pending.insert(path, item);
+    let message = format!(
+        "{}；已保留到待同步队列（{} 个文件），{} 秒后重试（第 {} 次失败）",
+        failure.message, pending.len(), delay.as_secs(), attempt
+    );
+    warn!("{message}");
+    let _ = app.emit(
+        "sync-status",
+        SyncStatusEvent {
+            state: failure.state.to_string(),
+            message,
+            quota: None,
+        },
+    );
+}
+
 async fn upload_single_file(
     app: &AppHandle,
     client: &reqwest::Client,
     cfg: &PcConfig,
     abs_path: &Path,
     rel_path: &str,
-) {
-    let Ok(file) = tokio::fs::File::open(abs_path).await else {
-        return;
-    };
+) -> Result<(), UploadFailure> {
+    let file = tokio::fs::File::open(abs_path).await.map_err(|e| UploadFailure {
+        state: "error",
+        message: format!("打开文件失败 ({rel_path}): {e}"),
+        minimum_delay: Duration::ZERO,
+    })?;
     let content_len = file.metadata().await.ok().map(|m| m.len());
 
     let url = format!("{}/api/files/upload", cfg.server_url.trim_end_matches('/'));
@@ -197,67 +275,90 @@ async fn upload_single_file(
         req = req.header("Content-Length", len);
     }
 
-    let resp = req.send().await;
-
-    match resp {
+    match req.send().await {
         Ok(r) if r.status().is_success() => {
-            if let Ok(quota) = r.json::<QuotaStatus>().await {
-                let (state, message) = if quota.is_full {
-                    ("full", "服务器 10GB 空间已满，请先清理部分文件".to_string())
-                } else if quota.warning_reached {
-                    (
-                        "warning",
-                        format!("已同步 {rel_path}（警告：服务器空间使用率已超 90%）"),
-                    )
-                } else {
-                    ("synced", format!("已静默同步: {rel_path}"))
-                };
-                info!("{message}");
-                let _ = app.emit(
-                    "sync-status",
-                    SyncStatusEvent {
-                        state: state.to_string(),
-                        message,
-                        quota: Some(quota),
-                    },
-                );
-            }
-        }
-        Ok(r) if r.status().as_u16() == 507 => {
-            let msg = format!("上传被拒 ({rel_path})：服务器 10GB 空间已满，请先删除旧文件");
-            warn!("{msg}");
+            // A successful upload must not be repeated merely because quota
+            // metadata could not be decoded.
+            let quota = r.json::<QuotaStatus>().await.ok();
+            let (state, message) = match quota.as_ref() {
+                Some(q) if q.is_full => ("full", format!("已同步 {rel_path}，服务器空间已满")),
+                Some(q) if q.warning_reached => (
+                    "warning",
+                    format!("已同步 {rel_path}（警告：服务器空间使用率已超 90%）"),
+                ),
+                _ => ("synced", format!("已静默同步: {rel_path}")),
+            };
+            info!("{message}");
             let _ = app.emit(
                 "sync-status",
                 SyncStatusEvent {
-                    state: "full".to_string(),
-                    message: msg,
-                    quota: None,
+                    state: state.to_string(),
+                    message,
+                    quota,
                 },
             );
+            Ok(())
         }
+        Ok(r) if r.status().as_u16() == 507 => Err(UploadFailure {
+            state: "full",
+            message: format!("上传被拒 ({rel_path})：服务器空间已满，请先清理旧文件"),
+            minimum_delay: MAX_RETRY_DELAY,
+        }),
         Ok(r) => {
-            let msg = format!("同步失败 ({rel_path}): HTTP {}", r.status());
-            warn!("{msg}");
-            let _ = app.emit(
-                "sync-status",
-                SyncStatusEvent {
-                    state: "error".to_string(),
-                    message: msg,
-                    quota: None,
+            let status = r.status();
+            // Rejected requests may need configuration changes; avoid a tight
+            // retry loop while still retaining the file for eventual recovery.
+            let slow_retry = status.is_client_error()
+                && status.as_u16() != 408
+                && status.as_u16() != 429;
+            Err(UploadFailure {
+                state: "error",
+                message: format!("同步失败 ({rel_path}): HTTP {status}"),
+                minimum_delay: if slow_retry {
+                    Duration::from_secs(60)
+                } else {
+                    Duration::ZERO
                 },
-            );
+            })
         }
-        Err(err) => {
-            let msg = format!("连接服务器失败 ({rel_path}): {err}");
-            warn!("{msg}");
-            let _ = app.emit(
-                "sync-status",
-                SyncStatusEvent {
-                    state: "offline".to_string(),
-                    message: msg,
-                    quota: None,
-                },
-            );
+        Err(err) => Err(UploadFailure {
+            state: "offline",
+            message: format!("连接服务器失败 ({rel_path}): {err}"),
+            minimum_delay: Duration::ZERO,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_backoff_increases_and_is_bounded() {
+        let now = Instant::now();
+        let mut item = PendingUpload::new(now);
+        assert_eq!(item.due, now + DEBOUNCE_WINDOW);
+        for seconds in [5, 10, 20, 40, 80, 120, 120, 120] {
+            let delay = item.retry(now, Duration::ZERO);
+            assert_eq!(delay, Duration::from_secs(seconds));
+            assert_eq!(item.due, now + delay);
         }
+    }
+
+    #[test]
+    fn quota_full_uses_slow_retry_and_new_edit_resets_backoff() {
+        let now = Instant::now();
+        let mut item = PendingUpload::new(now);
+        assert_eq!(item.retry(now, MAX_RETRY_DELAY), MAX_RETRY_DELAY);
+        assert_eq!(item.failures, 1);
+
+        let edited = now + Duration::from_secs(1);
+        let mut pending = HashMap::new();
+        let path = PathBuf::from("document.txt");
+        pending.insert(path.clone(), item);
+        pending.insert(path.clone(), PendingUpload::new(edited));
+        let fresh = pending.get(&path).unwrap();
+        assert_eq!(fresh.failures, 0);
+        assert_eq!(fresh.due, edited + DEBOUNCE_WINDOW);
     }
 }
