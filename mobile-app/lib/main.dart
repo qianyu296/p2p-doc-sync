@@ -138,6 +138,32 @@ class _CompletedDownload {
   const _CompletedDownload(this.title, this.receipt);
 }
 
+class TransferRecoveryNotice extends StatelessWidget {
+  final String? title;
+  final String message;
+  final VoidCallback onDismiss;
+  final VoidCallback? onRetry;
+  const TransferRecoveryNotice({
+    super.key, required this.title, required this.message,
+    required this.onDismiss, this.onRetry,
+  });
+  @override
+  Widget build(BuildContext context) {
+    return Card(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      ListTile(
+        leading: Icon(Icons.error_outline, color: Theme.of(context).colorScheme.error),
+        title: Text(title == null ? '传输未完成' : '未完成：$title'),
+        subtitle: Text(message),
+        trailing: IconButton(onPressed: onDismiss, icon: const Icon(Icons.close), tooltip: '关闭提示'),
+      ),
+      if (onRetry != null)
+        Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+          child: OutlinedButton.icon(onPressed: onRetry,
+            icon: const Icon(Icons.refresh), label: const Text('重新查找文件并重试'))),
+    ]));
+  }
+}
+
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   int _tabIndex = 0;
   int _fileSource = 0; // 0: paired computer; 1: archive
@@ -155,6 +181,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String? _rustVersion;
   bool _loadingCloud = false;
   bool _loadingLan = false;
+  int _lanGeneration = 0;
   String? _cloudError;
   String? _lanError;
 
@@ -171,6 +198,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final Set<String> _activeDownloads = {};
   final Map<String,_ActiveDownload> _transferViews={};
   String? _lastTransferError;
+  String? _lastFailedTitle;
+  int? _lastFailedSource;
   final List<_CompletedDownload> _recentTransfers = [];
   bool _autoCleanup = false;
 
@@ -335,6 +364,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _quota = null;
       _loadingCloud = false;
       _cloudError = '配置尚未保存，请保存并连接';
+      if (_lastFailedSource == 1) { _lastTransferError = null; _lastFailedSource = null; _lastFailedTitle = null; }
     });
   }
 
@@ -535,6 +565,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _activeDownloads.add(key);
       _transferViews[key]=_ActiveDownload(title,'正在连接',null);
       _lastTransferError=null;
+      _lastFailedSource=null;_lastFailedTitle=null;
     });
     return true;
   }
@@ -550,10 +581,28 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if(mounted)setState((){});
   }
 
-  void _recordDownloadError(Object error){
-    final message=safeDownloadError(error);
-    if(mounted)setState(()=>_lastTransferError=message);
+  void _recordDownloadError(Object error, FileEntry file, {required int source}) {
+    final message = safeDownloadError(error);
+    if(mounted)setState(() {
+      _lastTransferError = message;
+      _lastFailedTitle = file.fileName;
+      _lastFailedSource = source;
+    });
     _showSnack(message);
+  }
+
+  void _returnToRetryFile() {
+    final source = _lastFailedSource;
+    final title = _lastFailedTitle;
+    if (source == null || title == null) return;
+    setState(() {
+      _tabIndex = 0;
+      _fileSource = source;
+      _searchController.text = title;
+    });
+    // Refresh under the *current* authorization and ask the user to select
+    // the file again. Never retry a stale saved path/token automatically.
+    unawaited(_refreshSelectedFiles());
   }
 
   String _transferBytes(int bytes){
@@ -617,13 +666,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             )),
           ),
         if (_lastTransferError != null)
-          Card(child: ListTile(
-            leading: Icon(Icons.error_outline, color: scheme.error),
-            title: const Text('传输未完成'),
-            subtitle: Text(_lastTransferError!),
-            trailing: IconButton(onPressed: () => setState(() => _lastTransferError = null),
-              icon: const Icon(Icons.close), tooltip: '关闭提示'),
-          )),
+          TransferRecoveryNotice(
+            title: _lastFailedTitle,
+            message: _lastTransferError!,
+            onDismiss: () => setState(() {
+              _lastTransferError = null; _lastFailedSource = null; _lastFailedTitle = null;
+            }),
+            onRetry: _lastFailedSource != null && _lastFailedTitle != null ? _returnToRetryFile : null,
+          ),
         const SizedBox(height: 16),
         _sectionLabel('本次已完成', '${_recentTransfers.length} 项'),
         if (_recentTransfers.isEmpty)
@@ -687,7 +737,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ),
       );
     } catch (e) {
-      _recordDownloadError(e);
+      _recordDownloadError(e, file, source: 1);
     } finally {
       _finishTrackedDownload(key);
       // Successful previews remain in the app cache for external file viewers.
@@ -713,6 +763,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _scanAndPairLan() async {
+    if (_claimingPair) { _showSnack('正在领取授权，请稍候'); return; }
     if (_rustVersion == null) {
       _showSnack('受保护设备身份不可用，不能进行配对');
       return;
@@ -740,6 +791,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       );
       if (!mounted) return;
       setState(() {
+        _tabIndex = 2;
         _pendingPair = LanQrPayload.fromJson({
           ...payload.toJson(),
           'token': '',
@@ -749,8 +801,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _lanError = null;
       });
       _showSnack('请在电脑端核对设备指纹并在两分钟内批准只读访问');
-    } catch (e) {
-      _showSnack('可信配对申请失败: $e');
+    } catch (_) {
+      _showSnack('配对申请未确认，请检查电脑和邀请码后重试。');
     }
   }
 
@@ -788,6 +840,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (!mounted) return;
       final previous = _pairedPc;
       setState(() {
+        _lanGeneration++;
+        _loadingLan = false;
         _pairedPc = LanQrPayload.fromJson({
           ...pending.toJson(),
           'token': token,
@@ -804,8 +858,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _showSnack('可信设备配对成功');
       if (mounted) setState(() { _tabIndex = 0; _fileSource = 0; });
       await _refreshLanFiles();
-    } catch (e) {
-      _showSnack('领取授权失败: $e');
+    } catch (_) {
+      _showSnack('领取授权未确认，请在电脑核对批准状态后重试。');
     } finally {
       if (mounted) setState(() => _claimingPair = false);
     }
@@ -829,7 +883,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       await prefs.remove('paired_pc');
       if (!mounted) return;
       setState(() {
+        _lanGeneration++;
+        _loadingLan = false;
         _pairedPc = null;
+        if (_lastFailedSource == 0) { _lastTransferError = null; _lastFailedTitle = null; _lastFailedSource = null; }
         _pcListPath = null;
         _lanFiles = const [];
         _lanError = null;
@@ -872,6 +929,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _refreshLanFiles() async {
     final pc = _pairedPc;
     if (pc == null || _loadingLan) return;
+    final generation = ++_lanGeneration;
     setState(() {
       _loadingLan = true;
       _lanError = null;
@@ -881,6 +939,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     try {
       final routes = await _currentPcRoutes(pc);
       for (final candidate in routes) {
+        if (!mounted || generation != _lanGeneration || _pairedPc?.token != pc.token) return;
         try {
           final listing = await RustBridge.p2pListFiles(
             nodeId: candidate.nodeId!,
@@ -890,7 +949,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             token: candidate.token,
           );
           listing.files.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
-          if (mounted && _pairedPc?.token == pc.token) {
+          if (mounted && generation == _lanGeneration && _pairedPc?.token == pc.token) {
             setState(() {
               _lanFiles = listing.files;
               _pcListPath = listing.transport.label;
@@ -903,13 +962,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       }
       throw StateError('电脑暂不可达，请检查电脑在线状态、自建中继或局域网连接');
     } catch (_) {
-      if (mounted && _pairedPc?.token == pc.token)
+      if (mounted && generation == _lanGeneration && _pairedPc?.token == pc.token)
         setState(() {
           _lanFiles = const [];
           _lanError = "电脑暂不可达，请检查电脑是否在线、局域网或私有中继后重试。";
         });
     } finally {
-      if (mounted) setState(() => _loadingLan = false);
+      if (mounted && generation == _lanGeneration) setState(() => _loadingLan = false);
     }
   }
 
@@ -950,7 +1009,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ),
       );
     } catch (e) {
-      _recordDownloadError(e);
+      _recordDownloadError(e, file, source: 0);
     } finally {
       _finishTrackedDownload(key);
       if (!previewOpened && destination != null) {
@@ -1097,8 +1156,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (!_archiveLoaded)
         _infoCard(Icons.hourglass_empty, '正在读取配置', '正在初始化本机身份和访问设置。')
       else if (!archive && pc == null)
-        _infoCard(Icons.devices, '尚未配对电脑', '首次请在同一局域网，在电脑生成二维码并确认只读授权。',
-          action: FilledButton.icon(onPressed: () => _openMy(), icon: const Icon(Icons.qr_code_scanner), label: const Text('前往配对')))
+        _infoCard(Icons.devices, _pendingPair == null ? '尚未配对电脑' : '等待电脑批准',
+          _pendingPair == null ? '首次请在同一局域网。在电脑设置共享文件夹并生成配对二维码，再扫码确认只读授权。' :
+            '电脑核对设备指纹并批准后，到「我的」领取独立凭据。',
+          action: FilledButton.icon(
+            onPressed: _pendingPair == null ? _scanAndPairLan : () => _openMy(),
+            icon: const Icon(Icons.qr_code_scanner),
+            label: Text(_pendingPair == null ? '扫码配对电脑' : '查看配对申请')))
       else if (archive && _configuredArchive == null)
         _infoCard(Icons.cloud_off_outlined, '尚未连接存档服务', _cloudError ?? '局域网电脑文件可以独立访问。需要存档时，使用电脑签发的设备凭据。',
           action: OutlinedButton(onPressed: () => _openMy(advanced: true), child: const Text('连接存档服务')))
@@ -1276,6 +1340,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   decoration: const InputDecoration(
                     labelText: '独立设备访问凭据',
                     helperText: '请在电脑端签发独立读取凭据，不可使用管理员凭据',
+                    helperMaxLines: 3,
                     border: OutlineInputBorder(),
                   ),
                 ),
