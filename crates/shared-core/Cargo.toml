@@ -13,3 +13,6 @@ tracing.workspace = true
 anyhow.workspace = true
 iroh.workspace = true
 netdev = "0.31"
+rand = "0.8"
+sha2 = "0.10"
+subtle = "2"
