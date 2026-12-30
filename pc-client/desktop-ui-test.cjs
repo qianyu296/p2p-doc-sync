@@ -35,6 +35,8 @@ const http = require('node:http');
       const fresh = new URLSearchParams(location.search).has("fresh");
       const readOnly = new URLSearchParams(location.search).has("readonly");
       let sharedPath=fresh?null:'D:/fixture/Documents', paired=!fresh, pickerCalls=0;
+      let archiveSaved=!fresh&&!readOnly,cleanupEnabled=false,cleanupFail=false,pendingPairing=null,qrExpirySecs=120;
+      const fixtureToken='synthetic-independent-device-token-not-a-real-secret';
       const quota={limit_bytes:10737418240,used_bytes:12345,warning_reached:false,is_full:false};
       const archivedVersion={id:'history-fixture-id',relative_path:'archive.pdf',size_bytes:42,saved_at:1767081600,reason:'replace'};
       let historyPurged=false,purgeNonce=null,previewSerial=0;
@@ -51,24 +53,29 @@ const http = require('node:http');
             reject(Error('verification failed'));
           };});
         },
-        get_config:()=>({shared_dir:sharedPath,server_url:fresh?'':'https://mock.invalid',has_archive_token:!fresh,config_read_only:readOnly,autostart_enabled:false,relay_url:''}),
+        get_config:()=>({shared_dir:sharedPath,server_url:archiveSaved?'https://mock.invalid':'http://127.0.0.1:8080',has_archive_token:archiveSaved,archive_configured:archiveSaved,config_read_only:readOnly,autostart_enabled:false,relay_url:''}),
+        save_server_settings:()=>{if(readOnly)throw Error('locked');archiveSaved=true;},
         choose_shared_directory:()=>++pickerCalls===1?null:'D:/fixture/NewDocs',
         set_shared_directory:(args)=>{if(readOnly)throw Error('locked');sharedPath=args.path;return sharedPath;},
         list_shared_files:()=>{if(listFailed)throw Error('fixture list failed');return sharedPath?files:[];},
         list_server_files:()=>deleted?[]:[{relative_path:'archive.pdf',size_bytes:42,modified_at:'2026-12-30T10:00:00Z'}],
         fetch_server_quota:()=>{if(serverFailed)throw Error('fixture offline');return quota;},
-        get_server_cleanup_settings:()=>({auto_cleanup_enabled:false}),
+        get_server_cleanup_settings:()=>({auto_cleanup_enabled:cleanupEnabled}),
+        set_server_cleanup_settings:({autoCleanupEnabled,retentionDays})=>{if(cleanupFail)throw Error('fixture cleanup unavailable');if(retentionDays!==3)throw Error('wrong days');cleanupEnabled=autoCleanupEnabled;return {auto_cleanup_enabled:cleanupEnabled};},
         sync_queue_status:()=>({available:true,pending:2,retrying:1,conflicts:showConflict?1:0,deferred:0,completed:5,message:'测试队列',paused,worker_busy:workerBusy,conflict_actions:showConflict?[conflict]:[]}),
         preview_conflict_overwrite:()=>{if(workerBusy)throw Error('worker busy');return {nonce:'fixture-preview',local_size_bytes:128,remote_size_bytes:64};},
         confirm_conflict_overwrite:()=>{if(workerBusy)throw Error('worker busy');showConflict=false;},
         cancel_conflict_overwrite:()=>{},
         toggle_sync_pause:()=>{paused=!paused;},
         retry_sync_pending:()=>{},
-        pending_device_pairing:()=>null,
-        trusted_devices:()=>paired?[{label:'我的手机',node_id:'fixture-public-id'}]:[],
+        pending_device_pairing:()=>pendingPairing,
+        trusted_devices:()=>paired?[{label:'我的手机',node_id:'fixture-public-id',list:true,download:true,upload:false}]:[],
+        pairing_snapshot:()=>({pending:pendingPairing,devices:paired?[{label:'我的手机',node_id:'fixture-public-id',list:true,download:true,upload:false}]:[]}),
+        approve_device_pairing:({requestId})=>{if(pendingPairing?.request_id!==requestId)throw Error('wrong request');pendingPairing.approved=true;},
         get_relay_state:()=>({active_url:fresh?'':'https://private-relay.invalid',saved_url:fresh?'':'https://private-relay.invalid',node_id:'fixture-public-id',online:relayOnline}),
         generate_lan_qr:()=>({svg:'<svg viewBox="0 0 40 40"><rect width="40" height="40" fill="black"/></svg>',payload:{fixture:'not-a-credential'}}),
         list_archive_devices:()=>[],
+        issue_archive_device:()=>({token:fixtureToken,device:{id:'fixture-device'},qr_svg:'<svg viewBox="0 0 40 40"><rect width="40" height="40" fill="black"/></svg>',expires_at:Math.floor(Date.now()/1000)+qrExpirySecs}),
         delete_server_file:()=>{deleted=true;return quota;},
         cancel_history_restore:()=>{purgeNonce=null;},
         list_archive_history:()=>({versions:historyPurged?[]:[archivedVersion],...historyQuota(),next_after:null}),
@@ -83,7 +90,7 @@ const http = require('node:http');
         },
       };
       window.__fixture={calls, emit:(event,payload)=>listeners[event]?.({payload}), emitUpdate, failUpdate:()=>finishUpdate?.(),
-        fail:()=>{serverFailed=true;listFailed=true;relayOnline=false;}, relayConnected:()=>{relayOnline=true;}, approve:()=>{paired=true;}, reviewConflict:(busy)=>{showConflict=true;workerBusy=busy;}};
+        fail:()=>{serverFailed=true;listFailed=true;relayOnline=false;}, relayConnected:()=>{relayOnline=true;}, approve:()=>{paired=true;}, reviewConflict:(busy)=>{showConflict=true;workerBusy=busy;},requestPair:()=>{paired=false;pendingPairing={request_id:'fixture-request',node_id:'fixture-public-id',label:'我的手机',approved:false};},claimPair:()=>{paired=true;pendingPairing=null;},shortQr:()=>{qrExpirySecs=2;},failCleanup:()=>{cleanupFail=true;}};
       window.__TAURI__={core:{invoke:async(cmd,args)=>{calls.push({cmd,args});if(!(cmd in data))throw Error('unexpected fixture command: '+cmd);return data[cmd](args);}},
         event:{listen:async(event,fn)=>{listeners[event]=fn;return ()=>delete listeners[event];}}};
     });
@@ -284,6 +291,78 @@ const http = require('node:http');
     assert.equal(await page.locator('#wizardSave').isEnabled(),false);
     assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='set_shared_directory').length),0);
     assert.deepEqual(errors,[]);
+    // Fresh user: archive sections guide rather than invoking any archive IPC.
+    await page.goto(url+'/?fresh=1');
+    await page.locator('#overviewConnection').filter({hasText:'纯局域网'}).waitFor();
+    const nav=page.getByRole('navigation',{name:'应用导航'});
+    const archiveCalls=()=>page.evaluate(()=>window.__fixture.calls.filter(c=>/^(fetch_server_quota|list_server_files|list_archive_history|sync_queue_status|list_archive_devices|issue_archive_device|get_server_cleanup_settings|set_server_cleanup_settings)$/.test(c.cmd)).length);
+    await nav.getByRole('button',{name:'文件',exact:true}).click();
+    await page.locator('#page-files [data-archive-guide]').first().filter({hasText:'纯局域网'}).waitFor();
+    assert.equal(await page.locator('#refreshServerFilesBtn').isEnabled(),false);
+    await nav.getByRole('button',{name:'传输',exact:true}).click();
+    await page.locator('#page-transfer [data-archive-guide]').filter({hasText:'纯局域网'}).waitFor();
+    assert.equal(await page.locator('#syncNowBtn').isEnabled(),false);
+    await nav.getByRole('button',{name:'设备',exact:true}).click();
+    await page.locator('#page-devices [data-archive-guide]').filter({hasText:'纯局域网'}).waitFor();
+    assert.equal(await page.locator('#issueArchiveBtn').isEnabled(),false);
+    assert.equal(await archiveCalls(),0);
+    await page.evaluate(()=>window.__fixture.requestPair());
+    await page.getByRole('button',{name:'批准浏览和下载',exact:true}).click();
+    await page.locator('#pairStatus').filter({hasText:'等待手机领取授权'}).waitFor();
+    await page.evaluate(()=>window.__fixture.claimPair());
+    await page.locator('#pairStatus').filter({hasText:'手机已领取授权'}).waitFor();
+    assert.match(await page.locator('#trustedDeviceList').textContent(),/可浏览.*可下载.*不可回传/);
+    assert.equal(await archiveCalls(),0);
+    await page.locator('#page-devices [data-open-archive-settings]').click();
+    await page.locator('#serverUrl').waitFor();
+    assert.equal(await page.locator('#cleanupToggle').isEnabled(),false);
+    await page.locator('#serverUrl').fill('https://mock.invalid');
+    await page.locator('#authToken').fill('synthetic-admin-fixture-only');
+    await page.locator('#saveServerBtn').click();
+    await page.locator('#cleanupToggle:enabled').waitFor();
+    // Enabling dangerous cleanup requires consent; cancellation never changes server.
+    page.once('dialog',d=>d.dismiss());await page.locator('#cleanupToggle').click();
+    assert.equal(await page.locator('#cleanupToggle').isChecked(),false);
+    assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd==='set_server_cleanup_settings').length),0);
+    page.once('dialog',d=>d.accept());await page.locator('#cleanupToggle').click();
+    await page.locator('#syncLog').filter({hasText:'已开启服务器自动清理'}).waitFor();
+    assert.equal(await page.locator('#cleanupToggle').isChecked(),true);
+    await page.locator('#cleanupToggle').click();
+    await page.locator('#syncLog').filter({hasText:'已关闭自动清理'}).waitFor();
+    assert.equal(await page.locator('#cleanupToggle').isChecked(),false);
+    await page.evaluate(()=>window.__fixture.failCleanup());
+    page.once('dialog',d=>d.accept());await page.locator('#cleanupToggle').click();
+    await page.locator('#syncLog').filter({hasText:'更新清理策略未确认'}).waitFor();
+    assert.equal(await page.locator('#cleanupToggle').isChecked(),false);
+    assert.equal(await page.locator('#cleanupToggle').isEnabled(),false);
+    // Independent archive QR is only shown on requested toggle, and cleared by
+    // navigation, absolute expiry and explicit action; no test screenshot with a token.
+    await nav.getByRole('button',{name:'设备',exact:true}).click();
+    await page.locator('#archiveDeviceLabel').fill('测试手机');
+    await page.locator('#issueArchiveBtn').click();
+    await page.locator('#archiveIssued').waitFor();
+    assert.equal(await page.locator('#archiveQrBox').isVisible(),false);
+    assert.equal(await page.locator('#archiveIssuedToken').getAttribute('type'),'password');
+    await page.locator('#showArchiveQrBtn').click();
+    await page.locator('#archiveQrBox svg').waitFor();
+    assert.equal(await page.locator('#archiveIssuedToken').getAttribute('type'),'password');
+    await page.locator('#revealArchiveBtn').click();
+    assert.equal(await page.locator('#archiveQrBox svg').count(),0);
+    await page.locator('#showArchiveQrBtn').click();
+    await nav.getByRole('button',{name:'文件',exact:true}).click();
+    assert.equal(await page.locator('#archiveIssuedToken').inputValue(),'');
+    assert.equal(await page.locator('#archiveQrBox svg').count(),0);
+    await nav.getByRole('button',{name:'设备',exact:true}).click();
+    await page.evaluate(()=>window.__fixture.shortQr());
+    await page.locator('#issueArchiveBtn').click();
+    await page.locator('#archiveIssued').waitFor();
+    await page.locator('#showArchiveQrBtn').click();
+    await page.locator('#archiveQrBox svg').waitFor();
+    await page.locator('#archiveIssued').waitFor({state:'hidden',timeout:4000});
+    assert.equal(await page.locator('#archiveIssuedToken').inputValue(),'');
+    assert.equal(await page.locator('#archiveQrBox svg').count(),0);
+    assert.deepEqual(errors,[]);
+    console.log('PASS #32 P0 LAN-only mode and guided save, pairing claim, cleanup confirmation, independent QR display and expiry');
     console.log('PASS actual desktop first use: cancelled picker, preview without mutation, explicit saved path, no archive requirement, genuine paired receipt, finish and config lock');
     console.log('PASS real desktop entry: confirmed overview, navigation, file filtering, cancel/confirm deletion, history, queue, acknowledged bytes, hidden invite/config, themes, failure and 540px layout');
   }finally{await browser.close();server.close();}
