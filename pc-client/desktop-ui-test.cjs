@@ -31,7 +31,13 @@ const http = require('node:http');
       let updateState={phase:'current',current_version:'0.1.1',latest_version:null,downloaded_bytes:0,total_bytes:null,message:'已是当前正式版本'}, finishUpdate;
       function emitUpdate(patch){updateState={...updateState,...patch};listeners['desktop-update-status']?.({payload:updateState});}
 
-      const conflict={relative_path:'fixture-conflict.txt',action_id:'synthetic-review-action',copy_path:'fixture-conflict-copy.txt'};
+      const ux41 = new URLSearchParams(location.search).has("ux41");
+      const longName='研发资料共享与跨设备传输测试'.repeat(5).slice(0,64);
+      const longPath=longName+'.pdf';
+      const pendingNode='0123456789abcdef'.repeat(4);
+      const trustedNode=ux41?'fedcba9876543210'.repeat(4):'fixture-public-id';
+      const conflict={relative_path:ux41?longPath:'fixture-conflict.txt',action_id:'synthetic-review-action',copy_path:ux41?longName+'-copy.pdf':'fixture-conflict-copy.txt'};
+      if(ux41)files.push({relative_path:longPath,size_bytes:256,modified_at:'2026-12-30T11:00:00Z'});
       const fresh = new URLSearchParams(location.search).has("fresh");
       const readOnly = new URLSearchParams(location.search).has("readonly");
       const ux33 = new URLSearchParams(location.search).has("ux33");
@@ -42,10 +48,10 @@ const http = require('node:http');
       let delayList=false;
       let activeRelay=fresh?"":"https://private-relay.invalid",savedRelay=activeRelay,relayRevision=0,restartBlocked=true;
       let sharedPath=fresh?null:'D:/fixture/Documents', paired=!fresh, pickerCalls=0;
-      let archiveSaved=!fresh&&!readOnly,cleanupEnabled=false,cleanupFail=false,pendingPairing=null,qrExpirySecs=120,deviceLabel='我的手机',includeArchiveFolder=false,downloadOutcome='cancel';
+      let archiveSaved=!fresh&&!readOnly,cleanupEnabled=false,cleanupFail=false,pendingPairing=null,qrExpirySecs=120,deviceLabel=ux41?longName:'我的手机',includeArchiveFolder=false,downloadOutcome='cancel';
       const fixtureToken='synthetic-independent-device-token-not-a-real-secret';
       const quota={limit_bytes:10737418240,used_bytes:12345,warning_reached:false,is_full:false};
-      const archivedVersion={id:'history-fixture-id',relative_path:'archive.pdf',size_bytes:42,saved_at:1767081600,reason:'replace'};
+      const archivedVersion={id:'history-fixture-id',relative_path:ux41?longPath:'archive.pdf',size_bytes:42,saved_at:1767081600,reason:'replace'};
       let historyPurged=false,purgeNonce=null,previewSerial=0;
       const historyQuota=()=>({total_records:historyPurged?0:1,history_used_bytes:historyPurged?0:42,history_limit_bytes:10737418240});
       const data={
@@ -65,7 +71,7 @@ const http = require('node:http');
         choose_shared_directory:()=>++pickerCalls===1?null:'D:/fixture/NewDocs',
         set_shared_directory:(args)=>{if(readOnly)throw Error('locked');sharedPath=args.path;return sharedPath;},
         list_shared_files:async()=>{if(delayList)await new Promise(resolve=>setTimeout(resolve,400));if(listFailed)throw Error('fixture list failed');return sharedPath?files:[];},
-        list_server_files:()=>deleted?[]:[{relative_path:'archive.pdf',size_bytes:42,modified_at:'2026-12-30T10:00:00Z'},...(includeArchiveFolder?[{relative_path:'项目/嵌套报告.pdf',size_bytes:56,modified_at:'2026-12-30T10:00:00Z'}]:[])],
+        list_server_files:()=>deleted?[]:[{relative_path:ux41?longPath:'archive.pdf',size_bytes:42,modified_at:'2026-12-30T10:00:00Z'},...(includeArchiveFolder?[{relative_path:'项目/嵌套报告.pdf',size_bytes:56,modified_at:'2026-12-30T10:00:00Z'}]:[])],
         locate_shared_file:()=>{},
         download_archive_to_local:({path})=>{if(downloadOutcome==='failure')throw Error('文件 SHA-256 完整性校验失败，未保存文件');return downloadOutcome==='cancel'?null:{path:'D:/fixture/Downloads/'+path,bytes:42};},
         fetch_server_quota:()=>{if(serverFailed)throw Error('fixture offline');return quota;},
@@ -78,15 +84,16 @@ const http = require('node:http');
         toggle_sync_pause:()=>{paused=!paused;},
         retry_sync_pending:()=>{},
         pending_device_pairing:()=>pendingPairing,
-        trusted_devices:()=>paired?[{label:deviceLabel,node_id:'fixture-public-id',list:true,download:true,upload:false,last_access_seconds_ago:12,active_download_requests:1}]:[],
-        pairing_snapshot:()=>({pending:pendingPairing,devices:paired?[{label:deviceLabel,node_id:'fixture-public-id',list:true,download:true,upload:false,last_access_seconds_ago:12,active_download_requests:1}]:[]}),
+        trusted_devices:()=>paired?[{label:deviceLabel,node_id:trustedNode,list:true,download:true,upload:false,last_access_seconds_ago:12,active_download_requests:1}]:[],
+        pairing_snapshot:()=>({pending:pendingPairing,devices:paired?[{label:deviceLabel,node_id:trustedNode,list:true,download:true,upload:false,last_access_seconds_ago:12,active_download_requests:1}]:[]}),
         approve_device_pairing:({requestId})=>{if(pendingPairing?.request_id!==requestId)throw Error('wrong request');pendingPairing.approved=true;},
-        rename_trusted_device:({nodeId,label})=>{if(nodeId!=='fixture-public-id')throw Error('wrong node');deviceLabel=label;},
+        deny_device_pairing:({requestId})=>{if(pendingPairing?.request_id!==requestId)throw Error('wrong request');pendingPairing=null;},
+        rename_trusted_device:({nodeId,label})=>{if(nodeId!==trustedNode)throw Error('wrong node');deviceLabel=label;},
         get_relay_state:()=>({active_url:activeRelay,saved_url:savedRelay,node_id:'fixture-public-id',online:relayOnline,restart_revision:!readOnly&&relayRevision>0&&savedRelay!==activeRelay?relayRevision:null}),
         save_relay_settings:({relayUrl})=>{if(readOnly||relayUrl.startsWith('http:'))throw Error('invalid private relay');if(relayUrl!==savedRelay){savedRelay=relayUrl;relayRevision++;}return savedRelay;},
         restart_client:({revision,confirmed})=>{if(!confirmed||revision!==relayRevision||savedRelay===activeRelay)throw Error('stale restart');if(restartBlocked)throw Error('还有后台任务正在处理，请稍后重试；未重启');},
         generate_lan_qr:()=>({svg:'<svg viewBox="0 0 40 40"><rect width="40" height="40" fill="black"/></svg>',payload:{fixture:'not-a-credential'}}),
-        list_archive_devices:()=>[],
+        list_archive_devices:()=>ux41?[{id:'fixture-archive-long',label:longName,permissions:{read:true,upload:true,delete:false,history_read:true,history_restore:false}}]:[],
         issue_archive_device:()=>({token:fixtureToken,device:{id:'fixture-device'},qr_svg:'<svg viewBox="0 0 40 40"><rect width="40" height="40" fill="black"/></svg>',expires_at:Math.floor(Date.now()/1000)+qrExpirySecs}),
         delete_server_file:()=>{deleted=true;return quota;},
         cancel_history_restore:()=>{purgeNonce=null;},
@@ -101,7 +108,7 @@ const http = require('node:http');
           purgeNonce=null;historyPurged=true;return historyQuota();
         },
       };
-      window.__fixture={calls, allowRestart:()=>{restartBlocked=false;}, delayList:()=>{delayList=true;}, emit:(event,payload)=>listeners[event]?.({payload}), emitUpdate, failUpdate:()=>finishUpdate?.(),
+      window.__fixture={calls, longName, pendingNode, requestLongPair:(id)=>{paired=true;pendingPairing={request_id:id,node_id:pendingNode,label:longName,approved:false};}, allowRestart:()=>{restartBlocked=false;}, delayList:()=>{delayList=true;}, emit:(event,payload)=>listeners[event]?.({payload}), emitUpdate, failUpdate:()=>finishUpdate?.(),
         fail:()=>{serverFailed=true;listFailed=true;relayOnline=false;}, relayConnected:()=>{relayOnline=true;}, approve:()=>{paired=true;}, reviewConflict:(busy)=>{showConflict=true;workerBusy=busy;},requestPair:()=>{paired=false;pendingPairing={request_id:'fixture-request',node_id:'fixture-public-id',label:'我的手机',approved:false};},claimPair:()=>{paired=true;pendingPairing=null;},shortQr:()=>{qrExpirySecs=2;},failCleanup:()=>{cleanupFail=true;},archiveFolders:(shown)=>{includeArchiveFolder=shown;},downloadOutcome:(value)=>{downloadOutcome=value;}};
       window.__TAURI__={core:{invoke:async(cmd,args)=>{calls.push({cmd,args});if(!(cmd in data))throw Error('unexpected fixture command: '+cmd);return data[cmd](args);}},
         event:{listen:async(event,fn)=>{listeners[event]=fn;return ()=>delete listeners[event];}}};
@@ -558,6 +565,113 @@ const http = require('node:http');
     await page.locator('#toastStack').filter({hasText:'无法打开共享目录'}).waitFor();
     assert.deepEqual(errors,[]);
     console.log('PASS #32 P2 disabled future permission, changed relay revision, cancellation, busy retry, revert and stale edits, explicit confirmed restart, tray allowlist');
+    // #41: use the real entry and synthetic long names on every page.
+    await page.setViewportSize({width:1440,height:900});
+    await page.goto(url+'/?ux41=1');
+    if(face){await page.addStyleTag({content:face+' body{font-family:"Segoe UI","DocSync Prototype CJK",sans-serif}'});await page.evaluate(()=>document.fonts.ready);}
+    await page.locator('#overviewConnection').filter({hasText:'存档服务已验证'}).waitFor();
+    await page.evaluate(()=>{window.__fixture.requestLongPair('fixture-deny');window.__fixture.reviewConflict(false);});
+    const nav41=page.getByRole('navigation',{name:'应用导航'});
+    const navigate41=async(name)=>nav41.getByRole('button',{name,exact:true}).click();
+    await navigate41('设备');
+    await page.locator('#pairingFingerprint').waitFor();
+    await page.locator('#refreshArchiveBtn').click();
+    await page.locator('#archiveDeviceList .device-name').waitFor();
+    await page.locator('#trustedDeviceList details summary').click();
+    const longFixture=await page.evaluate(()=>({name:window.__fixture.longName,node:window.__fixture.pendingNode}));
+    assert.equal(await page.locator('#pairingFingerprint').textContent(),longFixture.node);
+    const approve41=page.locator('.pairing-actions button.primary');
+    const deny41=page.locator('.pairing-actions button.danger');
+    assert.equal(await approve41.textContent(),'批准浏览和下载');
+    assert.equal(await deny41.textContent(),'拒绝');
+    assert.notEqual(await approve41.evaluate(e=>getComputedStyle(e).backgroundColor),await deny41.evaluate(e=>getComputedStyle(e).backgroundColor));
+    await navigate41('文件');
+    await page.locator('#historyRefresh').click();
+    await page.locator('#historyBody .warning-action').click();
+    await page.locator('#historyPreview').waitFor();
+    await navigate41('传输');
+    await page.locator('.conflict-entry .warning-action').click();
+    await page.locator('.conflict-entry .danger').waitFor();
+    await navigate41('设置');
+    await page.locator('details.advanced>summary').click();
+    await page.locator('#relayUrl').fill('https://new-private.invalid');
+    await page.locator('#saveRelayBtn').click();
+    await page.locator('#restartRelayBtn.warning-action').waitFor();
+    const geometry=async(label)=>{
+      const failures=await page.evaluate(()=>{
+        const errors=[];
+        const visible=e=>e.getClientRects().length>0&&getComputedStyle(e).visibility!=='hidden';
+        if(document.documentElement.scrollWidth>innerWidth+1) errors.push('horizontal overflow '+document.documentElement.scrollWidth+' / '+innerWidth);
+        for(const group of document.querySelectorAll('.action-group,.row,.file-actions')){
+          if(!visible(group))continue;
+          const box=group.getBoundingClientRect();
+          const buttons=[...group.children].filter(b=>b.tagName==='BUTTON'&&visible(b));
+          for(const b of buttons){
+            const r=b.getBoundingClientRect();
+            if(r.left<box.left-1||r.right>box.right+1||r.top<box.top-1||r.bottom>box.bottom+1)errors.push('outside group: '+b.textContent);
+            if(r.height<38)errors.push('tiny action: '+b.textContent);
+            for(const other of buttons.slice(buttons.indexOf(b)+1)){
+              const o=other.getBoundingClientRect();
+              const xGap=Math.max(o.left-r.right,r.left-o.right),yGap=Math.max(o.top-r.bottom,r.top-o.bottom);
+              if(Math.max(xGap,yGap)<9)errors.push('action collision: '+b.textContent+' / '+other.textContent+' '+xGap+' '+yGap);
+            }
+          }
+        }
+        for(const e of document.querySelectorAll('.device-name,.identity-block,.conflict-path')){
+          if(visible(e)&&e.scrollWidth>e.clientWidth+1)errors.push('long-content clipping: '+e.className);
+        }
+        return errors;
+      });
+      assert.deepEqual(failures,[],label);
+    };
+    for(const theme of ['light','dark']){
+      await page.locator('#themeMode').selectOption(theme);
+      for(const width of [400,680,1080,1440]){
+        await page.setViewportSize({width,height:900});
+        for(const large of [false,true]){
+          const size=large?await page.addStyleTag({content:'body{font-size:21px} button,input,select,summary{font-size:20px!important} .status,.muted,.file-toolbar,td,th,.identity-block{font-size:18px!important}'}):null;
+          for(const name of ['概览','文件','传输','设备','设置']){
+            await navigate41(name);
+            if(name==='文件'){
+              await page.locator('#fileListBody tr[data-file-row]').filter({hasText:longFixture.name}).waitFor();
+              await page.locator('#serverFileListBody tr[data-file-row]').filter({hasText:longFixture.name}).waitFor();
+              await page.locator('#historyPurge.danger').waitFor();
+            }else if(name==='传输'){
+              await page.locator('.conflict-entry .danger').waitFor();
+            }else if(name==='设备'){
+              await page.locator('#pairingFingerprint').waitFor();
+              assert.equal(await page.locator('#pairingFingerprint').textContent(),longFixture.node);
+              await page.locator('#archiveDeviceList .device-name').waitFor();
+            }else if(name==='设置'){
+              await page.locator('#restartRelayBtn.warning-action').waitFor();
+            }
+            await geometry([theme,width,large?'large':'normal',name].join('/'));
+          }
+          if(size)await size.evaluate(e=>e.remove());
+        }
+      }
+    }
+    await navigate41('设备');
+    assert.equal(await page.locator('#pairingFingerprint').textContent(),longFixture.node);
+    assert.equal(await page.locator('.pairing-request .device-name').textContent(),longFixture.name);
+    await approve41.focus();
+    await page.keyboard.press('Tab');
+    assert.equal(await deny41.evaluate(e=>e===document.activeElement),true);
+    await page.waitForTimeout(2300);
+    assert.equal(await deny41.evaluate(e=>e===document.activeElement),true);
+    await page.keyboard.press('Enter');
+    await page.locator('.pairing-request').waitFor({state:'hidden'});
+    await page.evaluate(()=>window.__fixture.requestLongPair('fixture-approve'));
+    await approve41.waitFor();
+    await approve41.focus();
+    await page.keyboard.press('Enter');
+    await page.locator('#pairStatus').filter({hasText:'等待手机领取授权'}).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.calls.filter(c=>['approve_device_pairing','deny_device_pairing'].includes(c.cmd))),[
+      {cmd:'deny_device_pairing',args:{requestId:'fixture-deny'}},
+      {cmd:'approve_device_pairing',args:{requestId:'fixture-approve'}},
+    ]);
+    assert.deepEqual(errors,[]);
+    console.log('PASS #41 action spacing and hierarchy, 80 page layouts (4 widths × 2 themes × 2 text sizes × 5 pages), exact full synthetic fingerprint, keyboard deny/approve and polling focus');
     console.log('PASS #32 P0 LAN-only mode and guided save, pairing claim, cleanup confirmation, independent QR display and expiry');
     console.log('PASS actual desktop first use: cancelled picker, preview without mutation, explicit saved path, no archive requirement, genuine paired receipt, finish and config lock');
     console.log('PASS real desktop entry: confirmed overview, navigation, file filtering, cancel/confirm deletion, history, queue, acknowledged bytes, hidden invite/config, themes, failure and 540px layout');
