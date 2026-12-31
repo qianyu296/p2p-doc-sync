@@ -7,16 +7,16 @@
 <symbol id="i-logo" viewBox="0 0 24 24"><path d="M4 8V4h4m8 0h4v4m0 8v4h-4m-8 0H4v-4M8 12h8m-5-3-3 3 3 3m2-6 3 3-3 3"/></symbol>
 <symbol id="i-document" viewBox="0 0 24 24"><path d='M5 3h9l5 5v13H5zM14 3v6h5M8 13h8m-8 4h6'/></symbol><symbol id="i-sheet" viewBox="0 0 24 24"><path d='M5 3h9l5 5v13H5zM14 3v6h5M8 12h8v6H8zM12 12v6M8 15h8'/></symbol><symbol id="i-image" viewBox="0 0 24 24"><rect x='3' y='4' width='18' height='16' rx='2'/><circle cx='8' cy='9' r='1.5'/><path d='m4 17 5-5 4 4 3-3 4 4'/></symbol><symbol id="i-media" viewBox="0 0 24 24"><rect x='3' y='5' width='18' height='14' rx='2'/><path d='m10 9 5 3-5 3z'/></symbol><symbol id="i-code" viewBox="0 0 24 24"><path d='M5 3h9l5 5v13H5zM14 3v6h5M10 12l-2 2 2 2m4-4 2 2-2 2'/></symbol><symbol id="i-zip" viewBox="0 0 24 24"><path d='M5 3h14v18H5zM12 3v11m-2-9h2m0 3h2m-4 3h2M10 14h4v4h-4z'/></symbol><symbol id="i-other" viewBox="0 0 24 24"><path d='M5 3h9l5 5v13H5zM14 3v6h5'/></symbol></defs></svg><div class="app-shell"><aside class="rail"><div class="brand"><span class="logo"><svg><use href="#i-logo"/></svg></span><b>Doc Sync</b></div><div class="workspace-label">个人工作区</div><nav aria-label="应用导航"><button type="button" class="nav" data-page-target="overview" aria-label="概览" aria-current="page"><svg aria-hidden="true"><use href="#i-home"/></svg><span>概览</span></button><button type="button" class="nav" data-page-target="files" aria-label="文件"><svg aria-hidden="true"><use href="#i-folder"/></svg><span>文件</span></button><button type="button" class="nav" data-page-target="transfer" aria-label="传输"><svg aria-hidden="true"><use href="#i-transfer"/></svg><span>传输</span></button><button type="button" class="nav" data-page-target="devices" aria-label="设备"><svg aria-hidden="true"><use href="#i-devices"/></svg><span>设备</span></button><button type="button" class="nav" data-page-target="settings" aria-label="设置"><svg aria-hidden="true"><use href="#i-settings"/></svg><span>设置</span><span id="settingsUpdateDot" class="update-dot" hidden aria-hidden="true"></span><span id="settingsUpdateDescription" class="sr-only"></span></button></nav><div class="rail-footer"><span id="railState" class="status">工作区未读取</span><label class="sr-only" for="themeMode">外观</label><select id="themeMode" aria-label="外观"><option value="system">跟随系统</option><option value="light">浅色外观</option><option value="dark">深色外观</option></select></div></aside><main class="workspace"><div class="alerts"><div class="status-strip" aria-label="工作区状态"><span class="capsule" id="connectionCapsule" role="status">连接：未确认</span><span class="capsule" id="syncCapsule" role="status">同步：未确认</span></div><div id="toastStack" class="toast-stack" aria-label="操作通知" aria-live="polite" aria-relevant="additions"></div><p id="configReadOnlyNotice" class="status danger-text" hidden></p><p id="syncLog" class="status event-status">等待同步</p></div><section class="page" id="page-overview" aria-labelledby="title-overview">
   <div class="page-title"><div><h1 id="title-overview">概览</h1><p class="muted">共享文件、可信设备和同步状态</p></div><button class="secondary" id="overviewRefresh">刷新</button></div>
-  <div class="card work-status"><div class="work-copy"><span class="work-icon" aria-hidden="true"><svg><use href="#i-devices"/></svg></span><div><h3 id="overviewTitle">正在读取工作区</h3><p id="overviewConnection" class="status" aria-live="polite">正在检查共享配置及存档状态</p></div></div><div class="row"><button data-page-target="files">打开文件</button><button data-page-target="devices" class="secondary">配对设备</button></div></div>
+  <div class="card work-status"><div class="work-copy"><span class="work-icon" aria-hidden="true"><svg><use href="#i-devices"/></svg></span><div><h3 id="overviewTitle">正在读取工作区</h3><p id="overviewConnection" class="status" aria-live="polite">正在检查共享配置及存档状态</p></div></div><div class="action-group" role="group" aria-label="工作区操作"><button class="primary" data-page-target="files">打开文件</button><button data-page-target="devices" class="secondary">配对设备</button></div></div>
   <section id="onboarding" class="card onboarding" aria-labelledby="onboardingTitle" hidden>
     <div class="section-head onboarding-head"><div><h2 id="onboardingTitle">开始使用</h2><p class="status">在同一个局域网即可配对；不需要先配置服务器或中继。</p></div><button id="onboardingFinish" class="secondary" hidden>稍后配对</button></div>
     <ol class="onboarding-steps" aria-label="首次使用进度"><li id="stepFolder">1. 选择共享位置</li><li id="stepPair">2. 扫码配对</li><li id="stepDone">3. 完成</li></ol>
     <div id="wizardFolder">
       <p>只选择希望其他授权设备读取的文件夹。选择之后，还需要确认保存。</p>
-      <div class="row"><button id="wizardBrowse">选择文件夹</button><button data-page-target="settings" class="secondary">手动输入路径</button></div>
-      <div id="wizardDraft" class="path-draft" hidden><p class="status">将共享以下位置</p><strong id="wizardPath"></strong><div class="row"><button id="wizardSave">确认共享此文件夹</button><button id="wizardCancel" class="secondary">取消</button></div></div>
+      <div class="action-group"><button id="wizardBrowse" class="primary">选择文件夹</button><button data-page-target="settings" class="secondary">手动输入路径</button></div>
+      <div id="wizardDraft" class="path-draft" hidden><p class="status">将共享以下位置</p><strong id="wizardPath"></strong><div class="action-group"><button id="wizardSave" class="primary">确认共享此文件夹</button><button id="wizardCancel" class="secondary">取消</button></div></div>
     </div>
-    <div id="wizardPair" hidden><p>打开手机 Doc Sync，在「我的」选择扫码。电脑核对并批准后，手机才可访问。</p><div class="row"><button id="wizardPairBtn">生成配对二维码</button></div></div>
+    <div id="wizardPair" hidden><p>打开手机 Doc Sync，在「我的」选择扫码。电脑核对并批准后，手机才可访问。</p><div class="action-group"><button id="wizardPairBtn" class="primary">生成配对二维码</button></div></div>
     <div id="wizardDone" hidden><p>共享位置已保存，至少一台可信设备已配对。现在可以使用手机读取共享文件；配对不代表设备当前在线。</p></div>
     <p id="wizardMessage" class="status" role="status" aria-live="polite"></p>
   </section>
@@ -28,7 +28,7 @@
   <div class="section-head"><h2>共享位置</h2><button class="ghost" data-page-target="settings">管理</button></div>
   <div class="card location"><svg><use href="#i-folder"/></svg><div><strong>本地文档</strong><p id="overviewPath" class="status">尚未读取配置</p></div></div>
   <div class="section-head"><h2>最近修改的共享文件</h2><button class="ghost" data-page-target="files">全部文件</button></div>
-  <div class="card table-card"><table><thead><tr><th>文件路径</th><th>最近修改</th><th>大小</th></tr></thead><tbody id="overviewRecent"><tr><td colspan="3" class="status">正在读取共享文件</td></tr></tbody></table></div>
+  <div class="card table-card"><table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader">文件路径</th><th role="columnheader">最近修改</th><th role="columnheader">大小</th></tr></thead><tbody role="rowgroup" id="overviewRecent"><tr role="row"><td role="cell" colspan="3" class="status">正在读取共享文件</td></tr></tbody></table></div>
 </section><section class="page" id="page-files" aria-labelledby="title-files" hidden><div class="page-title"><div><h1 id="title-files">文件</h1><p class="muted">浏览本地共享文件与服务器存档，查看历史版本。</p><p class="shortcut-hint">Ctrl+F 搜索 · F5 刷新 · Esc 关闭详情</p></div></div>
   <div class="card">
     <h3>本地共享文件</h3>
@@ -38,17 +38,17 @@
       <span id="fileCount" class="status"></span>
     </div>
     <div class="file-toolbar"><label>排序 <select id="localFileSort" aria-label="本地文件排序"><option value="modified-desc">修改时间 · 新到旧</option><option value="modified-asc">修改时间 · 旧到新</option><option value="name-asc">名称 · A–Z</option><option value="name-desc">名称 · Z–A</option><option value="size-desc">大小 · 大到小</option><option value="size-asc">大小 · 小到大</option></select></label><label>类型 <select id="localFileType" aria-label="本地文件类型"><option value="all">全部</option><option value="document">文档（含表格、演示）</option><option value="image">图片</option><option value="zip">压缩包</option><option value="media">音视频</option><option value="code">Markdown / 代码</option><option value="other">其他</option></select></label></div><nav id="localBreadcrumb" class="folder-breadcrumb" aria-label="本地文件夹位置"></nav>
-    <table>
-      <thead>
-        <tr>
-          <th>文件名称 / 路径</th>
-          <th>大小</th>
-          <th>最后修改时间</th>
-          <th>操作</th>
+    <table role="table">
+      <thead role="rowgroup">
+        <tr role="row">
+          <th role="columnheader">文件名称 / 路径</th>
+          <th role="columnheader">大小</th>
+          <th role="columnheader">最后修改时间</th>
+          <th role="columnheader">操作</th>
         </tr>
       </thead>
-      <tbody id="fileListBody" aria-live="polite">
-        <tr><td colspan="4" class="status">暂无文件或未配置共享目录</td></tr>
+      <tbody role="rowgroup" id="fileListBody" aria-live="polite">
+        <tr role="row"><td role="cell" colspan="4" class="status">暂无文件或未配置共享目录</td></tr>
       </tbody>
     </table>
   </div>
@@ -62,17 +62,17 @@
     </div>
     <div class="file-toolbar"><label>排序 <select id="archiveFileSort" aria-label="服务器存档排序"><option value="modified-desc">修改时间 · 新到旧</option><option value="modified-asc">修改时间 · 旧到新</option><option value="name-asc">名称 · A–Z</option><option value="name-desc">名称 · Z–A</option><option value="size-desc">大小 · 大到小</option><option value="size-asc">大小 · 小到大</option></select></label><label>类型 <select id="archiveFileType" aria-label="服务器存档类型"><option value="all">全部</option><option value="document">文档（含表格、演示）</option><option value="image">图片</option><option value="zip">压缩包</option><option value="media">音视频</option><option value="code">Markdown / 代码</option><option value="other">其他</option></select></label></div><nav id="archiveBreadcrumb" class="folder-breadcrumb" aria-label="服务器存档文件夹位置"></nav>
     <p id="archiveDownloadStatus" class="status" role="status" aria-live="polite">下载到用户选择的本地文件夹，完整性校验通过后保存，不覆盖已有文件。</p>
-    <table>
-      <thead>
-        <tr>
-          <th>文件名称 / 路径</th>
-          <th>大小</th>
-          <th>最后修改时间</th>
-          <th>操作</th>
+    <table role="table">
+      <thead role="rowgroup">
+        <tr role="row">
+          <th role="columnheader">文件名称 / 路径</th>
+          <th role="columnheader">大小</th>
+          <th role="columnheader">最后修改时间</th>
+          <th role="columnheader">操作</th>
         </tr>
       </thead>
-      <tbody id="serverFileListBody" aria-live="polite">
-        <tr><td colspan="4" class="status">点击“刷新服务器存档”查看</td></tr>
+      <tbody role="rowgroup" id="serverFileListBody" aria-live="polite">
+        <tr role="row"><td role="cell" colspan="4" class="status">点击“刷新服务器存档”查看</td></tr>
       </tbody>
     </table>
   </fieldset></div>
@@ -88,10 +88,10 @@
     <p id="historyStatus" class="status" aria-live="polite">按需查看已保存的旧版本和回收站记录</p>
     <div id="historyPreview" class="card" role="region" aria-label="历史操作预览" tabindex="-1" hidden>
       <p id="historyPreviewText" class="status warn"></p>
-      <div class="row"><button id="historyRestore">确认恢复此版本</button><button id="historyPurge" class="danger" hidden>确认永久删除此历史版本</button><button id="historyCancel" class="secondary">取消</button></div>
+      <div class="action-group" role="group" aria-label="历史版本确认操作"><button id="historyRestore" class="primary">确认恢复此版本</button><button id="historyPurge" class="danger" hidden>确认永久删除此历史版本</button><button id="historyCancel" class="secondary">取消</button></div>
     </div>
-    <table><thead><tr><th>文件</th><th>容量</th><th>保存时间</th><th>原因</th><th>操作</th></tr></thead>
-      <tbody id="historyBody"><tr><td colspan="5" class="status">尚未查询</td></tr></tbody>
+    <table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader">文件</th><th role="columnheader">容量</th><th role="columnheader">保存时间</th><th role="columnheader">原因</th><th role="columnheader">操作</th></tr></thead>
+      <tbody role="rowgroup" id="historyBody"><tr role="row"><td role="cell" colspan="5" class="status">尚未查询</td></tr></tbody>
     </table>
   </fieldset></div></section><section class="page" id="page-transfer" aria-labelledby="title-transfer" hidden><div class="page-title"><div><h1 id="title-transfer">传输</h1><p class="muted">实际确认字节、同步队列与冲突恢复。</p></div></div>
   <div class="card">
@@ -103,10 +103,9 @@
       <p id="transferProgressText" class="status"></p>
     </div>
     <div id="conflictActions" aria-live="polite"></div>
-    <div class="row" style="margin-top: 10px;">
-      <span id="syncQueueStatus" class="status">同步任务正在加载</span>
-      <button id="pauseSyncBtn" class="secondary">暂停同步</button>
-      <button id="retryPendingBtn" class="secondary">重试待处理任务</button>
+    <div class="queue-summary">
+      <p id="syncQueueStatus" class="status">同步任务正在加载</p>
+      <div class="action-group" role="group" aria-label="同步任务操作"><button id="pauseSyncBtn" class="secondary">暂停同步</button><button id="retryPendingBtn" class="secondary">重试待处理任务</button></div>
     </div>
   </fieldset></div></section><section class="page" id="page-devices" aria-labelledby="title-devices" hidden><div class="page-title"><div><h1 id="title-devices">设备</h1><p class="muted">配对可信设备，管理独立存档权限。</p></div></div>
   <div class="card">
@@ -115,8 +114,8 @@
     <button id="genQrBtn">配对新设备</button>
     <div id="qrBox" style="margin-top: 12px;"></div>
     <details id="qrDetails" hidden><summary>手动配对（私密邀请，仅交给目标设备）</summary><pre id="qrPayload"></pre></details>
-    <p id="pairStatus" class="status">等待设备配对</p>
-    <div id="pendingPair"></div>
+    <p id="pairStatus" class="status" role="status">等待设备配对</p>
+    <div id="pendingPair" class="pending-pair"></div>
     <h4>已授权设备（可浏览、下载，不可回传）</h4><p class="status">现有局域网授权为只读。设备权限中的手机回传为未来功能预留，当前不可启用。</p>
     <div id="trustedDeviceList" class="status">尚无已配对设备</div>
   </div>
@@ -124,29 +123,28 @@
     <h3>存档设备授权</h3>
     <div class="archive-guide" data-archive-guide><p class="status" role="status" data-archive-mode>正在读取存档配置…</p><button class="secondary" type="button" data-open-archive-settings>配置可选存档服务</button></div><fieldset id="archiveDeviceControls" class="archive-controls" data-archive-controls disabled hidden>
     <p class="status">可选的离线存档授权，与上方 P2P 配对独立。为每台手机签发独立凭据，默认允许浏览和下载；管理员 Token 永不发给手机。历史包含已删除文件，须单独授权；恢复历史还需要上传权限。撤销单台设备不会影响其他设备。</p>
-    <div class="row" style="margin-top: 10px;">
-      <input id="archiveDeviceLabel" aria-label="设备名称" type="text" maxlength="64" placeholder="设备名称，例如 我的手机" />
-      <label><input type="checkbox" id="archiveRead" checked /> 浏览及下载</label>
-      <label><input type="checkbox" id="archiveUpload" /> 上传</label>
-      <label><input type="checkbox" id="archiveDelete" /> 删除</label>
-      <label><input type="checkbox" id="archiveHistoryRead" /> 查看历史</label>
-      <label><input type="checkbox" id="archiveHistoryRestore" /> 恢复历史</label>
-      <button id="issueArchiveBtn">签发独立凭据</button>
-      <button id="refreshArchiveBtn" class="secondary">刷新授权</button>
+    <div class="device-authorization-form">
+      <label class="form-field"><span>设备名称</span><input id="archiveDeviceLabel" aria-label="设备名称" type="text" maxlength="64" placeholder="例如 我的手机" /></label>
+      <fieldset class="permission-options"><legend>存档授权权限</legend>
+        <label class="permission-option"><input type="checkbox" id="archiveRead" checked /> 浏览及下载</label>
+        <label class="permission-option"><input type="checkbox" id="archiveUpload" /> 上传</label>
+        <label class="permission-option risk-option"><input type="checkbox" id="archiveDelete" /> 删除</label>
+        <label class="permission-option"><input type="checkbox" id="archiveHistoryRead" /> 查看历史</label>
+        <label class="permission-option risk-option"><input type="checkbox" id="archiveHistoryRestore" /> 恢复历史</label>
+      </fieldset>
+      <div class="action-group" role="group" aria-label="存档设备授权操作"><button id="issueArchiveBtn" class="primary">签发独立凭据</button><button id="refreshArchiveBtn" class="secondary">刷新授权</button></div>
     </div>
     <div id="archiveIssued" hidden>
       <p class="status warn">此独立设备凭据仅在当前签发后的 120 秒内显示。请仅在私密环境向对应手机出示二维码；显示期限不影响服务器凭据有效期，丢失或泄露请撤销。</p>
-      <div class="row"><input id="archiveIssuedToken" type="password" readonly autocomplete="off" style="width: 340px;" /><button id="revealArchiveBtn" class="secondary">显示凭据</button><button id="showArchiveQrBtn" class="secondary">扫码导入</button><button id="clearArchiveBtn" class="secondary">立即清除</button></div><div id="archiveQrBox" hidden aria-label="独立存档配置二维码（私密）"></div><p id="archiveQrNotice" class="status" hidden></p>
+      <label class="form-field"><span>独立设备凭据（仅当前显示）</span><input id="archiveIssuedToken" aria-label="新签发的独立设备凭据" type="password" readonly autocomplete="off" /></label><div class="action-group" role="group" aria-label="凭据显示操作"><button id="revealArchiveBtn" class="secondary">显示凭据</button><button id="showArchiveQrBtn" class="secondary">扫码导入</button><button id="clearArchiveBtn" class="secondary">立即清除</button></div><div id="archiveQrBox" hidden aria-label="独立存档配置二维码（私密）"></div><p id="archiveQrNotice" class="status" hidden></p>
     </div>
     <p id="archiveDeviceStatus" class="status">请刷新授权列表</p>
     <div id="archiveDeviceList"></div>
   </fieldset></div></section><section class="page" id="page-settings" aria-labelledby="title-settings" hidden><div class="page-title"><div><h1 id="title-settings">设置</h1><p class="muted">共享位置与后台运行；管理员及中继配置仅在高级区。</p></div></div>
   <div class="card">
     <h3>共享位置</h3>
-    <div class="row">
-      <input type="text" id="sharedDir" aria-label="共享文件夹路径" autocomplete="off" style="width: 340px;" placeholder="例如 D:\Documents\Share" />
-      <button id="saveDirBtn">保存共享位置</button><button id="browseDirBtn" class="secondary">浏览文件夹</button>
-    </div>
+    <label class="form-field"><span>共享文件夹路径</span><input type="text" id="sharedDir" aria-label="共享文件夹路径" autocomplete="off" placeholder="例如 D:\Documents\Share" /></label>
+    <div class="action-group"><button id="browseDirBtn" class="secondary">浏览文件夹</button><button id="saveDirBtn" class="primary">保存共享位置</button></div>
     <p id="dirStatus" class="status">尚未配置共享目录</p>
   </div>
   <div class="card" id="desktopUpdateCard" aria-labelledby="desktopUpdateTitle">
@@ -158,9 +156,9 @@
       <progress id="desktopUpdateBar" aria-label="安装包下载进度"></progress>
       <p id="desktopUpdateBytes" class="status"></p>
     </div>
-    <div class="row" style="margin-top:10px">
+    <div class="action-group">
       <button type="button" id="desktopUpdateCheck" class="secondary" disabled>检查更新</button>
-      <button type="button" id="desktopUpdateInstall" hidden>下载并安装更新（自动重启）</button>
+      <button type="button" id="desktopUpdateInstall" class="primary" hidden>下载并安装更新（自动重启）</button>
     </div>
     <p class="muted">仅检查本项目的 GitHub 正式版本。点击安装后软件将退出并自动重启，设置及授权保留；未完成的同步任务可恢复。建议等待当前传输完成。</p>
   </div>
@@ -172,31 +170,24 @@
     <h3>连接诊断</h3>
     <p class="muted">仅显示最近确认的状态和数量。诊断不含文件名、路径、地址、密钥、令牌或原始错误；可主动复制给维护人员。</p>
     <textarea id="diagnosticText" aria-label="脱敏连接诊断" readonly rows="11"></textarea>
-    <div class="row"><button id="diagnosticRefresh" class="secondary">重新检查</button><button id="diagnosticCopy">复制脱敏诊断</button></div>
+    <div class="action-group"><button id="diagnosticRefresh" class="secondary">重新检查</button><button id="diagnosticCopy" class="primary">复制脱敏诊断</button></div>
     <p id="diagnosticStatus" class="status" role="status" aria-live="polite">状态以最近检查为准。</p>
   </div>
 <details class="advanced"><summary>高级连接设置 <span class="muted">仅在需要服务器或异地互联时配置</span></summary>  <div class="card" id="archiveSettingsCard">
     <h3>存档服务（可选）</h3><p class="status">纯局域网 P2P 不需要服务器或管理员 Token。如需电脑关机后仍访问已存档文档，请先在此保存 HTTPS 服务器地址和管理员凭据；手机使用独立设备凭据。</p>
-    <div class="row">
-      <input type="text" id="serverUrl" aria-label="存档服务器地址" placeholder="HTTPS 服务器地址（本机测试 http://127.0.0.1:8080）" />
-      <input type="password" id="authToken" aria-label="管理员独立凭据" autocomplete="off" placeholder="管理员凭据（不可分享给手机）" />
-      <button id="saveServerBtn">保存服务器配置</button>
-      <button id="refreshServerBtn" class="secondary" disabled>刷新状态</button>
+    <div class="form-fields">
+      <label class="form-field"><span>存档服务器地址</span><input type="text" id="serverUrl" aria-label="存档服务器地址" placeholder="HTTPS 服务器地址（本机测试 http://127.0.0.1:8080）" /></label>
+      <label class="form-field"><span>管理员独立凭据</span><input type="password" id="authToken" aria-label="管理员独立凭据" autocomplete="off" placeholder="管理员凭据（不可分享给手机）" /></label>
     </div>
+    <div class="action-group"><button id="saveServerBtn" class="primary">保存服务器配置</button><button id="refreshServerBtn" class="secondary" disabled>刷新状态</button></div>
     <p id="quotaStatus" class="status">空间状态：等待同步</p>
     <div class="bar-bg"><div id="quotaBar" class="bar-fill"></div></div>
-    <div class="row" style="margin-top: 10px;">
-      <label><input type="checkbox" id="cleanupToggle" disabled /> 自动清理 3 天前文档（按最后修改时间）</label>
-    </div>
+    <div class="risk-setting"><label class="permission-option"><input type="checkbox" id="cleanupToggle" disabled /> 自动清理 3 天前文档（按最后修改时间）</label></div>
   </div>  <div class="card">
     <h3>私有中继</h3>
     <p class="status">局域网直接访问无需配置中继；异地互联使用自己部署的服务器，不连接公共中继。</p>
-    <div class="row" style="margin-top:10px;">
-      <input id="relayUrl" aria-label="私有中继 HTTPS 地址" type="text" placeholder="https://relay.example.com（留空关闭）" />
-      <button id="saveRelayBtn">保存中继设置</button>
-      <button id="refreshRelayBtn" class="secondary">查看连接状态</button>
-      <button id="restartRelayBtn" type="button" class="secondary" hidden disabled>立即重启客户端</button>
-    </div>
+    <label class="form-field"><span>私有中继 HTTPS 地址</span><input id="relayUrl" aria-label="私有中继 HTTPS 地址" type="text" placeholder="https://relay.example.com（留空关闭）" /></label>
+    <div class="action-group"><button id="saveRelayBtn" class="primary">保存中继设置</button><button id="refreshRelayBtn" class="secondary">查看连接状态</button><button id="restartRelayBtn" type="button" class="warning-action" hidden disabled>立即重启客户端</button></div>
     <p id="relayStatus" class="status" role="status" aria-live="polite">中继关闭或等待配置</p>
-    <details><summary>设备公钥（中继白名单）</summary><p id="localNodeId" class="status identity"></p></details>
+    <details><summary>设备公钥（中继白名单）</summary><p id="localNodeId" class="status identity identity-block"></p></details>
   </div></details></section></main></div><script type="module" src="./main.js"></script></body></html>

@@ -190,6 +190,20 @@ function updateCapsules(){
   const task=v.archiveSaved===null?["同步未确认","neutral"]:!v.archiveSaved?["存档同步未启用","neutral"]:v.queue==="paused"?["同步已暂停","warning"]:v.queue==="unavailable"?["队列暂不可用","warning"]:v.queue!=="active"?["同步未确认","neutral"]:v.conflicts>0?["冲突待处理 "+v.conflicts,"warning"]:v.retrying>0?["待重试 "+v.retrying,"warning"]:["待同步 "+safeCount(v.pendingCount),"ok"];
   for(const [node,value] of [[connection,conn],[sync,task]]){if(node.textContent!==value[0])node.textContent=value[0];node.dataset.tone=value[1];}
 }
+function tableRow(){
+  const row=document.createElement("tr");row.setAttribute("role","row");return row;
+}
+function tableCell(label){
+  const cell=document.createElement("td");cell.setAttribute("role","cell");
+  if(label)cell.dataset.label=label;
+  return cell;
+}
+function actionGroup(label){
+  const group=document.createElement("div");
+  group.className="action-group";group.setAttribute("role","group");
+  if(label)group.setAttribute("aria-label",label);
+  return group;
+}
 function updateOverview() {
   renderArchiveMode();
   updateCapsules();
@@ -213,15 +227,15 @@ function updateOverview() {
   const rows = el("overviewRecent");
   rows.replaceChildren();
   if (!files?.length) {
-    const tr = document.createElement("tr"), td = document.createElement("td");
+    const tr = tableRow(), td = tableCell();
     td.colSpan = 3; td.className = "status";
     td.textContent = files ? "当前共享目录为空" : "尚未取得共享文件列表";
     tr.append(td); rows.append(tr); return;
   }
   for (const file of [...files].sort((a,b)=>new Date(b.modified_at)-new Date(a.modified_at)).slice(0,5)) {
-    const row = document.createElement("tr");
-    for (const value of [file.relative_path,new Date(file.modified_at).toLocaleString(),formatSize(file.size_bytes)]) {
-      const td=document.createElement("td");td.textContent=value;row.append(td);
+    const row = tableRow();
+    for (const [label,value] of [["",file.relative_path],["最近修改",new Date(file.modified_at).toLocaleString()],["大小",formatSize(file.size_bytes)]]) {
+      const td=tableCell(label);td.textContent=value;row.append(td);
     }
     rows.append(row);
   }
@@ -289,7 +303,7 @@ function setupWorkspaceShell() {
       else if(current==="devices"&&!el("archiveIssued").hidden){event.preventDefault();clearIssuedArchiveToken();el("issueArchiveBtn").focus();}
       else if(current==="transfer"){
         const visible=[...el("conflictActions").querySelectorAll("[data-conflict-cancel]")].filter(button=>!button.hidden&&!button.disabled);
-        const target=visible.find(button=>button.parentElement.contains(document.activeElement))||(visible.length===1?visible[0]:null);
+        const target=visible.find(button=>button.closest(".conflict-entry")?.contains(document.activeElement))||(visible.length===1?visible[0]:null);
         if(target){event.preventDefault();target.click();}
       }
       else if(current==="overview"&&!el("wizardDraft").hidden&&!el("wizardCancel").disabled){event.preventDefault();el("wizardCancel").click();el("wizardBrowse").focus();}
@@ -394,7 +408,7 @@ function folderRows(view,query,kind,sort){
   return sortFiles([...folders.values(),...visible],sort);
 }
 function emptyFileRows(body,text,clear=null,loading=false){
-  const row=document.createElement("tr"),cell=document.createElement("td");cell.colSpan=4;cell.className="status empty-state";cell.textContent=text;
+  const row=tableRow(),cell=tableCell();cell.colSpan=4;cell.className="status empty-state";cell.textContent=text;
   if(loading){cell.classList.add("loading-state");body.setAttribute("aria-busy","true");}else body.removeAttribute("aria-busy");
   if(clear){row.dataset.filterEmpty="true";const button=document.createElement("button");button.className="secondary";button.textContent="清除筛选";button.addEventListener("click",clear);cell.append(button);}
   row.append(cell);body.replaceChildren(row);
@@ -418,18 +432,18 @@ function drawTree(view,body,crumb,search,rootLabel,render,actions){
   // Keep navigable folders even while filtering; clearly explain when only
   // folders are shown, so a filter doesn't imply folder contents are absent.
   if(filtered&&!rows.some(item=>item.file)){
-    const row=document.createElement("tr"),cell=document.createElement("td");cell.colSpan=4;cell.className="status empty-state";cell.textContent="本目录无匹配文件，可进入子目录";const button=document.createElement("button");button.className="secondary";button.textContent="清除筛选";button.addEventListener("click",()=>{search.value="";type.value="all";render();search.focus();});cell.append(button);row.dataset.filterEmpty="true";row.append(cell);body.append(row);
+    const row=tableRow(),cell=tableCell();cell.colSpan=4;cell.className="status empty-state";cell.textContent="本目录无匹配文件，可进入子目录";const button=document.createElement("button");button.className="secondary";button.textContent="清除筛选";button.addEventListener("click",()=>{search.value="";type.value="all";render();search.focus();});cell.append(button);row.dataset.filterEmpty="true";row.append(cell);body.append(row);
   }
   for(const item of rows){
-    const row=document.createElement("tr"),name=document.createElement("td");
+    const row=tableRow(),name=tableCell();
     if(item.folder){
       row.dataset.folderRow="true";const button=document.createElement("button");button.className="ghost folder-label";button.type="button";fileName(button,item);
       button.addEventListener("click",()=>{view.dir=item.folder;search.value="";render();});name.append(button);row.append(name);
-      for(let i=0;i<3;i++){const td=document.createElement("td");td.textContent="—";row.append(td);}
+      for(let i=0;i<3;i++){const td=tableCell();td.textContent="—";row.append(td);}
     }else{
       row.dataset.fileRow="true";fileName(name,item);name.title=item.file.relative_path;row.append(name);
-      for(const value of [formatSize(item.file.size_bytes),new Date(item.file.modified_at).toLocaleString()]){const td=document.createElement("td");td.textContent=value;row.append(td);}
-      const td=document.createElement("td"),group=document.createElement("div");group.className="file-actions";actions(group,item.file);td.append(group);row.append(td);
+      for(const [label,value] of [["大小",formatSize(item.file.size_bytes)],["最后修改时间",new Date(item.file.modified_at).toLocaleString()]]){const td=tableCell(label);td.textContent=value;row.append(td);}
+      const td=tableCell(),group=actionGroup("文件操作");group.classList.add("file-actions");actions(group,item.file);td.append(group);row.append(td);
     }body.append(row);
   }
 }
@@ -543,7 +557,7 @@ function resetHistory() {
   historyStatus.textContent="按需查看已保存的旧版本和回收站记录";
 }
 function historyEmpty(text) {
-  const row=document.createElement("tr"),cell=document.createElement("td");
+  const row=tableRow(),cell=tableCell();
   cell.colSpan=5; cell.className="status"; cell.textContent=text;
   row.append(cell); historyBody.replaceChildren(row);
 }
@@ -583,13 +597,13 @@ function renderHistoryPage(){
     return;
   }
   for(const v of versions){
-    const row=document.createElement("tr");
-    for(const value of [v.relative_path,formatSize(v.size_bytes),new Date(v.saved_at*1000).toLocaleString(),
-      ({delete:"回收站·手动删除",cleanup:"回收站·自动清理",replace:"旧版本",restore:"恢复前版本"})[v.reason]||"历史版本"]){
-      const cell=document.createElement("td");cell.textContent=value;row.append(cell);
+    const row=tableRow();
+    for(const [label,value] of [["",v.relative_path],["容量",formatSize(v.size_bytes)],["保存时间",new Date(v.saved_at*1000).toLocaleString()],
+      ["原因",({delete:"回收站·手动删除",cleanup:"回收站·自动清理",replace:"旧版本",restore:"恢复前版本"})[v.reason]||"历史版本"]]){
+      const cell=tableCell(label);cell.textContent=value;row.append(cell);
     }
-    const cell=document.createElement("td"),group=document.createElement("div"),button=document.createElement("button"),purge=document.createElement("button");
-    group.className="file-actions";button.className=purge.className="secondary";button.textContent="预览恢复";purge.textContent="预览永久删除";
+    const cell=tableCell(),group=actionGroup("历史版本操作"),button=document.createElement("button"),purge=document.createElement("button");
+    group.classList.add("file-actions");button.className="secondary";purge.className="warning-action";button.textContent="预览恢复";purge.textContent="预览永久删除";
     button.addEventListener("click",()=>{historyFocus=button;previewHistory(v.id);});
     purge.addEventListener("click",()=>{historyFocus=purge;previewHistoryPurge(v.id);});
     group.append(button,purge);cell.append(group);row.append(cell);historyBody.append(row);
@@ -848,10 +862,10 @@ function clearInvitation() {
   el("qrDetails").hidden=true;el("qrDetails").open=false;
 }
 
-function makeButton(label, action) {
+function makeButton(label, action, variant="secondary") {
   const button = document.createElement("button");
   button.type = "button";
-  button.textContent = label;
+  button.textContent = label;button.className=variant;
   button.addEventListener("click", async () => {
     button.disabled = true;
     try {
@@ -880,21 +894,44 @@ async function refreshTrustedDevices() {
       if(previouslyPending?.request_id!==pending.request_id)previouslyPending={...pending,alreadyTrusted:devices.some(d=>d.node_id===pending.node_id)};
       else previouslyPending.approved=previouslyPending.approved||pending.approved;
       clearInvitation();
-      pairStatus.textContent = pending.approved ? "等待手机领取授权" : "有设备申请配对，请核对指纹";
+      const pendingStatus = pending.approved ? "等待手机领取授权" : "有设备申请配对，请核对指纹";
+      if (pairStatus.textContent !== pendingStatus) pairStatus.textContent = pendingStatus;
       if(pendingKey!==renderedPendingKey){
-      const description = document.createElement("p");
-      description.textContent = `申请设备：${pending.label}，公钥：${pending.node_id}`;
-      pendingPair.append(description);
-      if (pending.approved) {
-        const waiting = document.createElement("p");
-        waiting.textContent = "已批准浏览和下载，等待手机领取授权；不会修改电脑文件";
-        pendingPair.append(waiting);
-      } else {
-        pendingPair.append(
-          makeButton("批准浏览和下载", () => invoke("approve_device_pairing", { requestId: pending.request_id })),
-          makeButton("拒绝", () => invoke("deny_device_pairing", { requestId: pending.request_id })),
-        );
-      }}
+        const card=document.createElement("section");
+        card.className="pairing-request";
+        card.setAttribute("aria-labelledby","pairingRequestTitle");
+        const header=document.createElement("div"),title=document.createElement("h4"),badge=document.createElement("span");
+        header.className="pairing-request-header";title.id="pairingRequestTitle";title.textContent="配对申请";
+        badge.className="pairing-badge";badge.dataset.state=pending.approved?"approved":"review";
+        badge.textContent=pending.approved?"已批准":"待核对";
+        header.append(title,badge);
+        const deviceCaption=document.createElement("p"),deviceName=document.createElement("strong");
+        deviceCaption.className="field-caption";deviceCaption.textContent="申请设备";
+        deviceName.className="device-name";deviceName.textContent=pending.label;
+        const fingerprintCaption=document.createElement("p"),fingerprint=document.createElement("code");
+        fingerprintCaption.className="field-caption";fingerprintCaption.id="pairingFingerprintLabel";
+        fingerprintCaption.textContent="完整设备公钥 · 请与手机上的身份指纹核对";
+        fingerprint.className="identity-block";fingerprint.id="pairingFingerprint";
+        fingerprint.setAttribute("aria-labelledby","pairingFingerprintLabel");
+        // The exact key remains selectable and fully visible, never truncated.
+        fingerprint.textContent=pending.node_id;
+        const permission=document.createElement("p");permission.className="pairing-permission";
+        permission.textContent="只读授权：批准后可浏览、下载共享文件，不可回传、修改或删除电脑文件。";
+        card.append(header,deviceCaption,deviceName,fingerprintCaption,fingerprint,permission);
+        if(pending.approved){
+          const waiting=document.createElement("p");waiting.className="status";
+          waiting.textContent="已批准浏览和下载，等待手机领取授权；不会修改电脑文件";
+          card.append(waiting);
+        }else{
+          const group=actionGroup("配对申请操作");group.classList.add("pairing-actions");
+          group.append(
+            makeButton("批准浏览和下载",()=>invoke("approve_device_pairing",{requestId:pending.request_id}),"primary"),
+            makeButton("拒绝",()=>invoke("deny_device_pairing",{requestId:pending.request_id}),"danger")
+          );
+          card.append(group);
+        }
+        pendingPair.append(card);
+      }
     } else if(previouslyPending || pairStatus.textContent==="等待手机领取授权" || pairStatus.textContent==="有设备申请配对，请核对指纹") {
       const claimed=previouslyPending?.approved&&!previouslyPending.alreadyTrusted&&devices.some(d=>d.node_id===previouslyPending.node_id);
       pairStatus.textContent=claimed?"手机已领取授权，现可浏览及下载电脑文件":"配对申请已结束，请查看已授权设备；如未完成，请重新配对";
@@ -916,12 +953,14 @@ async function refreshTrustedDevices() {
       trustedDeviceList.textContent = "尚无已配对设备";
     }
     for (const device of devices) {
-      const row = document.createElement("div");
-      row.className = "row";
-      const text = document.createElement("span");
-      text.textContent = `${device.label} · ${device.list===false?"不可浏览":"可浏览"} · ${device.download===false?"不可下载":"可下载"} · ${device.upload===true?"可回传":"不可回传/修改电脑文件"}`;
-      const details=document.createElement("details"),summary=document.createElement("summary"),fingerprint=document.createElement("p");
-      summary.textContent="设备公钥";fingerprint.className="status identity";fingerprint.textContent=device.node_id;details.append(summary,fingerprint);text.append(details);
+      const row=document.createElement("article");row.className="device-entry";
+      const text=document.createElement("div");text.className="device-copy";
+      const deviceName=document.createElement("strong");deviceName.className="device-name";deviceName.textContent=device.label;
+      const permissionSummary=document.createElement("p");permissionSummary.className="status device-permission-summary";
+      permissionSummary.textContent=`${device.list===false?"不可浏览":"可浏览"} · ${device.download===false?"不可下载":"可下载"} · ${device.upload===true?"可回传":"不可回传/修改电脑文件"}`;
+      const details=document.createElement("details"),summary=document.createElement("summary"),fingerprint=document.createElement("code");
+      summary.textContent="设备公钥";fingerprint.className="identity-block";fingerprint.textContent=device.node_id;details.append(summary,fingerprint);
+      text.append(deviceName,permissionSummary,details);
       const recent=document.createElement("small");recent.className="status device-activity";
       recent.textContent=activityText(device);
       text.append(recent);
@@ -936,7 +975,8 @@ async function refreshTrustedDevices() {
         input.type="checkbox";input.checked=checked;input.disabled=true;label.append(input,document.createTextNode(" "+name));permissions.append(label);
       }
       text.append(permissions);
-      row.append(text,makeButton("修改备注",async()=>{
+      const group=actionGroup("可信设备操作");
+      group.append(makeButton("修改备注",async()=>{
         const label=window.prompt("修改电脑上的设备备注（1–64 个字符，访问权限不变）",device.label);
         if(label===null)return;
         const trimmed=label.trim();if(!trimmed||[...trimmed].length>64||/\p{Cc}/u.test(trimmed))throw Error("请输入 1–64 个非控制字符的备注");
@@ -945,8 +985,8 @@ async function refreshTrustedDevices() {
         if (!window.confirm(`确认撤销 ${device.label} 的文件访问权限？`)) return;
         await invoke("revoke_trusted_device", { nodeId: device.node_id });
         pairStatus.textContent = "设备已撤销";
-      }));
-      trustedDeviceList.append(row);
+      },"danger"));
+      row.append(text,group);trustedDeviceList.append(row);
     }
   } catch (error) {
     workspaceView.pairedCount=null;updateOverview();
@@ -1016,11 +1056,12 @@ async function refreshArchiveDevices() {
     if (generation !== archiveGeneration) return;
     archiveDeviceStatus.textContent = devices.length ? `已授权 ${devices.length} 台设备` : "暂无设备授权";
     for (const device of devices) {
-      const row = document.createElement("div");
-      row.className = "row";
-      const label = document.createElement("span");
-      const perms = device.permissions;
-      label.textContent = `${device.label} · ${[perms.read && "读取", perms.upload && "上传", perms.delete && "删除", perms.history_read && "查看历史", perms.history_restore && "恢复历史"].filter(Boolean).join(" / ")}`;
+      const row=document.createElement("article");row.className="device-entry";
+      const label=document.createElement("div");label.className="device-copy";
+      const deviceName=document.createElement("strong");deviceName.className="device-name";deviceName.textContent=device.label;
+      const perms=device.permissions,grant=document.createElement("p");grant.className="status device-permission-summary";
+      grant.textContent=[perms.read&&"读取",perms.upload&&"上传",perms.delete&&"删除",perms.history_read&&"查看历史",perms.history_restore&&"恢复历史"].filter(Boolean).join(" / ");
+      label.append(deviceName,grant);
       const revoke = document.createElement("button");
       revoke.className = "danger";
       revoke.textContent = "撤销";
@@ -1037,8 +1078,7 @@ async function refreshArchiveDevices() {
           revoke.disabled = false;
         }
       });
-      row.append(label, revoke);
-      archiveDeviceList.append(row);
+      const group=actionGroup("存档设备操作");group.append(revoke);row.append(label,group);archiveDeviceList.append(row);
     }
   } catch (error) {
     if (generation === archiveGeneration) archiveDeviceStatus.textContent = `授权列表不可用：${error}`;
@@ -1191,14 +1231,14 @@ async function refreshSyncQueue() {
       conflictControlRefresh.clear();
       actions.replaceChildren();
       for (const item of conflicts) {
-        const row=document.createElement("div");
-        row.className="row";
-        const caption=document.createElement("span");
+        const row=document.createElement("article");row.className="conflict-entry";
+        const caption=document.createElement("strong");caption.className="conflict-path";
         caption.textContent=item.relative_path;
         const keep=document.createElement("button"),copy=document.createElement("button"),overwrite=document.createElement("button"),cancel=document.createElement("button"),detail=document.createElement("span");
         for(const control of [keep,copy,overwrite,cancel])control.className="secondary";
+        overwrite.className="warning-action";
         keep.textContent="保留远端，暂不上传";copy.textContent="另存服务器副本";overwrite.textContent="预览并覆盖远端";cancel.textContent="取消";cancel.dataset.conflictCancel="true";cancel.hidden=true;
-        detail.className="status";detail.hidden=true;copy.hidden=!item.copy_path;
+        detail.className="status conflict-detail";detail.hidden=true;copy.hidden=!item.copy_path;
         let choice=null,overwriteNonce=null,processing=false;
         function renderControls(){
           const disabled=processing||conflictWorkerBusy||!archiveReady();
@@ -1206,6 +1246,9 @@ async function refreshSyncQueue() {
           copy.disabled=disabled||choice==="keep"||choice==="overwrite";
           overwrite.disabled=disabled||choice==="keep"||choice==="copy";
           cancel.disabled=processing;
+          keep.className=choice==="keep"?"primary":"secondary";
+          copy.className=choice==="copy"?"primary":"secondary";
+          overwrite.className=choice==="overwrite"?"danger":"warning-action";
         }
         conflictControlRefresh.add(renderControls);
         function resetChoice(){
@@ -1270,7 +1313,7 @@ async function refreshSyncQueue() {
           try{if(choice==="overwrite"){try{await invoke("cancel_conflict_overwrite");}catch(_){}}resetChoice();}
           finally{processing=false;renderControls();}
         });
-        row.append(caption,keep,copy,overwrite,cancel,detail);
+        const group=actionGroup("冲突处理操作");group.append(keep,copy,overwrite,cancel);row.append(caption,detail,group);
         actions.append(row);
       }
     }
