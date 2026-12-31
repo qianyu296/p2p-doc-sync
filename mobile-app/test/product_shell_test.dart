@@ -97,6 +97,42 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  for (final brightness in [Brightness.light, Brightness.dark]) {
+    for (final scale in [1.5, 2.0]) {
+      testWidgets('real shell narrow 320dp / large text ${scale}x / $brightness', (tester) async {
+        tester.view.physicalSize = const Size(320, 700);
+        tester.view.devicePixelRatio = 1;
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        tester.platformDispatcher.platformBrightnessTestValue = brightness;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+        await tester.pumpWidget(const P2pDocSyncApp());
+        await tester.pumpAndSettle();
+        expect(find.text('扫码配对电脑'), findsOneWidget);
+        await tester.tap(find.text('服务器存档'));
+        await tester.pumpAndSettle();
+        expect(find.text('尚未连接存档服务'), findsOneWidget);
+        await tester.tap(find.text('传输').last);
+        await tester.pumpAndSettle();
+        expect(find.text('没有正在传输的文件'), findsOneWidget);
+        await tester.tap(find.text('我的').last);
+        await tester.pumpAndSettle();
+        final scrollable = find.descendant(of:find.byKey(const ValueKey('my-settings')),
+          matching:find.byType(Scrollable)).first;
+        await tester.scrollUntilVisible(find.text('高级连接设置'),200,scrollable:scrollable);
+        await Scrollable.ensureVisible(tester.element(find.text('高级连接设置')), alignment: 0.4);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('高级连接设置'));
+        await tester.pumpAndSettle();
+        await tester.scrollUntilVisible(find.text('服务器地址'),200,scrollable:scrollable);
+        expect(find.text('服务器地址'),findsOneWidget);
+        expect(tester.takeException(),isNull);
+      });
+    }
+  }
+
   test('diagnostic state distinguishes configured from verified and invalidates quota', () {
     String snapshot({required bool verified, required bool failed}) => formatMobileDiagnostic(
       loaded:true, coreReady:true, paired:true, pcRead:true, pcLoading:false, pcFailed:false,

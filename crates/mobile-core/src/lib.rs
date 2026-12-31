@@ -1,8 +1,13 @@
+mod download_jobs;
+
 use chrono::Utc;
 use serde::Serialize;
 use shared_core::{
+    download_cancel::{DownloadCancelCleanupFailed, DownloadCancellation, DownloadCancelled},
     p2p::select_download_route,
-    trusted_p2p::{validate_private_relay, ClaimResult, DownloadPhase, DownloadProgress, TrustedP2pNode},
+    trusted_p2p::{
+        validate_private_relay, ClaimResult, DownloadPhase, DownloadProgress, TrustedP2pNode,
+    },
     LanQrPayload, PeerReachability, PeerStatus,
 };
 use std::ffi::{CStr, CString};
@@ -472,7 +477,14 @@ pub unsafe extern "C" fn mobile_core_p2p_download_file(
         ) else {
             return err_json("invalid arguments");
         };
-        run_p2p_download(node_id, addrs_raw, token, relative_path, dest_path, None, None)
+        run_p2p_download(
+            node_id,
+            addrs_raw,
+            token,
+            relative_path,
+            dest_path,
+            DownloadRuntimeOptions::default(),
+        )
     })
     .unwrap_or_else(|_| err_json("panic in mobile_core_p2p_download_file"))
 }
@@ -510,8 +522,10 @@ pub unsafe extern "C" fn mobile_core_p2p_download_resumable(
             token,
             relative_path,
             dest_path,
-            Some(cache),
-            None,
+            DownloadRuntimeOptions {
+                private_cache: Some(cache),
+                ..Default::default()
+            },
         )
     })
     .unwrap_or_else(|_| err_json("panic in resumable P2P download"))
@@ -535,13 +549,144 @@ pub unsafe extern "C" fn mobile_core_p2p_download_resumable_with_progress(
 ) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let (Ok(node_id), Ok(addrs_raw), Ok(token), Ok(relative_path), Ok(dest_path), Ok(cache)) = (
-            read_c_str(node_id), read_c_str(lan_addrs_json), read_c_str(token),
-            read_c_str(relative_path), read_c_str(dest_path), read_c_str(private_cache),
-        ) else { return err_json("invalid resumable download arguments"); };
-        if !Path::new(&cache).is_absolute() { return err_json("invalid private cache path"); }
-        run_p2p_download(node_id,addrs_raw,token,relative_path,dest_path,Some(cache),callback)
+            read_c_str(node_id),
+            read_c_str(lan_addrs_json),
+            read_c_str(token),
+            read_c_str(relative_path),
+            read_c_str(dest_path),
+            read_c_str(private_cache),
+        ) else {
+            return err_json("invalid resumable download arguments");
+        };
+        if !Path::new(&cache).is_absolute() {
+            return err_json("invalid private cache path");
+        }
+        run_p2p_download(
+            node_id,
+            addrs_raw,
+            token,
+            relative_path,
+            dest_path,
+            DownloadRuntimeOptions {
+                private_cache: Some(cache),
+                progress: callback,
+                ..Default::default()
+            },
+        )
     })
     .unwrap_or_else(|_| err_json("panic in resumable P2P progress download"))
+}
+
+/// Register an opaque local job before dispatching its blocking worker.
+/// Return zero when the bounded registry is busy or exhausted.
+#[no_mangle]
+pub extern "C" fn mobile_core_download_job_create() -> u64 {
+    std::panic::catch_unwind(download_jobs::create).unwrap_or(0)
+}
+
+/// Request cancellation from another FFI caller (typically the Flutter main
+/// isolate). Returns 1 when accepted, or already requested; 0 is unknown or
+/// too late. Native cleanup is performed only by the worker holding the lease.
+#[no_mangle]
+pub extern "C" fn mobile_core_download_job_cancel(job_id: u64) -> u8 {
+    std::panic::catch_unwind(|| u8::from(download_jobs::cancel(job_id))).unwrap_or(0)
+}
+
+/// Release an unstarted registration, for example if launching the worker
+/// failed. Active/finished/unknown IDs are safe no-ops. Active workers remove
+/// their own entry only after the synchronous FFI call exits.
+#[no_mangle]
+pub extern "C" fn mobile_core_download_job_release(job_id: u64) -> u8 {
+    std::panic::catch_unwind(|| u8::from(download_jobs::release(job_id))).unwrap_or(0)
+}
+
+fn cancelled_json(cleanup_failed: bool) -> *mut c_char {
+    let json = if cleanup_failed {
+        r#"{"ok":false,"error":"download cancellation cleanup failed","code":"cancel_cleanup_failed"}"#
+    } else {
+        r#"{"ok":false,"error":"download cancelled","code":"cancelled"}"#
+    };
+    CString::new(json)
+        .expect("constant JSON contains no NUL")
+        .into_raw()
+}
+
+/// New local cancellable ABI. Existing resumable and progress ABIs remain
+/// compatible. The callback may have in-flight notifications when a request
+/// is accepted; the caller must ignore queued progress for cancelled jobs.
+/// # Safety
+/// Every string pointer must be readable and NUL-terminated throughout the
+/// call. A non-null progress callback must remain callable until this call
+/// returns, including all cleanup after cancellation.
+#[no_mangle]
+pub unsafe extern "C" fn mobile_core_p2p_download_resumable_cancellable(
+    job_id: u64,
+    node_id: *const c_char,
+    lan_addrs_json: *const c_char,
+    token: *const c_char,
+    relative_path: *const c_char,
+    dest_path: *const c_char,
+    private_cache: *const c_char,
+    callback: Option<extern "C" fn(u64, u64, u64, u8)>,
+) -> *mut c_char {
+    let Some(job) = download_jobs::claim(job_id) else {
+        return err_json("unknown or already active download job");
+    };
+    let control = job.control();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if control.is_cancelled() {
+            return cancelled_json(false);
+        }
+        let (Ok(node_id), Ok(addrs_raw), Ok(token), Ok(relative_path), Ok(dest_path), Ok(cache)) = (
+            read_c_str(node_id),
+            read_c_str(lan_addrs_json),
+            read_c_str(token),
+            read_c_str(relative_path),
+            read_c_str(dest_path),
+            read_c_str(private_cache),
+        ) else {
+            return if control.cancellation_won_failure() {
+                cancelled_json(false)
+            } else {
+                err_json("invalid resumable download arguments")
+            };
+        };
+        if !Path::new(&cache).is_absolute() {
+            return if control.cancellation_won_failure() {
+                cancelled_json(false)
+            } else {
+                err_json("invalid private cache path")
+            };
+        }
+        run_p2p_download(
+            node_id,
+            addrs_raw,
+            token,
+            relative_path,
+            dest_path,
+            DownloadRuntimeOptions {
+                private_cache: Some(cache),
+                progress: callback,
+                control: Some(control),
+            },
+        )
+    }))
+    .unwrap_or_else(|_| {
+        // Unwinding is not proof that scope cleanup completed. Never claim a
+        // clean cancellation or start a fallback on a cancelled panic.
+        if control.cancellation_won_failure() {
+            cancelled_json(true)
+        } else {
+            err_json("panic in resumable P2P download")
+        }
+    })
+}
+
+#[derive(Default)]
+struct DownloadRuntimeOptions<'a> {
+    private_cache: Option<String>,
+    progress: Option<extern "C" fn(u64, u64, u64, u8)>,
+    control: Option<&'a DownloadCancellation>,
 }
 
 fn run_p2p_download(
@@ -550,65 +695,102 @@ fn run_p2p_download(
     token: String,
     relative_path: String,
     dest_path: String,
-    private_cache: Option<String>,
-    progress: Option<extern "C" fn(u64, u64, u64, u8)>,
+    options: DownloadRuntimeOptions<'_>,
 ) -> *mut c_char {
-    let addrs: DialHints = match serde_json::from_str(&addrs_raw) {
-        Ok(hints) => hints,
-        Err(_) => return err_json("invalid peer address hints"),
-    };
-
-    let node = match p2p_node() {
-        Ok(n) => n,
-        Err(e) => return err_json(format!("P2P 初始化失败: {e}")),
-    };
-
-    let result = runtime().block_on(async {
-        let connect_started = std::time::Instant::now();
-        let session =
-            tokio::time::timeout(dial_timeout(&addrs), dial_node(&node, &node_id, &addrs))
-                .await
-                .map_err(|_| anyhow::anyhow!("P2P 连接超时"))??;
-        let connect_ms = connect_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let receipt = if let Some(cache) = private_cache.as_deref() {
-            let mut last = std::time::Instant::now();
-            let mut phase: Option<DownloadPhase> = None;
-            session
-                .download_resumable_with_progress(
-                    &token,
-                    &relative_path,
-                    Path::new(&dest_path),
-                    Path::new(cache),
-                    |p: DownloadProgress| {
-                        if let Some(callback) = progress {
-                            if phase != Some(p.phase) || last.elapsed() >= std::time::Duration::from_millis(250) {
-                                last = std::time::Instant::now();
-                                phase = Some(p.phase);
-                                callback(p.written_bytes,p.total_bytes,p.resumed_bytes,p.phase as u8);
+    let DownloadRuntimeOptions {
+        private_cache,
+        progress,
+        control,
+    } = options;
+    // Legacy calls use the same verification path, with no external job ID.
+    let unregistered = DownloadCancellation::new();
+    let control = control.unwrap_or(&unregistered);
+    let result = (|| -> anyhow::Result<_> {
+        control.check()?;
+        let addrs: DialHints = serde_json::from_str(&addrs_raw)
+            .map_err(|_| anyhow::anyhow!("invalid peer address hints"))?;
+        // Global protected endpoint initialization is not owned by any one
+        // download, so do not abort it while another caller may use it.
+        let node = p2p_node().map_err(|e| anyhow::anyhow!("P2P 初始化失败: {e}"))?;
+        control.check()?;
+        runtime().block_on(async {
+            let connect_started = std::time::Instant::now();
+            let session = control
+                .network(async {
+                    tokio::time::timeout(dial_timeout(&addrs), dial_node(&node, &node_id, &addrs))
+                        .await
+                        .map_err(|_| anyhow::anyhow!("P2P 连接超时"))?
+                })
+                .await?;
+            let connect_ms = connect_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let receipt = if let Some(cache) = private_cache.as_deref() {
+                let mut last = std::time::Instant::now();
+                let mut phase: Option<DownloadPhase> = None;
+                session
+                    .download_resumable_cancellable_with_progress(
+                        &token,
+                        &relative_path,
+                        Path::new(&dest_path),
+                        Path::new(cache),
+                        control,
+                        |p: DownloadProgress| {
+                            if let Some(callback) = progress {
+                                if !control.is_cancelled()
+                                    && (phase != Some(p.phase)
+                                        || last.elapsed() >= std::time::Duration::from_millis(250))
+                                {
+                                    last = std::time::Instant::now();
+                                    phase = Some(p.phase);
+                                    callback(
+                                        p.written_bytes,
+                                        p.total_bytes,
+                                        p.resumed_bytes,
+                                        p.phase as u8,
+                                    );
+                                }
                             }
-                        }
-                    },
-                )
-                .await?
-        } else {
-            session
-                .download_with_receipt(&token, &relative_path, Path::new(&dest_path))
-                .await?
-        };
-        Ok::<_, anyhow::Error>((receipt, connect_ms))
-    });
+                        },
+                    )
+                    .await?
+            } else {
+                session
+                    .download_with_receipt(&token, &relative_path, Path::new(&dest_path))
+                    .await?
+            };
+            Ok((receipt, connect_ms))
+        })
+    })();
 
     match result {
-        Ok((receipt, connect_ms)) => ok_json(serde_json::json!({
-            "dest_path": dest_path,
-            "size_bytes": receipt.size_bytes,
-            "resumed_bytes": receipt.resumed_bytes,
-            "sha256": receipt.sha256,
-            "elapsed_ms": receipt.elapsed_ms,
-            "connect_ms": connect_ms,
-            "transport": receipt.transport,
-        })),
-        Err(e) => err_json(e.to_string()),
+        Ok((receipt, connect_ms)) => {
+            control.finish();
+            ok_json(serde_json::json!({
+                "dest_path": dest_path,
+                "size_bytes": receipt.size_bytes,
+                "resumed_bytes": receipt.resumed_bytes,
+                "sha256": receipt.sha256,
+                "elapsed_ms": receipt.elapsed_ms,
+                "connect_ms": connect_ms,
+                "transport": receipt.transport,
+            }))
+        }
+        Err(error) => {
+            let cleanup_failed = error
+                .downcast_ref::<DownloadCancelCleanupFailed>()
+                .is_some();
+            // The locked cache implementation already decides failure vs
+            // cancellation and performs cleanup. Early failures (before
+            // cache acquisition) contend here and have no owned staging.
+            let cancelled = cleanup_failed
+                || error.downcast_ref::<DownloadCancelled>().is_some()
+                || control.cancellation_won_failure();
+            control.finish();
+            if cancelled {
+                cancelled_json(cleanup_failed)
+            } else {
+                err_json(error.to_string())
+            }
+        }
     }
 }
 
@@ -630,6 +812,79 @@ pub unsafe extern "C" fn mobile_core_p2p_upload_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellable_download_abi_prestart_cancel_is_typed_and_one_shot() {
+        fn decode(ptr: *mut c_char) -> serde_json::Value {
+            let raw = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { mobile_core_free_string(ptr) };
+            serde_json::from_str(&raw).unwrap()
+        }
+        extern "C" fn forbidden_progress(_: u64, _: u64, _: u64, _: u8) {
+            // No callback is permitted for a job cancelled before launch.
+            // Count via a process atomic, not a panic across FFI.
+            CALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        static CALLBACKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        CALLBACKS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let id = mobile_core_download_job_create();
+        assert_ne!(id, 0);
+        assert_eq!(mobile_core_download_job_cancel(id), 1);
+        assert_eq!(mobile_core_download_job_cancel(id), 1);
+        let result = decode(unsafe {
+            mobile_core_p2p_download_resumable_cancellable(
+                id,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                Some(forbidden_progress),
+            )
+        });
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["code"], "cancelled");
+        assert_eq!(CALLBACKS.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(mobile_core_download_job_cancel(id), 0);
+        assert_eq!(mobile_core_download_job_release(id), 0);
+        let stale = decode(unsafe {
+            mobile_core_p2p_download_resumable_cancellable(
+                id,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                None,
+            )
+        });
+        assert_eq!(stale["ok"], false);
+        assert!(stale.get("code").is_none());
+
+        let abandoned = mobile_core_download_job_create();
+        assert_ne!(abandoned, 0);
+        assert_eq!(mobile_core_download_job_release(abandoned), 1);
+        assert_eq!(mobile_core_download_job_cancel(abandoned), 0);
+
+        let invalid = mobile_core_download_job_create();
+        let result = decode(unsafe {
+            mobile_core_p2p_download_resumable_cancellable(
+                invalid,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                None,
+            )
+        });
+        assert_eq!(result["ok"], false);
+        assert!(result.get("code").is_none());
+        assert_eq!(mobile_core_download_job_release(invalid), 0);
+    }
 
     #[test]
     fn private_relay_config_and_fresh_hints_are_explicit() {

@@ -2,6 +2,9 @@
 //! Pairing schema v2 and persistent device authorization are unchanged.
 //! Desktop/mobile UI and platform-protected node key adapters are separate
 //! M1-03 work. Upload deliberately remains unavailable pending safe writes.
+use crate::download_cancel::{
+    DownloadCancelCleanupFailed, DownloadCancellation, DownloadCancelled,
+};
 use crate::NodeId;
 use crate::{
     device_auth::{
@@ -99,6 +102,47 @@ enum Response {
     },
 }
 
+// Only authenticated and authorized operations contribute to the in-memory
+// activity snapshot. No path, token, address or cross-session identity leaks.
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceActivityView {
+    pub last_access_seconds_ago: Option<u64>,
+    pub active_download_requests: usize,
+}
+
+struct DeviceActivity {
+    // Unique identity for this authorization's activity entry. Holding an Arc
+    // prevents pointer reuse while an old request still owns its guard.
+    identity: Arc<()>,
+    last_access: Instant,
+    active_download_requests: usize,
+}
+type DeviceActivities = Arc<std::sync::Mutex<HashMap<NodeId, DeviceActivity>>>;
+
+struct ActivityGuard {
+    activities: DeviceActivities,
+    peer: NodeId,
+    identity: Option<Arc<()>>,
+    download: bool,
+}
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        if let Ok(mut values) = self.activities.lock() {
+            if let (Some(identity), Some(value)) = (&self.identity, values.get_mut(&self.peer)) {
+                if !Arc::ptr_eq(identity, &value.identity) {
+                    return;
+                }
+                if self.download {
+                    value.active_download_requests =
+                        value.active_download_requests.saturating_sub(1);
+                }
+                value.last_access = Instant::now();
+            }
+        }
+    }
+}
+
 /// Local owner UI only. These controls are never exposed in the wire protocol.
 pub struct OwnerDeviceState {
     pairing: PairingManager,
@@ -106,6 +150,7 @@ pub struct OwnerDeviceState {
     pairing_failures: FailureBudget<NodeId>,
     auth_failures: FailureBudget<NodeId>,
     revocations: broadcast::Sender<NodeId>,
+    activities: DeviceActivities,
 }
 
 impl OwnerDeviceState {
@@ -116,6 +161,7 @@ impl OwnerDeviceState {
             pairing_failures: FailureBudget::new(256, 8, 128, Duration::from_secs(60)),
             auth_failures: FailureBudget::new(256, 8, 128, Duration::from_secs(60)),
             revocations: broadcast::channel(64).0,
+            activities: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
     pub fn issue_invite(&mut self) -> Result<PairInvite, StoreError> {
@@ -142,6 +188,45 @@ impl OwnerDeviceState {
     pub fn devices(&self) -> Vec<DeviceInfo> {
         self.registry.devices()
     }
+    pub fn rename(&mut self, node_id: NodeId, label: &str) -> Result<bool, StoreError> {
+        self.registry.rename(node_id, label)
+    }
+    pub fn activity(&self, node_id: NodeId) -> DeviceActivityView {
+        self.activities
+            .lock()
+            .ok()
+            .and_then(|values| {
+                values.get(&node_id).map(|a| DeviceActivityView {
+                    last_access_seconds_ago: Some(a.last_access.elapsed().as_secs()),
+                    active_download_requests: a.active_download_requests,
+                })
+            })
+            .unwrap_or(DeviceActivityView {
+                last_access_seconds_ago: None,
+                active_download_requests: 0,
+            })
+    }
+    fn begin_activity(&self, peer: NodeId, op: FileOperation) -> ActivityGuard {
+        let download = op == FileOperation::Download;
+        let identity = self.activities.lock().ok().map(|mut values| {
+            let entry = values.entry(peer).or_insert_with(|| DeviceActivity {
+                identity: Arc::new(()),
+                last_access: Instant::now(),
+                active_download_requests: 0,
+            });
+            entry.last_access = Instant::now();
+            if download {
+                entry.active_download_requests = entry.active_download_requests.saturating_add(1);
+            }
+            entry.identity.clone()
+        });
+        ActivityGuard {
+            activities: self.activities.clone(),
+            peer,
+            identity,
+            download,
+        }
+    }
     pub fn revoke(&mut self, node_id: NodeId) -> Result<bool, StoreError> {
         let revoked = self.registry.revoke(node_id)?;
         let pending = self
@@ -150,6 +235,9 @@ impl OwnerDeviceState {
             .filter(|p| p.node_id == node_id)
             .is_some_and(|p| self.pairing.deny(&p.request_id));
         if revoked || pending {
+            if let Ok(mut values) = self.activities.lock() {
+                values.remove(&node_id);
+            }
             let _ = self.revocations.send(node_id);
         }
         Ok(revoked || pending)
@@ -626,6 +714,15 @@ pub struct TrustedSession {
     conn: iroh::endpoint::Connection,
 }
 
+struct LockedDownload<'a> {
+    token: &'a str,
+    relative_path: &'a str,
+    destination: &'a Path,
+    cache: &'a Arc<crate::resume_cache::ResumeCache>,
+    control: &'a DownloadCancellation,
+    started: Instant,
+}
+
 pub enum ClaimResult {
     Waiting,
     Granted { token: String, device: DeviceInfo },
@@ -763,7 +860,14 @@ impl TrustedSession {
         destination: &Path,
         private_cache: &Path,
     ) -> Result<TransferReceipt> {
-        self.download_resumable_with_progress(token, relative_path, destination, private_cache, |_| {}).await
+        self.download_resumable_with_progress(
+            token,
+            relative_path,
+            destination,
+            private_cache,
+            |_| {},
+        )
+        .await
     }
 
     pub async fn download_resumable_with_progress(
@@ -772,51 +876,157 @@ impl TrustedSession {
         relative_path: &str,
         destination: &Path,
         private_cache: &Path,
-        mut report: impl FnMut(DownloadProgress) + Send,
+        report: impl FnMut(DownloadProgress) + Send,
     ) -> Result<TransferReceipt> {
-        use crate::resume_cache::{ResumeCache, ResumeManifest};
+        self.download_resumable_cancellable_with_progress(
+            token,
+            relative_path,
+            destination,
+            private_cache,
+            &DownloadCancellation::new(),
+            report,
+        )
+        .await
+    }
+
+    /// Cancellable local API. The network protocol and authenticated digest
+    /// remain identical to the existing resumable API. Only this job's
+    /// locked private scope is cleared on explicit cancellation.
+    pub async fn download_resumable_cancellable_with_progress(
+        &self,
+        token: &str,
+        relative_path: &str,
+        destination: &Path,
+        private_cache: &Path,
+        control: &DownloadCancellation,
+        report: impl FnMut(DownloadProgress) + Send,
+    ) -> Result<TransferReceipt> {
+        use crate::resume_cache::ResumeCache;
         let started = Instant::now();
-        let mut transport = PathObservation::new();
-        transport.sample(&self.conn);
         let directory = destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        tokio::fs::create_dir_all(directory).await?;
-        let destination_parent = directory.to_path_buf();
-        let root = private_cache.to_path_buf();
-        let node = self.conn.remote_id().to_string();
-        let credential = token.to_owned();
-        let path = relative_path.to_owned();
-        let mut cache = tokio::task::spawn_blocking(move || {
-            ResumeCache::open_for_download(&root, &node, &credential, &path, &destination_parent)
-        })
-        .await??;
-        for attempt in 0..2 {
-            let (loaded, offset, previous) = tokio::task::spawn_blocking(move || {
-                let (offset, previous) = cache.load()?;
-                Ok::<_, anyhow::Error>((cache, offset, previous))
+        let opened = async {
+            control.check()?;
+            tokio::fs::create_dir_all(directory).await?;
+            control.check()?;
+            let destination_parent = directory.to_path_buf();
+            let root = private_cache.to_path_buf();
+            let node = self.conn.remote_id().to_string();
+            let credential = token.to_owned();
+            let path = relative_path.to_owned();
+            // Do not select/drop a filesystem task on cancellation: it can
+            // acquire the scope or create files after its join handle drops.
+            tokio::task::spawn_blocking(move || {
+                ResumeCache::open_for_download(
+                    &root,
+                    &node,
+                    &credential,
+                    &path,
+                    &destination_parent,
+                )
             })
-            .await??;
-            cache = loaded;
-            let (mut send, mut recv) = self.conn.open_bi().await?;
-            write_frame(
-                &mut send,
-                &Request::ResumeDownload {
-                    token: token.to_owned(),
-                    relative_path: relative_path.to_owned(),
-                    offset,
-                    version: if offset > 0 {
-                        previous.as_ref().map(|m| m.version.clone())
-                    } else {
-                        None
-                    },
+            .await?
+        }
+        .await;
+
+        let cache = match opened {
+            Ok(cache) => Arc::new(cache),
+            Err(error) => {
+                // No acquired scope means no new staging owned by this job.
+                return Err(if control.cancellation_won_failure() {
+                    DownloadCancelled.into()
+                } else {
+                    error
+                });
+            }
+        };
+
+        let result = self
+            .download_in_locked_cache(
+                LockedDownload {
+                    token,
+                    relative_path,
+                    destination,
+                    cache: &cache,
+                    control,
+                    started,
                 },
-                REQUEST_LIMIT,
+                report,
             )
-            .await?;
+            .await;
+        match result {
+            Ok(receipt) => {
+                control.finish();
+                Ok(receipt)
+            }
+            Err(error) => {
+                // A failure and cancellation contend at the same state gate.
+                // If cancel won, close and clear the exact scope while still
+                // holding its lock, and wait for the blocking work to finish.
+                if control.cancellation_won_failure() {
+                    match tokio::task::spawn_blocking(move || cache.clear()).await {
+                        Ok(Ok(())) => Err(DownloadCancelled.into()),
+                        _ => Err(DownloadCancelCleanupFailed.into()),
+                    }
+                } else {
+                    // Network interruption still retains a valid private
+                    // resumable prefix; publication failure preserves the
+                    // destination and verified staged file.
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    async fn download_in_locked_cache(
+        &self,
+        download: LockedDownload<'_>,
+        mut report: impl FnMut(DownloadProgress) + Send,
+    ) -> Result<TransferReceipt> {
+        use crate::resume_cache::ResumeManifest;
+        let LockedDownload {
+            token,
+            relative_path,
+            destination,
+            cache,
+            control,
+            started,
+        } = download;
+        let mut transport = PathObservation::new();
+        transport.sample(&self.conn);
+        for attempt in 0..2 {
+            control.check()?;
+            let handle = cache.clone();
+            let (offset, previous) = tokio::task::spawn_blocking(move || handle.load()).await??;
+            control.check()?;
+            let (mut send, mut recv) = control
+                .network(async { Ok(self.conn.open_bi().await?) })
+                .await?;
+            let request = Request::ResumeDownload {
+                token: token.to_owned(),
+                relative_path: relative_path.to_owned(),
+                offset,
+                version: if offset > 0 {
+                    previous.as_ref().map(|m| m.version.clone())
+                } else {
+                    None
+                },
+            };
+            if let Err(error) = control
+                .network(write_frame(&mut send, &request, REQUEST_LIMIT))
+                .await
+            {
+                // Noq SendStream::Drop otherwise finishes a partial request.
+                // Reset this stream only; never close the shared endpoint.
+                let _ = send.reset(0u32.into());
+                return Err(error);
+            }
             send.finish()?;
-            let response = read_frame::<Response>(&mut recv, RESPONSE_LIMIT).await?;
+            let response = control
+                .network(read_frame::<Response>(&mut recv, RESPONSE_LIMIT))
+                .await?;
             let (size, version) = match response {
                 Response::ResumeFileData {
                     size_bytes,
@@ -825,24 +1035,25 @@ impl TrustedSession {
                 } if returned == offset && size_bytes >= offset => (size_bytes, version),
                 Response::ResumeRejected if offset > 0 && attempt == 0 => {
                     drop(recv);
-                    cache = tokio::task::spawn_blocking(move || {
-                        cache.clear()?;
-                        Ok::<_, anyhow::Error>(cache)
-                    })
-                    .await??;
+                    let handle = cache.clone();
+                    tokio::task::spawn_blocking(move || handle.clear()).await??;
                     continue;
                 }
                 Response::Error { message } => {
-                    let _ = tokio::task::spawn_blocking(move || cache.clear()).await?;
+                    let handle = cache.clone();
+                    tokio::task::spawn_blocking(move || handle.clear()).await??;
                     bail!(message);
                 }
                 _ => {
-                    let _ = tokio::task::spawn_blocking(move || cache.clear()).await?;
+                    let handle = cache.clone();
+                    tokio::task::spawn_blocking(move || handle.clear()).await??;
                     bail!("unexpected resumable file response");
                 }
             };
+            control.check()?;
             if !crate::integrity::is_valid_sha256(&version) {
-                let _ = tokio::task::spawn_blocking(move || cache.clear()).await?;
+                let handle = cache.clone();
+                tokio::task::spawn_blocking(move || handle.clear()).await??;
                 bail!("invalid peer snapshot version");
             }
             const MAX_MOBILE_DOWNLOAD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
@@ -852,58 +1063,90 @@ impl TrustedSession {
             let manifest = ResumeManifest::new(version, size)?;
             if offset > 0 && previous.as_ref() != Some(&manifest) {
                 drop(recv);
-                cache = tokio::task::spawn_blocking(move || {
-                    cache.clear()?;
-                    Ok::<_, anyhow::Error>(cache)
-                })
-                .await??;
+                let handle = cache.clone();
+                tokio::task::spawn_blocking(move || handle.clear()).await??;
                 continue;
             }
-            let (prepared, handle) = tokio::task::spawn_blocking(move || {
-                let handle = cache.prepare(&manifest, offset)?;
-                Ok::<_, anyhow::Error>((cache, handle))
-            })
-            .await??;
-            cache = prepared;
+            let handle = cache.clone();
+            let handle =
+                tokio::task::spawn_blocking(move || handle.prepare(&manifest, offset)).await??;
+            // The blocking prepare has returned and owns no pending writes.
+            // A cancellation that happened during prepare is handled by the
+            // outer scope cleanup after this handle is dropped.
+            control.check()?;
             let mut output = tokio::fs::File::from_std(handle);
             report(DownloadProgress {
-                written_bytes: offset, total_bytes: size, resumed_bytes: offset,
-                phase: if offset == size { DownloadPhase::Verifying } else { DownloadPhase::Receiving },
+                written_bytes: offset,
+                total_bytes: size,
+                resumed_bytes: offset,
+                phase: if offset == size {
+                    DownloadPhase::Verifying
+                } else {
+                    DownloadPhase::Receiving
+                },
             });
-            let verified = receive_resume_body(&mut recv, &mut output, size, offset, |written_bytes| {
-                transport.sample(&self.conn);
-                report(DownloadProgress {
-                    written_bytes, total_bytes: size, resumed_bytes: offset,
-                    phase: if written_bytes == size { DownloadPhase::Verifying } else { DownloadPhase::Receiving },
-                });
-            })
+            let verified = receive_resume_body(
+                &mut recv,
+                &mut output,
+                size,
+                offset,
+                control,
+                |written_bytes| {
+                    transport.sample(&self.conn);
+                    if !control.is_cancelled() {
+                        report(DownloadProgress {
+                            written_bytes,
+                            total_bytes: size,
+                            resumed_bytes: offset,
+                            phase: if written_bytes == size {
+                                DownloadPhase::Verifying
+                            } else {
+                                DownloadPhase::Receiving
+                            },
+                        });
+                    }
+                },
+            )
             .await;
+            // The receive stream stops on Drop even on a cancelled read.
+            drop(recv);
             match verified {
                 Err(error) => {
-                    // Preserve the actual bytes already received, not a claimed count.
+                    // Wait for any buffered file write before releasing its
+                    // handle and the cache lease. Cancellation clears staged
+                    // bytes; a normal interruption retains the valid prefix.
                     let _ = output.flush().await;
+                    drop(output);
                     return Err(error);
                 }
                 Ok(None) => {
                     drop(output);
-                    cache = tokio::task::spawn_blocking(move || {
-                        cache.clear()?;
-                        Ok::<_, anyhow::Error>(cache)
-                    })
-                    .await??;
+                    let handle = cache.clone();
+                    tokio::task::spawn_blocking(move || handle.clear()).await??;
                     if offset > 0 && attempt == 0 {
                         continue;
                     }
                     bail!("peer file SHA-256 or completion check failed");
                 }
                 Ok(Some(digest)) => {
+                    // File synchronization is not a cancellable future. Wait
+                    // for it and close the handle, then let cancellation and
+                    // atomic verified publication contend at one exact gate.
                     output.sync_all().await?;
                     drop(output);
                     let dest = destination.to_path_buf();
-                    tokio::task::spawn_blocking(move || cache.publish(&dest)).await??;
+                    let handle = cache.clone();
+                    let commit = control.clone();
+                    tokio::task::spawn_blocking(move || {
+                        commit.begin_publish()?;
+                        handle.publish(&dest)
+                    })
+                    .await??;
                     transport.sample(&self.conn);
                     report(DownloadProgress {
-                        written_bytes: size, total_bytes: size, resumed_bytes: offset,
+                        written_bytes: size,
+                        total_bytes: size,
+                        resumed_bytes: offset,
                         phase: DownloadPhase::Published,
                     });
                     return Ok(TransferReceipt {
@@ -960,22 +1203,28 @@ async fn receive_resume_body<
     output: &mut F,
     size: u64,
     offset: u64,
+    control: &DownloadCancellation,
     mut sample: impl FnMut(u64),
 ) -> Result<Option<String>> {
     let mut hash = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     let mut prefix = offset;
     while prefix > 0 {
+        control.check()?;
         let want = prefix.min(buffer.len() as u64) as usize;
         output.read_exact(&mut buffer[..want]).await?;
+        control.check()?;
         hash.update(&buffer[..want]);
         prefix -= want as u64;
     }
     // Tokio File may buffer read-ahead; explicitly place the write cursor.
+    control.check()?;
     output.seek(std::io::SeekFrom::Start(offset)).await?;
+    control.check()?;
     let mut remaining = size - offset;
     let mut first = true;
     while remaining > 0 {
+        control.check()?;
         let want = remaining.min(buffer.len() as u64) as usize;
         // Sender must hash the skipped prefix before its first suffix byte.
         let wait = if first && offset > 0 {
@@ -983,32 +1232,50 @@ async fn receive_resume_body<
         } else {
             Duration::from_secs(60)
         };
-        let count = timeout(wait, recv.read(&mut buffer[..want])).await??;
+        let count = control
+            .network(async { Ok(timeout(wait, recv.read(&mut buffer[..want])).await??) })
+            .await?;
         if count == 0 {
             bail!("resumable transfer interrupted");
         }
         first = false;
         hash.update(&buffer[..count]);
+        // Never cancel a file write future mid-flight.
         output.write_all(&buffer[..count]).await?;
+        control.check()?;
         remaining -= count as u64;
         sample(size - remaining);
+        control.check()?;
     }
+    control.check()?;
     output.flush().await?;
+    control.check()?;
     let expected = crate::integrity::sha256_hex(&hash.finalize().into());
     let wait = if offset > 0 && size == offset {
         Duration::from_secs(300)
     } else {
         HEADER_TIMEOUT
     };
-    let complete = read_frame_with_timeout::<Response>(recv, RESPONSE_LIMIT, wait).await?;
+    let complete = control
+        .network(read_frame_with_timeout::<Response>(
+            recv,
+            RESPONSE_LIMIT,
+            wait,
+        ))
+        .await?;
     if !matches!(complete,Response::FileComplete{sha256} if crate::integrity::is_valid_sha256(&sha256) && sha256==expected)
     {
         return Ok(None);
     }
     let mut extra = [0u8; 1];
-    if timeout(HEADER_TIMEOUT, recv.read(&mut extra)).await?? != 0 {
+    if control
+        .network(async { Ok(timeout(HEADER_TIMEOUT, recv.read(&mut extra)).await??) })
+        .await?
+        != 0
+    {
         return Ok(None);
     }
+    control.check()?;
     Ok(Some(expected))
 }
 
@@ -1017,10 +1284,10 @@ async fn check_file_auth(
     peer: NodeId,
     token: &str,
     op: FileOperation,
-) -> Result<(), Response> {
+) -> Result<ActivityGuard, Response> {
     let mut state = owner.lock().await;
     if state.registry.authorize(peer, token, op) {
-        return Ok(());
+        return Ok(state.begin_activity(peer, op));
     }
     let limited = state.auth_failures.record_failure(peer, Instant::now());
     let count = state.auth_failures.window_failures();
@@ -1107,9 +1374,11 @@ async fn handle<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
         }
 
         Request::List { token } => {
-            if let Err(response) = check_file_auth(owner, peer, &token, FileOperation::List).await {
-                response
-            } else if let Some(sb) = sandbox.read().await.as_ref().cloned() {
+            let _activity = match check_file_auth(owner, peer, &token, FileOperation::List).await {
+                Ok(activity) => activity,
+                Err(response) => return write_frame(send, &response, RESPONSE_LIMIT).await,
+            };
+            if let Some(sb) = sandbox.read().await.as_ref().cloned() {
                 match tokio::task::spawn_blocking(move || list_safely(&sb)).await? {
                     Ok(entries) => match list_pages(entries) {
                         Ok(pages) => {
@@ -1153,11 +1422,12 @@ async fn handle<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
                 } => (token, relative_path, Some((offset, version))),
                 _ => unreachable!(),
             };
-            if let Err(response) =
-                check_file_auth(owner, peer, &token, FileOperation::Download).await
-            {
-                response
-            } else if let Some(sb) = sandbox.read().await.as_ref().cloned() {
+            let _activity =
+                match check_file_auth(owner, peer, &token, FileOperation::Download).await {
+                    Ok(activity) => activity,
+                    Err(response) => return write_frame(send, &response, RESPONSE_LIMIT).await,
+                };
+            if let Some(sb) = sandbox.read().await.as_ref().cloned() {
                 send_verified_p2p_file(send, owner, peer, &token, sb, relative_path, resume)
                     .await?;
                 return Ok(());
@@ -1460,6 +1730,167 @@ mod tests {
         })
         .is_err());
     }
+    #[tokio::test]
+    async fn activity_only_tracks_authorized_requests_and_guard_drop_revocation() {
+        let temp = tempfile::tempdir().unwrap();
+        let peer = SecretKey::from_bytes(&[17; 32]).public();
+        let stranger = SecretKey::from_bytes(&[18; 32]).public();
+        let mut owner = OwnerDeviceState::open(temp.path().join("registry.json")).unwrap();
+        let invite = owner.issue_invite().unwrap();
+        let req = owner
+            .pairing
+            .request(&invite.code, peer, "Phone", Instant::now())
+            .unwrap();
+        owner
+            .approve(&req.request_id, DevicePermissions::READ_ONLY)
+            .unwrap();
+        let grant = owner
+            .registry
+            .claim(&mut owner.pairing, &req.request_id, peer, Instant::now())
+            .unwrap();
+        let owner = Mutex::new(owner);
+        assert!(
+            check_file_auth(&owner, stranger, &grant.token, FileOperation::Download)
+                .await
+                .is_err()
+        );
+        assert!(owner
+            .lock()
+            .await
+            .activity(stranger)
+            .last_access_seconds_ago
+            .is_none());
+        assert!(owner
+            .lock()
+            .await
+            .activity(peer)
+            .last_access_seconds_ago
+            .is_none());
+        let list = match check_file_auth(&owner, peer, &grant.token, FileOperation::List).await {
+            Ok(v) => v,
+            Err(_) => panic!("authorized list rejected"),
+        };
+        assert!(owner
+            .lock()
+            .await
+            .activity(peer)
+            .last_access_seconds_ago
+            .is_some());
+        drop(list);
+        let download =
+            match check_file_auth(&owner, peer, &grant.token, FileOperation::Download).await {
+                Ok(v) => v,
+                Err(_) => panic!("authorized download rejected"),
+            };
+        assert_eq!(
+            owner.lock().await.activity(peer).active_download_requests,
+            1
+        );
+        drop(download);
+        assert_eq!(
+            owner.lock().await.activity(peer).active_download_requests,
+            0
+        );
+        let cancelled =
+            match check_file_auth(&owner, peer, &grant.token, FileOperation::Download).await {
+                Ok(v) => v,
+                Err(_) => panic!("authorized download rejected"),
+            };
+        assert!(owner.lock().await.revoke(peer).unwrap());
+        drop(cancelled);
+        assert!(owner
+            .lock()
+            .await
+            .activity(peer)
+            .last_access_seconds_ago
+            .is_none());
+        assert!(
+            check_file_auth(&owner, peer, &grant.token, FileOperation::Download)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn old_guards_do_not_change_activity_after_revoke_and_repair_same_node() {
+        fn enroll(owner: &mut OwnerDeviceState, peer: NodeId) -> String {
+            let invite = owner.issue_invite().unwrap();
+            let req = owner
+                .pairing
+                .request(&invite.code, peer, "Phone", Instant::now())
+                .unwrap();
+            owner
+                .approve(&req.request_id, DevicePermissions::READ_ONLY)
+                .unwrap();
+            owner
+                .registry
+                .claim(&mut owner.pairing, &req.request_id, peer, Instant::now())
+                .unwrap()
+                .token
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let peer = SecretKey::from_bytes(&[19; 32]).public();
+        let mut owner = OwnerDeviceState::open(temp.path().join("registry.json")).unwrap();
+        let old_token = enroll(&mut owner, peer);
+        let owner = Mutex::new(owner);
+        let old_download = check_file_auth(&owner, peer, &old_token, FileOperation::Download)
+            .await
+            .ok()
+            .expect("old download authorized");
+        let old_list = check_file_auth(&owner, peer, &old_token, FileOperation::List)
+            .await
+            .ok()
+            .expect("old list authorized");
+
+        let new_token = {
+            let mut state = owner.lock().await;
+            assert!(state.revoke(peer).unwrap());
+            assert!(state.activity(peer).last_access_seconds_ago.is_none());
+            enroll(&mut state, peer)
+        };
+        assert!(
+            check_file_auth(&owner, peer, &old_token, FileOperation::Download)
+                .await
+                .is_err()
+        );
+        let new_download = check_file_auth(&owner, peer, &new_token, FileOperation::Download)
+            .await
+            .ok()
+            .expect("new download authorized");
+
+        // A stale completion must change neither the count nor last access.
+        let state = owner.lock().await;
+        let unchanged = Instant::now() - Duration::from_secs(30);
+        state
+            .activities
+            .lock()
+            .unwrap()
+            .get_mut(&peer)
+            .unwrap()
+            .last_access = unchanged;
+        drop(old_download);
+        drop(old_list);
+        {
+            let values = state.activities.lock().unwrap();
+            let value = values.get(&peer).unwrap();
+            assert_eq!(value.active_download_requests, 1);
+            assert_eq!(value.last_access, unchanged);
+        }
+        drop(new_download);
+        assert_eq!(state.activity(peer).active_download_requests, 0);
+        assert!(
+            state
+                .activities
+                .lock()
+                .unwrap()
+                .get(&peer)
+                .unwrap()
+                .last_access
+                > unchanged
+        );
+    }
+
     async fn local_node(seed: u8) -> TrustedP2pNode {
         let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(SecretKey::from_bytes(&[seed; 32]))
@@ -1842,28 +2273,265 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"previous verified");
         let mut observed = Vec::new();
         let receipt = session
-            .download_resumable_with_progress("fixture-token", "a", &dest, &cache, |p| observed.push(p))
+            .download_resumable_with_progress("fixture-token", "a", &dest, &cache, |p| {
+                observed.push(p)
+            })
             .await
             .unwrap();
         assert_eq!(observed.first().unwrap().written_bytes, prefix as u64);
         assert_eq!(observed.last().unwrap().phase, DownloadPhase::Published);
-        assert!(observed.iter().all(|p| p.written_bytes<=p.total_bytes && p.resumed_bytes==prefix as u64));
-        assert!(observed.windows(2).all(|w| w[0].written_bytes<=w[1].written_bytes));
+        assert!(observed
+            .iter()
+            .all(|p| p.written_bytes <= p.total_bytes && p.resumed_bytes == prefix as u64));
+        assert!(observed
+            .windows(2)
+            .all(|w| w[0].written_bytes <= w[1].written_bytes));
         assert_eq!(observed.last().unwrap().written_bytes, bytes.len() as u64);
         assert_eq!(receipt.resumed_bytes, prefix as u64);
         assert_eq!(receipt.sha256, digest);
         assert_eq!(std::fs::read(dest).unwrap(), bytes);
         assert!(receipt.transport.observed_direct);
         if large {
-            println!("LARGE_P2P_METRICS {}", serde_json::json!({
-                "scope":"isolated localhost direct QUIC, actual interrupted body and native cache",
-                "file_bytes": size, "prefix_bytes": prefix, "suffix_bytes": size-prefix,
-                "sha256_matched":true,"elapsed_ms":lab_start.elapsed().as_millis()
-            }));
+            println!(
+                "LARGE_P2P_METRICS {}",
+                serde_json::json!({
+                    "scope":"isolated localhost direct QUIC, actual interrupted body and native cache",
+                    "file_bytes": size, "prefix_bytes": prefix, "suffix_bytes": size-prefix,
+                    "sha256_matched":true,"elapsed_ms":lab_start.elapsed().as_millis()
+                })
+            );
         }
         phone.close().await;
         pc.close().await;
         task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "isolated real QUIC cancellation and atomic publication lab"]
+    async fn real_p2p_cancellation_cleans_only_owned_scope_and_preserves_publication() {
+        use crate::resume_cache::{ResumeCache, ResumeManifest};
+        use std::io::Write as _;
+        let pc = Arc::new(TrustedP2pNode::bind_from_bytes(&[215u8; 32]).await.unwrap());
+        let port = pc
+            .endpoint
+            .bound_sockets()
+            .iter()
+            .find(|a| a.is_ipv4())
+            .unwrap()
+            .port();
+        let addr = format!("127.0.0.1:{port}");
+        let id = pc.node_id().to_string();
+        let bytes: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        let version = "a".repeat(64);
+        let digest = crate::integrity::sha256_hex(&Sha256::digest(&bytes).into());
+        let (header_started, header_ready) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn({
+            let pc = pc.clone();
+            let bytes = bytes.clone();
+            let version = version.clone();
+            let digest = digest.clone();
+            async move {
+                let conn = pc.endpoint.accept().await.unwrap().await.unwrap();
+                let mut header_started = Some(header_started);
+                for attempt in 0..4 {
+                    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                    let Request::ResumeDownload {
+                        offset,
+                        version: requested,
+                        ..
+                    } = read_frame(&mut recv, REQUEST_LIMIT).await.unwrap()
+                    else {
+                        panic!("unexpected request")
+                    };
+                    // Explicit cancellation must remove a partial. A retry
+                    // over the same connection must restart at zero.
+                    assert_eq!(offset, 0);
+                    assert_eq!(requested, None);
+                    if attempt == 0 {
+                        header_started.take().unwrap().send(()).unwrap();
+                    } else {
+                        write_frame(
+                            &mut send,
+                            &Response::ResumeFileData {
+                                size_bytes: bytes.len() as u64,
+                                offset,
+                                version: version.clone(),
+                            },
+                            RESPONSE_LIMIT,
+                        )
+                        .await
+                        .unwrap();
+                        if attempt == 1 {
+                            send.write_all(&bytes[..64 * 1024]).await.unwrap();
+                        } else {
+                            send.write_all(&bytes).await.unwrap();
+                        }
+                    }
+                    if attempt < 3 {
+                        // Intentionally leave head/body/completion blocked.
+                        // Cancellation must stop just this stream.
+                        assert!(tokio::time::timeout(Duration::from_secs(5), send.stopped())
+                            .await
+                            .expect("receiver did not stop cancelled stream")
+                            .unwrap()
+                            .is_some());
+                    } else {
+                        write_frame(
+                            &mut send,
+                            &Response::FileComplete {
+                                sha256: digest.clone(),
+                            },
+                            RESPONSE_LIMIT,
+                        )
+                        .await
+                        .unwrap();
+                        send.finish().unwrap();
+                    }
+                }
+                let _ = conn.closed().await;
+            }
+        });
+        let phone = TrustedP2pNode::bind_from_bytes(&[216u8; 32]).await.unwrap();
+        let session = phone.connect_by_id(&id, &[addr]).await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let cache_root = root.path().join("p2p-resume");
+        let dest = root.path().join("already-verified.bin");
+        std::fs::write(&dest, b"prior valid file").unwrap();
+        // Another valid resumable scope is deliberately left in the same
+        // cache root. A cancel must not sweep it.
+        {
+            let cache = ResumeCache::open(&cache_root, &id, "fixture-token", "other").unwrap();
+            let mut file = cache
+                .prepare(&ResumeManifest::new(version.clone(), 8).unwrap(), 0)
+                .unwrap();
+            file.write_all(b"keep").unwrap();
+            file.sync_all().unwrap();
+        }
+
+        let control = DownloadCancellation::new();
+        let request = control.clone();
+        let cancel_header = tokio::spawn(async move {
+            header_ready.await.unwrap();
+            assert!(request.request_cancel());
+        });
+        let first = tokio::time::timeout(
+            Duration::from_secs(3),
+            session.download_resumable_cancellable_with_progress(
+                "fixture-token",
+                "a",
+                &dest,
+                &cache_root,
+                &control,
+                |_| panic!("no progress expected before response"),
+            ),
+        )
+        .await
+        .expect("cancelled header read did not wake")
+        .unwrap_err();
+        assert!(first.downcast_ref::<DownloadCancelled>().is_some());
+        cancel_header.await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"prior valid file");
+        // Immediate lock reacquisition confirms cleanup is complete.
+        assert_eq!(
+            ResumeCache::open(&cache_root, &id, "fixture-token", "a")
+                .unwrap()
+                .load()
+                .unwrap()
+                .0,
+            0
+        );
+
+        for wanted in [DownloadPhase::Receiving, DownloadPhase::Verifying] {
+            let control = DownloadCancellation::new();
+            let request = control.clone();
+            let (progress_ready, received) = tokio::sync::oneshot::channel();
+            let mut progress_ready = Some(progress_ready);
+            let cancel_read = tokio::spawn(async move {
+                received.await.unwrap();
+                // Receiver enters the next body/trailer read before the
+                // cancellation request; the peer deliberately stalls there.
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                assert!(request.request_cancel());
+                assert!(request.request_cancel());
+            });
+            let mut observed = Vec::new();
+            let err = tokio::time::timeout(
+                Duration::from_secs(3),
+                session.download_resumable_cancellable_with_progress(
+                    "fixture-token",
+                    "a",
+                    &dest,
+                    &cache_root,
+                    &control,
+                    |p| {
+                        observed.push(p);
+                        if p.written_bytes > 0 && p.phase == wanted {
+                            if let Some(signal) = progress_ready.take() {
+                                signal.send(()).unwrap();
+                            }
+                        }
+                    },
+                ),
+            )
+            .await
+            .expect("cancelled body/completion read did not wake")
+            .unwrap_err();
+            cancel_read.await.unwrap();
+            assert!(err.downcast_ref::<DownloadCancelled>().is_some());
+            assert_eq!(observed.last().unwrap().phase, wanted);
+            assert!(observed.iter().all(|p| p.phase != DownloadPhase::Published));
+            assert_eq!(std::fs::read(&dest).unwrap(), b"prior valid file");
+            assert_eq!(
+                ResumeCache::open(&cache_root, &id, "fixture-token", "a")
+                    .unwrap()
+                    .load()
+                    .unwrap()
+                    .0,
+                0
+            );
+        }
+        assert_eq!(
+            ResumeCache::open(&cache_root, &id, "fixture-token", "other")
+                .unwrap()
+                .load()
+                .unwrap()
+                .0,
+            4
+        );
+
+        let control = DownloadCancellation::new();
+        let receipt = session
+            .download_resumable_cancellable_with_progress(
+                "fixture-token",
+                "a",
+                &dest,
+                &cache_root,
+                &control,
+                |p| {
+                    if p.phase == DownloadPhase::Published {
+                        // Once verified publication won, cancellation is too late.
+                        assert!(!control.request_cancel());
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.resumed_bytes, 0);
+        assert_eq!(receipt.size_bytes, bytes.len() as u64);
+        assert_eq!(receipt.sha256, digest);
+        assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+        assert!(!control.request_cancel());
+        assert_eq!(
+            ResumeCache::open(&cache_root, &id, "fixture-token", "other")
+                .unwrap()
+                .load()
+                .unwrap()
+                .0,
+            4
+        );
+        phone.close().await;
+        peer.await.unwrap();
+        pc.close().await;
     }
 
     #[tokio::test]
@@ -2887,12 +3555,15 @@ mod tests {
         assert!(resumed.transport.observed_relay);
         assert_eq!(std::fs::read(second).unwrap(), fixture);
         if large {
-            println!("LARGE_P2P_METRICS {}", serde_json::json!({
-                "scope":"isolated forced private HTTPS relay, relay restart and native cache",
-                "file_bytes":fixture.len(),"prefix_bytes":relay_prefix,
-                "suffix_bytes":fixture.len()-relay_prefix,"sha256_matched":true,
-                "restart_resume_elapsed_ms":large_resume_start.elapsed().as_millis()
-            }));
+            println!(
+                "LARGE_P2P_METRICS {}",
+                serde_json::json!({
+                    "scope":"isolated forced private HTTPS relay, relay restart and native cache",
+                    "file_bytes":fixture.len(),"prefix_bytes":relay_prefix,
+                    "suffix_bytes":fixture.len()-relay_prefix,"sha256_matched":true,
+                    "restart_resume_elapsed_ms":large_resume_start.elapsed().as_millis()
+                })
+            );
         }
         assert!(owner.lock().await.revoke(phone_id).unwrap());
         assert!(reconnected.list(&token).await.is_err());

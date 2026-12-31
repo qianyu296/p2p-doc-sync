@@ -49,6 +49,8 @@ jobs:
         run: cargo test --locked -p shared-core trusted_p2p::tests::real_large_directory_listing_multiple_frames -- --ignored --nocapture
       - name: Actual QUIC resumable file suffix and version binding
         run: cargo test --locked -p shared-core trusted_p2p::tests::real_p2p_resume_only_suffix_and_version_binding -- --ignored --nocapture
+      - name: Real P2P cancellation waits for owned cleanup and preserves publication
+        run: cargo test --locked -p shared-core trusted_p2p::tests::real_p2p_cancellation_cleans_only_owned_scope_and_preserves_publication -- --ignored --nocapture
       - name: Actual native P2P incomplete stream cache and resumed bytes
         run: cargo test --locked -p shared-core trusted_p2p::tests::real_interrupted_native_resume_persists_partial_and_retries -- --ignored --nocapture
       - name: Verify fail-closed relay deployment preflight

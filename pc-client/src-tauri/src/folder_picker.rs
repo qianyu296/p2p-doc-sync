@@ -37,7 +37,9 @@ fn cancelled(hr: HRESULT) -> bool {
     hr == HRESULT(0x8007_04c7_u32 as i32) // HRESULT_FROM_WIN32(ERROR_CANCELLED)
 }
 
-pub fn choose(owner: isize) -> Result<Option<String>, String> {
+pub fn choose(owner: isize) -> Result<Option<String>, String> { choose_mode(owner, false) }
+pub fn choose_download(owner: isize) -> Result<Option<String>, String> { choose_mode(owner, true) }
+fn choose_mode(owner: isize, download: bool) -> Result<Option<String>, String> {
     if PICKER_OPEN
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -62,7 +64,7 @@ pub fn choose(owner: isize) -> Result<Option<String>, String> {
             )
             .map_err(|_| "无法设置文件夹选择模式")?;
         dialog
-            .SetTitle(w!("选择要共享的文件夹"))
+            .SetTitle(if download { w!("选择存档文件的保存位置（不会覆盖现有文件）") } else { w!("选择要共享的文件夹") })
             .map_err(|_| "无法设置文件夹选择器")?;
         match dialog.Show(Some(HWND(owner as *mut core::ffi::c_void))) {
             Ok(()) => {}

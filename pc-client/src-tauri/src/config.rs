@@ -239,9 +239,29 @@ pub fn validate_archive_settings(url: &str, token: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Saved configuration only; never infer archive access from unsaved inputs or
+/// the default loopback URL. LAN P2P is independent of archive credentials.
+pub fn archive_is_configured(cfg: &PcConfig) -> bool {
+    !cfg.config_read_only && validate_archive_settings(&cfg.server_url, &cfg.auth_token).is_ok()
+}
+
+pub const ARCHIVE_SETUP_REQUIRED: &str = "当前为纯局域网 P2P 模式；如需存档服务，请先在设置 → 高级连接设置 → 存档服务保存管理员配置";
+
+pub fn require_saved_archive_settings(cfg: &PcConfig) -> Result<(), String> {
+    if archive_is_configured(cfg) { Ok(()) } else { Err(ARCHIVE_SETUP_REQUIRED.into()) }
+}
+
 /// Encode every archive path component exactly once. Never let a filename
 /// become a URL fragment/query or let dot segments change the target.
 pub fn archive_file_url(base: &str, relative: &str) -> Result<reqwest::Url, String> {
+    archive_url_for(base, relative, false)
+}
+
+pub fn archive_download_url(base: &str, relative: &str) -> Result<reqwest::Url, String> {
+    archive_url_for(base, relative, true)
+}
+
+fn archive_url_for(base: &str, relative: &str, verified_download: bool) -> Result<reqwest::Url, String> {
     validate_archive_url(base)?;
     let mut url = reqwest::Url::parse(base).map_err(|e| e.to_string())?;
     let relative = relative.trim_start_matches('/');
@@ -252,11 +272,12 @@ pub fn archive_file_url(base: &str, relative: &str) -> Result<reqwest::Url, Stri
     {
         return Err("无效归档路径".into());
     }
-    url.path_segments_mut()
-        .map_err(|_| "无效归档 URL")?
-        .pop_if_empty()
-        .extend(["api", "files"])
-        .extend(segments);
+    {
+        let mut target=url.path_segments_mut().map_err(|_| "无效归档 URL")?;
+        target.pop_if_empty().extend(["api", "files"]);
+        if verified_download { target.push("download-verified"); }
+        target.extend(segments);
+    }
     Ok(url)
 }
 
@@ -275,6 +296,17 @@ pub fn archive_client() -> Result<reqwest::Client, reqwest::Error> {
         .build()?;
     let _ = CLIENT.set(built.clone());
     Ok(CLIENT.get().cloned().unwrap_or(built))
+}
+
+/// Deliberate user-driven archive download: enough time for a slow 10 GiB
+/// transfer with bounded stalled connections and no credential redirects.
+pub fn archive_download_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(6 * 3600))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
 }
 
 fn build_upload_http_client(
@@ -329,6 +361,26 @@ pub fn archive_upload_chunk_client() -> Result<reqwest::Client, reqwest::Error> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_mode_requires_valid_saved_credentials_and_readable_config() {
+        let mut cfg=PcConfig::default();
+        assert!(!archive_is_configured(&cfg));
+        assert_eq!(require_saved_archive_settings(&cfg).unwrap_err(), ARCHIVE_SETUP_REQUIRED);
+        cfg.server_url="https://archive.example.test".into();
+        cfg.auth_token="short".into();
+        assert!(!archive_is_configured(&cfg));
+        cfg.auth_token="ca8b12659de347f087c20a91b36d5f4e235780cab149d6ef98c7231be05648fa".into();
+        assert!(archive_is_configured(&cfg));
+        cfg.config_read_only=true;
+        assert!(!archive_is_configured(&cfg));
+        cfg.config_read_only=false;
+        cfg.server_url="http://example.test".into();
+        assert!(!archive_is_configured(&cfg));
+        cfg.server_url="http://127.0.0.1:8080".into();
+        assert!(archive_is_configured(&cfg));
+    }
+
     #[test]
     fn corrupt_configuration_is_never_overwritten_by_fallback_defaults() {
         let dir = tempfile::tempdir().unwrap();

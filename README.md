@@ -1,5 +1,170 @@
 # P2P Doc Sync
 
+## 服务端 Docker Compose 部署（推荐容器方式）
+
+与下文源码/systemd 方式二选一，客户端仍不需要下载服务器安装包。Docker 方式在首次构建镜像时编译源码，宿主机不必安装 Rust；之后使用已有镜像启动/重启，不会重复编译。升级源码时才需要重新构建。当前未发布官方镜像仓库，不能直接 `docker pull` 本项目镜像。
+
+### 首次启动
+
+适用于常规 rootful Linux Docker Engine + Compose V2（宿主网络），以及已安装 Python 3、Nginx 的服务器。先检查 8080 是否已被原生归档服务占用；已有归档数据请先看下方迁移说明，不要新建一套凭据后误以为旧数据被迁移。
+
+从当前包含 Docker 配置的源码 checkout 根目录执行：
+
+```sh
+sudo python3 docker-archive-init.py
+sudo docker compose config --quiet
+sudo docker compose up -d --build --wait --wait-timeout 120
+sudo docker compose ps
+```
+
+初始化脚本只允许对全新目录执行，生成随机管理员凭据，不打印、不覆盖已存在的配置。管理员凭据通过本机受保护方式读取 `/etc/p2p-doc-sync/docker-archive.env`，只给 Windows 管理员端；手机仍使用独立设备凭据。切勿把原始配置、`docker inspect` 的环境变量或未脱敏的 `docker compose config` 输出发给其他人。
+
+| 项目 | 默认值 |
+| --- | --- |
+| 工作数据（文件） | `/var/lib/p2p-doc-sync-docker/archive` |
+| 私有状态（设备授权、历史、断点等） | `/var/lib/p2p-doc-sync-docker/private-state` |
+| 令牌配置 | `/etc/p2p-doc-sync/docker-archive.env`（root 0600） |
+| 归档 HTTP | `127.0.0.1:8080`（只允许本机） |
+| 外网入口 | 宿主 Nginx HTTPS 443 或可信 IP HTTPS 端口 |
+
+容器以 UID/GID 10001 运行、只读根文件系统、没有额外权限，数据和私有状态用独立持久挂载。默认不自动清理；不要把它们放到 Git 目录中。默认需 rootful Docker（无 user namespace remap）；rootless/其他平台不在本方案支持范围。
+
+### 日常操作（不重新编译）
+
+```sh
+sudo docker compose up -d --no-build --pull never
+sudo docker compose restart archive
+sudo docker compose logs --tail=50 archive
+sudo docker compose stop archive
+```
+
+不必每次执行所有命令，按需使用启动、重启、查看日志或停止。请先暂停客户端写入再停止/重启。开机自动恢复由 `restart: unless-stopped` 负责（前提是 Docker 服务启用）。`docker compose down` 可删除容器而保留两份宿主机数据；不要自行删除目录、凭据或执行清理卷命令。
+
+### Nginx 与客户端
+
+容器使用 Linux 宿主网络，服务仍严格绑定回环（不映射公网 8080）。沿用下文第 4 节 Nginx HTTPS 配置，代理目标保持 `127.0.0.1:8080`。有域名使用可信域名证书，无域名使用可信且包含 IP SAN 的证书。仅开放 Nginx HTTPS 入口；不允许跳过客户端 TLS 验证。可通过以下命令验证本机健康和未授权拒绝：
+
+```sh
+python3 deploy/archive/preflight.py --probe http://127.0.0.1:8080
+```
+
+然后按下文第 5 节配置 Windows 与手机、验证归档。不要把明文 API 直接暴露到公网。
+
+### 更新、备份、迁移与回滚
+
+1. 升级前在已有 checkout 中记录已运行镜像 ID，保留旧镜像标签（例如 `sudo docker image tag p2p-doc-sync-archive:local p2p-doc-sync-archive:rollback`，若已有该标签，先选择一个新的非冲突名称）。在新 checkout 中拉取明确的版本，核对提交后执行 `sudo docker compose build archive`；构建前不得把管理员凭据导出成构建参数。
+2. 暂停客户端写入，停止旧容器。按[运维手册](OPERATIONS_RUNBOOK.md)取得一致备份：管理员配置、两个数据目录缺一不可。确认备份可恢复后，在新 checkout 中运行 `sudo docker compose up -d --no-build --pull never --wait --wait-timeout 120`。默认 Compose 项目名固定，不能同时运行两个服务指向同一数据目录。
+3. 验收失败时先停止新服务、保留现场和新数据。只有确定数据格式兼容，或恢复了升级前的一致备份，才可使用旧 checkout 和旧镜像，例如 `sudo env ARCHIVE_IMAGE=p2p-doc-sync-archive:rollback docker compose up -d --no-build --pull never`。不得让旧版直接读取可能升级后的状态。
+4. 从之前 systemd 方式迁移时，停止旧归档服务，并禁止其自启；备份旧文件目录、私有状态与管理员配置。不要执行首次初始化再把手机记录忽略掉。将两个数据目录及原随机令牌安全迁移到上述 Docker 路径（数据两子目录 UID/GID 10001、0700；配置 root 0600，保持原配置的清理策略与配额），核对完整性与实际权限后才启动。不可同时运行两种方式。迁移遇到未知旧格式或路径时先在隔离目录测试。
+
+Docker 方式与原生服务共用同一业务代码、同一 HTTPS 和身份验证规则；真实公网部署仍需自行验证。原生部署继续按以下步骤操作。
+
+## 服务端快速开始（Linux 源码部署）
+
+归档服务端不需要下载 EXE、APK 或服务器安装包，也不需要安装 Windows/Android 的构建工具。首次拉取源码，在 Linux 上编译 `archive-server`，之后由 systemd 常驻运行；客户端安装包仅用于 Windows/Android。局域网扫码配对无需归档服务。
+
+### 1. 准备环境并构建
+
+以下以 Debian/Ubuntu、全新服务器为例。先安装 Git、Python 3、Nginx、构建工具和稳定版 Rust/Cargo（Rust 官方工具链）；不要用 root 运行 Cargo。其他发行版请使用对应包管理器。
+
+```sh
+sudo apt update
+sudo apt install -y git python3 nginx build-essential pkg-config libssl-dev ca-certificates
+cargo --version
+```
+
+正式版请将 `REF` 改成与客户端对应的发布 tag。当前测试包对应的源码提交如下（尚未正式发版，不要拉取旧 main 当作本次测试服务端）。
+
+```sh
+REF=55b376a51afe4b64b4c4e31d4336a19b966d49d3
+sudo install -d -m 0755 /opt/p2p-doc-sync/releases
+sudo install -d -m 0755 -o "$(id -un)" "/opt/p2p-doc-sync/releases/$REF"
+git clone --no-checkout https://github.com/qianyu296/p2p-doc-sync.git "/opt/p2p-doc-sync/releases/$REF"
+cd "/opt/p2p-doc-sync/releases/$REF"
+git checkout --detach "$REF"
+git rev-parse HEAD
+CARGO_BUILD_JOBS=1 sh deploy/archive/build-source.sh
+```
+
+构建使用锁定依赖，首次下载依赖并生成服务器本地程序，后续启动不再编译或下载。若目录或已有服务已存在，不覆盖；按完整指南的升级流程处理。
+
+### 2. 首次配置数据目录与管理员凭据
+
+下列步骤仅用于全新部署，已有数据或配置应保留并备份。随机管理员凭据只写入受保护配置，禁止提交到 Git、发给手机或粘贴到聊天。
+
+```sh
+getent passwd p2p-archive >/dev/null || sudo useradd --system --no-create-home --shell /usr/sbin/nologin p2p-archive
+sudo install -d -m 0755 /var/lib/p2p-doc-sync
+sudo install -d -m 0700 -o p2p-archive -g p2p-archive /var/lib/p2p-doc-sync/archive /var/lib/p2p-doc-sync/private-state
+sudo install -d -m 0700 /etc/p2p-doc-sync
+sudo python3 - <<'PYCONFIG'
+import os, secrets
+from pathlib import Path
+p = Path("/etc/p2p-doc-sync/archive.env")
+config = Path("deploy/archive/archive.env.example").read_text(encoding="utf-8")
+assert config.count("ARCHIVE_AUTH_TOKEN=\n") == 1
+config = config.replace("ARCHIVE_AUTH_TOKEN=\n", "ARCHIVE_AUTH_TOKEN=" + secrets.token_hex(32) + "\n")
+os.umask(0o077)
+with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+    f.write(config)
+PYCONFIG
+```
+
+默认归档目录 `/var/lib/p2p-doc-sync/archive`，私有状态 `/var/lib/p2p-doc-sync/private-state`，归档与历史各 10 GiB，另需上传暂存和备份空间。默认不自动清理。配置已存在时脚本拒绝覆盖；如需调整请使用 `sudoedit /etc/p2p-doc-sync/archive.env`。
+
+### 3. 启动、检查和管理服务
+
+以下同样只适用于首次安装，现有 `current` 链接或服务单元不可直接覆盖。
+
+```sh
+sudo ln -sT "/opt/p2p-doc-sync/releases/$REF" /opt/p2p-doc-sync/current
+sudo install -m 0644 deploy/archive/p2p-doc-sync-archive.service /etc/systemd/system/p2p-doc-sync-archive.service
+sudo systemd-analyze verify /etc/systemd/system/p2p-doc-sync-archive.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now p2p-doc-sync-archive
+sudo systemctl status p2p-doc-sync-archive --no-pager
+python3 deploy/archive/preflight.py --probe http://127.0.0.1:8080
+```
+
+日常管理：`sudo systemctl restart p2p-doc-sync-archive`（先暂停同步、避免中断传输）；`sudo journalctl -u p2p-doc-sync-archive -n 50 --no-pager` 查看日志。不要对外分享日志中的文件路径或凭据。
+
+### 4. 配置外部连接（Nginx HTTPS）
+
+| 场景 | 客户端填写 | 反代目标 |
+| --- | --- | --- |
+| 有域名 | `https://archive.example.com`（替换自己的域名） | `127.0.0.1:8080` |
+| 无域名，有可信 IP 证书 | `https://实际公网IP:8443` | `127.0.0.1:8080` |
+| 本机预检 | `http://127.0.0.1:8080`（仅服务器本机） | 无 |
+
+本项目提供 Nginx 配置模板：[archive.conf.example](deploy/archive/nginx/archive.conf.example) 和 [archive-proxy-common.conf](deploy/archive/nginx/archive-proxy-common.conf)。首次配置前确认没有同名配置文件、端口冲突或已有反代；已有配置请先备份并手动合并。
+
+```sh
+sudo install -d -m 0755 /etc/nginx/p2p-doc-sync
+sudo install -m 0644 deploy/archive/nginx/archive-proxy-common.conf /etc/nginx/p2p-doc-sync/archive-proxy-common.conf
+sudo install -m 0644 deploy/archive/nginx/archive.conf.example /etc/nginx/conf.d/p2p-archive.conf
+sudoedit /etc/nginx/conf.d/p2p-archive.conf
+sudo nginx -t
+sudo systemctl reload nginx
+```
+
+将模板中的域名、证书和私钥路径替换为真实值；无域名时同时将监听改为 8443，证书必须包含真实 IP SAN 并受 Windows/Android 系统信任。防火墙只开放选定的 HTTPS 端口；原生 HTTP 8080 只能绑定回环地址，不能直接公网暴露。TLS 未配置完成前仅在服务器本机预检，不能使用跳过证书验证的方式替代。
+
+从测试设备核对 `https://你的域名` 或可信 IP HTTPS 入口可达，并运行 `python3 deploy/archive/preflight.py --probe https://你的域名`（替换实际地址），验证健康接口和未授权请求拒绝。
+
+### 5. 连接电脑和手机，验证归档
+
+1. Windows：设置 → 高级连接设置 → 存档服务，填实际 HTTPS URL 与本机安全读取的管理员凭据，保存服务器配置并刷新状态。
+2. 选择仅含合成测试文件的共享目录，检查并同步；在「文件 → 服务器存档」刷新列表，测试文件夹、下载及修改后的历史版本。
+3. Windows：设备 → 存档设备授权，签发独立手机凭据（默认只读），用手机扫码导入归档配置；需要上传或历史权限时单独明确授权。
+4. 关闭电脑，手机切换网络，确认已经归档的文件仍可读取、保存及分享；未归档文件不应假装可用。
+
+已有部署的升级、备份和回滚，或服务器证书、权限、私网入口的详细说明，请参阅 [完整源码部署指南](SERVER_SOURCE_DEPLOYMENT.md) 和 [运维手册](OPERATIONS_RUNBOOK.md)。不要在运行中的源码目录直接 `git pull` 覆盖程序，升级应重新构建独立 checkout 并备份数据与私有状态。实际公网部署和实体设备验收仍需在自己的环境完成。
+
+
+安装与应用内更新见 [PRODUCT_RELEASE.md](PRODUCT_RELEASE.md)，服务端源码部署见 [SERVER_SOURCE_DEPLOYMENT.md](SERVER_SOURCE_DEPLOYMENT.md)。
+
+服务端无需下载二进制发布包：请从对应 Git tag 按 [归档服务源码部署指南](SERVER_SOURCE_DEPLOYMENT.md) 构建运行，支持 Nginx 域名 HTTPS 或可信 IP 证书 HTTPS 端口。局域网扫码不依赖服务器。
+
 个人私有文档双通道同步与访问工具（Windows Tauri + Flutter/Rust Core + 10GB Archive Server）。
 
 ## 目录结构

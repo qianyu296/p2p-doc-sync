@@ -24,3 +24,7 @@ mobile-app/android/app/src/main/jniLibs/
 .DS_Store
 Thumbs.db
 *.log
+
+# Python tooling cache
+__pycache__/
+*.pyc

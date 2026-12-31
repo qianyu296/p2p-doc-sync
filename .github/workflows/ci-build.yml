@@ -4,14 +4,24 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      sign_for_release:
+        description: "Use protected release-signing credentials (main only, no publication)"
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+env:
+  P2P_SIGNING_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.sign_for_release && 'release' || 'test' }}
+
 jobs:
   windows-build:
-    name: Windows (PC Client + Server + Tests)
+    name: Windows (NSIS setup + internal binaries + tests)
     runs-on: windows-latest
+    environment: ${{ github.event_name == 'workflow_dispatch' && inputs.sign_for_release && 'release-signing' || 'ci-testing' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -24,8 +34,18 @@ jobs:
       - name: Run workspace unit tests
         run: cargo test --locked --workspace
 
-      - name: Build Windows binaries (release)
-        run: cargo build --locked -p archive-server -p pc-client --release
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build signed Windows installer
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.sign_for_release && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ inputs.sign_for_release && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          DOC_SYNC_UPDATER_PUBKEY: ${{ inputs.sign_for_release && vars.P2P_TAURI_UPDATER_PUBKEY || '' }}
+        run: ./scripts/build-windows-installer.ps1
+      - name: Build internal Windows server (release)
+        run: cargo build --locked -p archive-server --release
 
       - name: Inventory exact Windows candidate binaries
         shell: pwsh
@@ -34,6 +54,13 @@ jobs:
           Copy-Item target/release/pc-client.exe,target/release/archive-server.exe dist/windows/
           python artifact_manifest.py create --root dist/windows --kind windows-binaries --repository "$env:GITHUB_REPOSITORY" --sha "$env:GITHUB_SHA" --run-id "$env:GITHUB_RUN_ID" --attempt "$env:GITHUB_RUN_ATTEMPT"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload signed installer and receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/windows-installer/
+          if-no-files-found: error
 
       - name: Upload Windows binaries
         uses: actions/upload-artifact@v4
@@ -76,6 +103,7 @@ jobs:
   android-apk:
     name: Android APK (Flutter + Rust Core)
     runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'workflow_dispatch' && inputs.sign_for_release && 'release-signing' || 'ci-testing' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -194,6 +222,9 @@ jobs:
                   gp.write_text(g, encoding="utf-8")
           PY
 
+      - name: Install native in-place update overlay
+        run: python3 mobile-app/install_android_update_overlay.py
+
       - name: Resolve locked Flutter dependencies before native build
         working-directory: mobile-app
         run: |
@@ -213,9 +244,18 @@ jobs:
         run: |
           git diff --exit-code -- pubspec.yaml pubspec.lock
           flutter analyze --no-pub lib --no-fatal-infos
-          flutter test --no-pub test/download_service_test.dart test/archive_security_test.dart test/identity_vault_test.dart test/secure_credentials_test.dart test/preview_text_test.dart test/product_shell_test.dart
+          flutter test --no-pub
           flutter build apk --no-pub --release --split-per-abi --target-platform android-arm64,android-x64
           git diff --exit-code -- pubspec.yaml pubspec.lock
+
+      - name: Sign both split APKs with one verified certificate
+        env:
+          P2P_ANDROID_KEYSTORE_BASE64: ${{ inputs.sign_for_release && secrets.P2P_ANDROID_KEYSTORE_BASE64 || '' }}
+          P2P_ANDROID_KEYSTORE_PASSWORD: ${{ inputs.sign_for_release && secrets.P2P_ANDROID_KEYSTORE_PASSWORD || '' }}
+          P2P_ANDROID_KEY_ALIAS: ${{ inputs.sign_for_release && secrets.P2P_ANDROID_KEY_ALIAS || '' }}
+          P2P_ANDROID_KEY_PASSWORD: ${{ inputs.sign_for_release && secrets.P2P_ANDROID_KEY_PASSWORD || '' }}
+          P2P_ANDROID_CERT_SHA256: ${{ inputs.sign_for_release && vars.P2P_ANDROID_CERT_SHA256 || '' }}
+        run: bash scripts/sign-android-apks.sh
 
       - name: Verify split APKs
         working-directory: mobile-app
@@ -265,3 +305,10 @@ jobs:
           path: dist/android-x86_64/
           if-no-files-found: error
 
+
+      - name: Upload verified Android signing receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-signing
+          path: dist/android-signing/
+          if-no-files-found: error

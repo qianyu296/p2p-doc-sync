@@ -1,4 +1,4 @@
-use crate::config::{archive_client, archive_upload_client, validate_archive_settings, PcConfig};
+use crate::config::{archive_client, archive_upload_client, require_saved_archive_settings, PcConfig};
 use serde::{Deserialize, Serialize};
 use shared_core::{
     integrity::{is_valid_sha256, sha256_hex},
@@ -108,7 +108,7 @@ async fn bounded_json<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(|_| "历史响应格式不符合预期".into())
 }
 fn root(cfg: &PcConfig) -> Result<String, String> {
-    validate_archive_settings(&cfg.server_url, &cfg.auth_token)?;
+    require_saved_archive_settings(cfg)?;
     Ok(format!(
         "{}/api/admin/history",
         cfg.server_url.trim_end_matches('/')

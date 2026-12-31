@@ -1,0 +1,57 @@
+# Place in an nginx http-context include (e.g. /etc/nginx/conf.d/p2p-archive.conf).
+# Copy archive-proxy-common.conf to /etc/nginx/p2p-doc-sync/archive-proxy-common.conf.
+# Set a real hostname + certificates; use only one of the two ingress options below.
+# HTTPS domain: listen 443 ssl; server_name <your actual DNS hostname>.
+# HTTPS IP: change listen to e.g. 8443 ssl; server_name <your actual IP>,
+# and use a trusted certificate with an IP-address SAN matching that exact IP.
+# For private/VPN-only access, bind listen to the authorized VPN interface address.
+# Never expose 127.0.0.1:8080 directly, proxy plain HTTP from the internet,
+# or disable TLS certificate verification on a client.
+limit_req_zone $binary_remote_addr zone=p2p_archive_rate:10m rate=15r/s;
+limit_conn_zone $binary_remote_addr zone=p2p_archive_conn:10m;
+
+server {
+    listen 443 ssl;
+    server_name archive.example.com;
+    ssl_certificate /etc/ssl/p2p-doc-sync/fullchain.pem;
+    ssl_certificate_key /etc/ssl/p2p-doc-sync/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_tickets off;
+
+    # IP-based protection assumes clients connect directly to nginx. If another
+    # reverse proxy precedes it, explicitly configure trusted real-IP sources.
+    limit_req zone=p2p_archive_rate burst=40 nodelay;
+    limit_req_status 429;
+    limit_conn p2p_archive_conn 16;
+    limit_conn_status 429;
+    client_header_timeout 15s;
+    client_body_timeout 60s;
+    send_timeout 120s;
+    proxy_read_timeout 120s;
+    client_max_body_size 64k;
+    # Avoid recording document paths or query strings in access logs. Protect
+    # error log permissions too: nginx may include request paths during errors.
+    access_log off;
+    error_log /var/log/nginx/p2p-doc-sync-error.log crit;
+
+    location = /api/files/upload {
+        # Legacy single-request upload is supported; normal clients use 4 MiB chunks.
+        # Stream and let the application enforce its exact 10 GiB quota and hash.
+        client_max_body_size 10g;
+        include /etc/nginx/p2p-doc-sync/archive-proxy-common.conf;
+    }
+    location ^~ /api/files/upload-resume/chunk/ {
+        client_max_body_size 4m;
+        include /etc/nginx/p2p-doc-sync/archive-proxy-common.conf;
+    }
+    location ~ ^/api/(files/upload-resume/(start$|finish/)|admin/conflict-preview$|files/download-verified/) {
+        # Expensive verified hash/history tasks can be idle during computation.
+        # Override the server-level proxy_read_timeout for these routes only.
+        proxy_read_timeout 1800s;
+        include /etc/nginx/p2p-doc-sync/archive-proxy-common.conf;
+    }
+    location /api/ {
+        include /etc/nginx/p2p-doc-sync/archive-proxy-common.conf;
+    }
+    location / { return 404; }
+}

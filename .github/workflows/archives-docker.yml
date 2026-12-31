@@ -1,0 +1,39 @@
+name: Archive Docker Integration
+on:
+  push:
+    branches: ['feat/archive-docker-44']
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - compose.yaml
+      - docker-archive-init.py
+      - docker-archive-smoke.py
+      - .github/workflows/archives-docker.yml
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - compose.yaml
+      - docker-archive-init.py
+      - docker-archive-smoke.py
+      - .github/workflows/archives-docker.yml
+      - 'crates/**'
+      - Cargo.lock
+      - Cargo.toml
+      - 'deploy/archive/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux-docker:
+    name: Linux real Docker Compose
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Docker
+        run: |
+          docker version
+          docker compose version
+      - name: Build and verify real container in isolated runner
+        run: sudo env GITHUB_ACTIONS=true python3 docker-archive-smoke.py
