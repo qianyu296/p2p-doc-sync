@@ -56,6 +56,8 @@ class WorkflowTests(unittest.TestCase):
             "nested file operation", "list save action", "preview save action",
             "/sdcard/Download/DocSync/", "verify_public_download",
             "recipient bytes differ", "saved_offline_after_revocation",
+            "P2P_SAVE_OK", "P2P_PICK_OK", "打开文件",
+            "('exec-out','cat',path)", "('shell','-T','cat -- '+shlex.quote(path))",
             "'physical_wechat_tested':False", "'legacy_saf_tested':False",
         ):
             self.assertIn(required, script)
@@ -66,6 +68,9 @@ class WorkflowTests(unittest.TestCase):
             "Intent.EXTRA_STREAM", "getClipData()", "FLAG_GRANT_READ_URI_PERMISSION",
             "com.local.p2p_doc_sync_mobile.shared-documents", "openInputStream(uri)",
             "OpenableColumns.DISPLAY_NAME", "MessageDigest.getInstance(\"SHA-256\")",
+            "Intent.ACTION_VIEW", "Intent.ACTION_OPEN_DOCUMENT",
+            "MediaStore.MediaColumns.RELATIVE_PATH", "MediaStore.MediaColumns.IS_PENDING",
+            "listedSize == actualSize", "Download/DocSync/",
         ):
             self.assertIn(required, source)
         self.assertNotIn("flutter build", run)
