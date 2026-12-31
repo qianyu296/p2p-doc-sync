@@ -1,0 +1,991 @@
+diff --git a/MOBILE_RECEIVE_EXPERIMENTAL.md b/MOBILE_RECEIVE_EXPERIMENTAL.md
+new file mode 100644
+index 0000000..fab1374
+--- /dev/null
++++ b/MOBILE_RECEIVE_EXPERIMENTAL.md
+@@ -0,0 +1,99 @@
++# #34-E: experimental receive proof (not enabled)
++
++Trusted QUIC protocol v3 remains read-only. No wire fields, operation,
++pairing UI, desktop sync admission, mobile UI, or server endpoint is changed.
++The module is compiled only for Linux. It is not an implementation of the
++requested Windows PC receive feature, and must not be used to enable that
++feature yet.
++
++## Linux proof
++
++- Must receive from the actual live owner ACL and configured shared-sandbox
++  locks, rather than opening a second registry. Identity comes from the
++  authenticated peer, not a request field. The owner's explicit
++  `upload=true` is necessary, alongside the correct current token and NodeId.
++- The local owner pre-provisions the fixed `MobileUploads` directory; it is
++  never created by a remote request. Require root not group/world writable,
++  fixed directory owner equal root owner and no group/world permissions.
++  Keep one experimental gate per runtime. Exactly two concurrent stages per
++  gate, each capped at 10 GiB and bounded 64-KiB buffer.
++- Use actual SharedSandbox root FD, Linux descriptor-relative `openat2`
++  with no symlinks/submounts, then anonymous same-directory `O_TMPFILE` with
++  mode 0600 and zero links. No staging name may be swapped or accidentally
++  reaped. Unsupported kernel/filesystem/procfs fails closed. No unsafe named
++  or cross-filesystem fallback.
++- Input name must be a literal portable single segment; never strip source
++  directory or silently "repair" input. Hidden/private/temp names, raw
++  separators, Windows ADS/device names, trailing-dot/space and control
++  characters rejected. Other Unicode (including Chinese) allowed.
++- Exact bounded body size, SHA-256 and actual EOF before fsync and commit.
++  Anonymous stage drops only its own unlinked inode on interruption,
++  integrity error, authorization change, conflict, or cancellation.
++- After staging, acquire current sandbox read guard then current owner
++  mutex, recheck exact configured sandbox object generation, actual parent
++  directory inode, owner-object/ACL generation and device/token rights.
++  Carry both guards into the blocking commit through atomic descriptor
++  link and directory sync. Revocation/owner replacement/root config change
++  cannot pass that gate concurrently. A successful revoke conservatively
++  invalidates every current experimental receive generation.
++- Linux `linkat(AT_EMPTY_PATH)` where permitted; unprivileged equivalent
++  uses the current process's procfs descriptor magic link after actual
++  procfs/inode validation. Only the verified anonymous inode can be linked,
++  and destination must be absent. A pre-existing symlink/hardlink/directory
++  or normal file returns conflict (no mutation).
++- Cooperative cancellation wins before the publication CAS; following that
++  gate the caller must regard a lost receipt as ambiguous. If link succeeds
++  and parent fsync fails, a verified file is still published; return
++  `durability_confirmed=false` and never delete it. Dropped receive future
++  requests cancellation and owned blocking stage retains admission slot
++  until it exits. Do not abandon an active commit without reconciling.
++- This local proof takes a caller-provided bounded/interruption-aware
++  `std::io::Read`. It cannot interrupt an arbitrary forever-blocked reader.
++  A future network implementation needs asynchronous cancellable idle
++  deadlines, revocation wake and explicit absolute transaction time limit.
++  Do not wire the existing v3 stream to this synchronous reader.
++
++## Remaining deployment blockers
++
++Linux tests exclude hostile processes with the desktop's same UID and
++privileged mount administration. Descriptor-relative operations block
++symlink and bind-mount substitution at lookup, verify parent identity
++before publication and never target a substituted path. However there is
++no single POSIX syscall that atomically validates the configured ancestor
++path and links inside a descriptor-held directory. An adversarial local
++rename of that ancestor between final check and link could move the
++already-held directory outside the path. This cannot be claimed safe
++against such an actor; establish OS isolation/ownership and ancestor
++protection first. Likewise a hardlink added *after* publication by the same
++account is outside the local prototype.
++
++**Windows remains unsupported.** Existing SharedSandbox Windows
++path-based prechecks plus final opened read handle comparison do not
++prove write safety against intermediate junction/reparse substitution.
++Do not implement staging via ordinary path-based File::create,
++create_dir_all, tempfile or rename after a canonical-path check.
++A candidate Windows design requires independently reviewed and tested
++native handle-relative directory opens with reparse traversal prohibited,
++directory identities and appropriate sharing/rename exclusion over every
++ancestor, private same-parent create-new stage handle, exact
++file-handle link count and file identity verification, handle-relative
++atomic no-replace publish, and verified handle-only cleanup. Consider NT
++relative-root handles and native rename information, but their exact
++support, semantics and fallback behavior are not verified here. Tests
++must exercise junction swaps and concurrent directory replacement on
++real Windows NTFS and reject unsupported filesystems. No implementation is
++provided rather than an insecure fallback.
++
++## Proposed automatic archive exclusion only
++
++The new pure predicate `proposed_desktop_archive_sync_eligible` is currently
++unused. It excludes only the fixed root `MobileUploads` path component,
++ASCII-case-insensitively, including the directory itself; nested unrelated
++folders are not excluded. Existing LAN list and read behavior is unchanged.
++
++Integration requires explicit approval and applies the predicate before
++automatic scan/hash, individual watcher event admission and automatic queue
++replay/retry (including already-persisted jobs; quarantine for explicit
++local owner review without remote deletion). Do not change the shared
++LAN list/download predicate to accomplish archive-only exclusion. An
++explicitly confirmed manual archive upload is a different workflow.
+diff --git a/crates/shared-core/src/lib.rs b/crates/shared-core/src/lib.rs
+index 56dac12..36b70a3 100644
+--- a/crates/shared-core/src/lib.rs
++++ b/crates/shared-core/src/lib.rs
+@@ -2,6 +2,8 @@ pub mod device_auth;
+ pub mod download_cancel;
+ pub mod failure_budget;
+ pub mod integrity;
++#[cfg(target_os = "linux")]
++pub mod mobile_receive_experimental;
+ pub mod p2p;
+ pub mod protocol;
+ mod resume_cache;
+diff --git a/crates/shared-core/src/mobile_receive_experimental.rs b/crates/shared-core/src/mobile_receive_experimental.rs
+new file mode 100644
+index 0000000..70d4fe7
+--- /dev/null
++++ b/crates/shared-core/src/mobile_receive_experimental.rs
+@@ -0,0 +1,745 @@
++//! Isolated Linux-only local receive proof. Never wired to trusted P2P v3,
++//! the desktop sync queue, or any endpoint. Windows has no implementation.
++//!
++//! The existing live owner mutex and sandbox RwLock must be supplied from
++//! the same runtime (one gate per runtime); do not open another ACL store.
++//! The directory is pre-provisioned by a trusted local owner. Local processes
++//! with the same account/mount administration are outside this proof's threat
++//! boundary: POSIX cannot atomically fence an externally renamed ancestor
++//! against a descriptor-relative link. Production remains disabled.
++use std::{
++    fs::File,
++    io::{self, Read, Write},
++    os::unix::{fs::MetadataExt, io::AsRawFd},
++    sync::Arc,
++};
++
++use rustix::fs::{self as rx, AtFlags, Mode, OFlags};
++use sha2::{Digest, Sha256};
++use tokio::sync::{Mutex, RwLock, Semaphore};
++
++use crate::{
++    download_cancel::{DownloadCancellation, DownloadCancelled},
++    sandbox::{valid_mobile_receive_filename, SharedSandbox},
++    trusted_p2p::OwnerDeviceState,
++    NodeId,
++};
++
++const MAX_RECEIVE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
++const BUFFER_BYTES: usize = 64 * 1024;
++const MAX_ACTIVE: usize = 2;
++
++#[derive(Debug, thiserror::Error)]
++pub enum ReceiveError {
++    #[error("mobile upload name or size invalid")]
++    Invalid,
++    #[error("mobile upload not authorized or owner/root generation changed")]
++    Unauthorized,
++    #[error("mobile upload slots busy")]
++    Busy,
++    #[error("mobile upload body length or SHA-256 does not match")]
++    Integrity,
++    #[error("mobile upload cancelled")]
++    Cancelled,
++    #[error("mobile upload target already exists")]
++    Conflict,
++    #[error("mobile receive filesystem unsupported or inaccessible")]
++    Filesystem,
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub struct ReceiveReceipt {
++    pub size: u64,
++    pub sha256: [u8; 32],
++    /// Atomic link succeeded, but directory fsync failed. Do not retry as if
++    /// unpublished or erase the now-visible verified file.
++    pub durability_confirmed: bool,
++}
++
++/// Created only from an independently authenticated peer + its secret. Do
++/// not accept the peer identity from an untrusted body; do not log secrets.
++pub struct ReceiveRequest {
++    pub peer: NodeId,
++    pub token: String,
++    pub filename: String,
++    pub size: u64,
++    pub sha256: [u8; 32],
++}
++
++pub struct MobileReceiveGate {
++    owner: Arc<Mutex<OwnerDeviceState>>,
++    sandbox: Arc<RwLock<Option<SharedSandbox>>>,
++    slots: Arc<Semaphore>,
++}
++
++struct Stage {
++    dir: File,
++    file: File,
++}
++
++fn same_inode(a: &File, b: &File) -> io::Result<bool> {
++    let a = a.metadata()?;
++    let b = b.metadata()?;
++    Ok(a.dev() == b.dev() && a.ino() == b.ino())
++}
++
++impl Stage {
++    fn open(sandbox: &SharedSandbox) -> Result<Self, ReceiveError> {
++        let dir = sandbox
++            .open_mobile_receive_dir()
++            .map_err(|_| ReceiveError::Filesystem)?;
++        // Linux same-parent anonymous inode: no stage name to swap, hardlink,
++        // list or clean up by pathname. No insecure named-file fallback.
++        let file: File = rx::openat(
++            &dir,
++            ".",
++            OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
++            Mode::RUSR | Mode::WUSR,
++        )
++        .map_err(|_| ReceiveError::Filesystem)?
++        .into();
++        let meta = file.metadata().map_err(|_| ReceiveError::Filesystem)?;
++        let parent = dir.metadata().map_err(|_| ReceiveError::Filesystem)?;
++        if !meta.is_file()
++            || meta.nlink() != 0
++            || meta.uid() != parent.uid()
++            || meta.mode() & 0o777 != 0o600
++            || meta.dev() != parent.dev()
++        {
++            return Err(ReceiveError::Filesystem);
++        }
++        Ok(Self { dir, file })
++    }
++
++    // Caller must provide a bounded/interruption-aware Reader (network is
++    // deliberately not part of this proof). A blocked arbitrary std::Read
++    // cannot be woken here. No publication happens from this blocking task.
++    fn receive(
++        mut self,
++        mut reader: impl Read,
++        request: &ReceiveRequest,
++        control: &DownloadCancellation,
++    ) -> Result<Self, ReceiveError> {
++        let mut hash = Sha256::new();
++        let mut left = request.size;
++        let mut buffer = [0u8; BUFFER_BYTES];
++        loop {
++            control.check().map_err(|_| ReceiveError::Cancelled)?;
++            let want = if left == 0 {
++                1 // exact EOF even for zero length
++            } else {
++                left.min(BUFFER_BYTES as u64) as usize
++            };
++            let read = reader
++                .read(&mut buffer[..want])
++                .map_err(|_| ReceiveError::Integrity)?;
++            if read == 0 {
++                if left != 0 {
++                    return Err(ReceiveError::Integrity);
++                }
++                break;
++            }
++            if left == 0 || read > want {
++                return Err(ReceiveError::Integrity);
++            }
++            control.check().map_err(|_| ReceiveError::Cancelled)?;
++            self.file
++                .write_all(&buffer[..read])
++                .map_err(|_| ReceiveError::Filesystem)?;
++            hash.update(&buffer[..read]);
++            left -= read as u64;
++        }
++        if <[u8; 32]>::from(hash.finalize()) != request.sha256 {
++            return Err(ReceiveError::Integrity);
++        }
++        self.file.sync_all().map_err(|_| ReceiveError::Filesystem)?;
++        let meta = self.file.metadata().map_err(|_| ReceiveError::Filesystem)?;
++        if meta.nlink() != 0 || meta.len() != request.size {
++            return Err(ReceiveError::Integrity);
++        }
++        Ok(self)
++    }
++
++    fn link(&self, name: &str) -> Result<(), ReceiveError> {
++        // Direct Linux descriptor link when permitted; unprivileged kernels
++        // may require the documented procfs FD link equivalent. Verify the
++        // genuine procfs mount and exact opened inode first. No caller path.
++        let link = rx::linkat(&self.file, "", &self.dir, name, AtFlags::EMPTY_PATH);
++        let result = match link {
++            Err(rustix::io::Errno::NOENT | rustix::io::Errno::PERM) => {
++                let proc_dir = "/proc/self/fd";
++                if rx::statfs(proc_dir)
++                    .map_err(|_| ReceiveError::Filesystem)?
++                    .f_type
++                    != rx::PROC_SUPER_MAGIC
++                {
++                    return Err(ReceiveError::Filesystem);
++                }
++                let path = format!("{proc_dir}/{}", self.file.as_raw_fd());
++                let reference = File::open(&path).map_err(|_| ReceiveError::Filesystem)?;
++                if !same_inode(&reference, &self.file).map_err(|_| ReceiveError::Filesystem)? {
++                    return Err(ReceiveError::Filesystem);
++                }
++                rx::linkat(rx::CWD, &path, &self.dir, name, AtFlags::SYMLINK_FOLLOW)
++            }
++            other => other,
++        };
++        match result {
++            Ok(()) => Ok(()),
++            Err(rustix::io::Errno::EXIST) => Err(ReceiveError::Conflict),
++            Err(_) => Err(ReceiveError::Filesystem),
++        }
++    }
++}
++
++impl MobileReceiveGate {
++    pub fn new(
++        owner: Arc<Mutex<OwnerDeviceState>>,
++        sandbox: Arc<RwLock<Option<SharedSandbox>>>,
++    ) -> Self {
++        Self {
++            owner,
++            sandbox,
++            slots: Arc::new(Semaphore::new(MAX_ACTIVE)),
++        }
++    }
++
++    /// Test/lab local primitive. A cancellation arriving before the atomic
++    /// publish gate discards only this anonymous inode. Once link succeeds
++    /// the file is committed: never delete it on later receipt/sync failure.
++    pub async fn receive(
++        &self,
++        request: ReceiveRequest,
++        reader: impl Read + Send + 'static,
++        control: DownloadCancellation,
++    ) -> Result<ReceiveReceipt, ReceiveError> {
++        // If the future is dropped, a queued publication cannot start
++        // after cancellation wins. A publication already at the linearized
++        // commit gate can complete; callers must reconcile a lost receipt.
++        struct CancelOnDrop(DownloadCancellation);
++        impl Drop for CancelOnDrop {
++            fn drop(&mut self) {
++                self.0.request_cancel();
++            }
++        }
++        let _drop = CancelOnDrop(control.clone());
++        let result = self.receive_inner(request, reader, &control).await;
++        let cancelled = result.is_err() && control.cancellation_won_failure();
++        control.finish();
++        if cancelled {
++            Err(ReceiveError::Cancelled)
++        } else {
++            result
++        }
++    }
++
++    async fn receive_inner(
++        &self,
++        request: ReceiveRequest,
++        reader: impl Read + Send + 'static,
++        control: &DownloadCancellation,
++    ) -> Result<ReceiveReceipt, ReceiveError> {
++        if !valid_mobile_receive_filename(&request.filename) || request.size > MAX_RECEIVE_BYTES {
++            return Err(ReceiveError::Invalid);
++        }
++        control.check().map_err(|_| ReceiveError::Cancelled)?;
++        let slot = self
++            .slots
++            .clone()
++            .try_acquire_owned()
++            .map_err(|_| ReceiveError::Busy)?;
++        // Snapshot current configured root and owner generation. Acquire in
++        // one documented order; do not hold locks during incoming reads.
++        let root_guard = self.sandbox.read().await;
++        let owner_guard = self.owner.lock().await;
++        let sandbox = root_guard
++            .as_ref()
++            .cloned()
++            .ok_or(ReceiveError::Unauthorized)?;
++        let generation = owner_guard
++            .experimental_upload_generation(request.peer, &request.token)
++            .ok_or(ReceiveError::Unauthorized)?;
++        drop(owner_guard);
++        drop(root_guard);
++
++        let read_sandbox = sandbox.clone();
++        let read_control = control.clone();
++        let (stage, request, slot) = tokio::task::spawn_blocking(move || {
++            read_control.check().map_err(|_| ReceiveError::Cancelled)?;
++            let stage = Stage::open(&read_sandbox)?.receive(reader, &request, &read_control)?;
++            Ok::<_, ReceiveError>((stage, request, slot))
++        })
++        .await
++        .map_err(|_| ReceiveError::Filesystem)??;
++
++        // Hold both actual production-owner and root guards from final
++        // authorization/generation check through atomic no-clobber link and
++        // durable receipt. We have no network/reader operation in this gate.
++        let root_guard = self.sandbox.clone().read_owned().await;
++        let owner_guard = self.owner.clone().lock_owned().await;
++        let commit_control = control.clone();
++        tokio::task::spawn_blocking(move || {
++            let _slot = slot;
++            let current = root_guard.as_ref().ok_or(ReceiveError::Unauthorized)?;
++            let current_generation = owner_guard
++                .experimental_upload_generation(request.peer, &request.token)
++                .ok_or(ReceiveError::Unauthorized)?;
++            if !sandbox.same_receive_generation(current)
++                || !Arc::ptr_eq(&generation, &current_generation)
++            {
++                return Err(ReceiveError::Unauthorized);
++            }
++            let actual = current
++                .open_mobile_receive_dir()
++                .map_err(|_| ReceiveError::Filesystem)?;
++            if !same_inode(&actual, &stage.dir).map_err(|_| ReceiveError::Filesystem)? {
++                return Err(ReceiveError::Filesystem);
++            }
++            commit_control.begin_publish().map_err(|error| {
++                if error.downcast_ref::<DownloadCancelled>().is_some() {
++                    ReceiveError::Cancelled
++                } else {
++                    ReceiveError::Filesystem
++                }
++            })?;
++            stage.link(&request.filename)?;
++            let durability_confirmed = stage.dir.sync_all().is_ok();
++            // Both guards stay owned here until after publication/receipt.
++            drop(owner_guard);
++            drop(root_guard);
++            Ok(ReceiveReceipt {
++                size: request.size,
++                sha256: request.sha256,
++                durability_confirmed,
++            })
++        })
++        .await
++        .map_err(|_| ReceiveError::Filesystem)?
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::device_auth::{DevicePermissions, DeviceRegistryStore, PairingManager};
++    use std::{
++        fs,
++        io::Cursor,
++        os::unix::fs::{symlink, PermissionsExt},
++        path::{Path, PathBuf},
++        sync::mpsc,
++        time::{Duration, Instant},
++    };
++
++    fn create_root(base: &Path, name: &str) -> PathBuf {
++        let root = base.join(name);
++        fs::create_dir(&root).unwrap();
++        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
++        let mobile = root.join(crate::sandbox::MOBILE_UPLOAD_DIR);
++        fs::create_dir(&mobile).unwrap();
++        fs::set_permissions(mobile, fs::Permissions::from_mode(0o700)).unwrap();
++        root
++    }
++
++    struct Fixture {
++        _temp: tempfile::TempDir,
++        root: PathBuf,
++        other: PathBuf,
++        registry: PathBuf,
++        peer: NodeId,
++        token: String,
++        gate: Arc<MobileReceiveGate>,
++    }
++    impl Fixture {
++        fn new(permissions: DevicePermissions) -> Self {
++            let temp = tempfile::tempdir().unwrap();
++            let root = create_root(temp.path(), "root");
++            let other = create_root(temp.path(), "other");
++            let registry = temp.path().join("acl.json");
++            let peer = iroh::SecretKey::from_bytes(&[33; 32]).public();
++            let mut store = DeviceRegistryStore::open(&registry).unwrap();
++            let mut pairing = PairingManager::default();
++            let now = Instant::now();
++            let invite = pairing.issue(now).unwrap();
++            let request = pairing.request(&invite.code, peer, "Phone", now).unwrap();
++            pairing
++                .approve(&request.request_id, permissions, now)
++                .unwrap();
++            let grant = store
++                .claim(&mut pairing, &request.request_id, peer, now)
++                .unwrap();
++            let gate = Arc::new(MobileReceiveGate::new(
++                Arc::new(Mutex::new(OwnerDeviceState::open(&registry).unwrap())),
++                Arc::new(RwLock::new(Some(SharedSandbox::new(&root).unwrap()))),
++            ));
++            Self {
++                _temp: temp,
++                root,
++                other,
++                registry,
++                peer,
++                token: grant.token,
++                gate,
++            }
++        }
++
++        fn writable() -> Self {
++            Self::new(DevicePermissions {
++                upload: true,
++                ..DevicePermissions::READ_ONLY
++            })
++        }
++
++        fn request(&self, name: &str, bytes: &[u8]) -> ReceiveRequest {
++            ReceiveRequest {
++                peer: self.peer,
++                token: self.token.clone(),
++                filename: name.into(),
++                size: bytes.len() as u64,
++                sha256: Sha256::digest(bytes).into(),
++            }
++        }
++
++        fn dir(&self) -> PathBuf {
++            self.root.join(crate::sandbox::MOBILE_UPLOAD_DIR)
++        }
++
++        async fn upload(&self, name: &str, bytes: &[u8]) -> Result<ReceiveReceipt, ReceiveError> {
++            self.gate
++                .receive(
++                    self.request(name, bytes),
++                    Cursor::new(bytes.to_vec()),
++                    DownloadCancellation::new(),
++                )
++                .await
++        }
++    }
++
++    #[tokio::test]
++    async fn unicode_exact_empty_and_no_clobber() {
++        let f = Fixture::writable();
++        let bytes = b"verified";
++        let receipt = f.upload("文档 空格📚.txt", bytes).await.unwrap();
++        assert_eq!(receipt.size, bytes.len() as u64);
++        assert_eq!(receipt.sha256, <[u8; 32]>::from(Sha256::digest(bytes)));
++        assert!(receipt.durability_confirmed);
++        assert_eq!(fs::read(f.dir().join("文档 空格📚.txt")).unwrap(), bytes);
++        assert_eq!(
++            fs::metadata(f.dir().join("文档 空格📚.txt"))
++                .unwrap()
++                .nlink(),
++            1
++        );
++        assert!(matches!(
++            f.upload("文档 空格📚.txt", b"x").await,
++            Err(ReceiveError::Conflict)
++        ));
++        assert_eq!(fs::read(f.dir().join("文档 空格📚.txt")).unwrap(), bytes);
++        f.upload("empty.txt", b"").await.unwrap();
++        assert_eq!(fs::read(f.dir().join("empty.txt")).unwrap(), b"");
++    }
++
++    #[tokio::test]
++    async fn raw_path_reserved_readonly_wrong_peer_and_size_rejected() {
++        let f = Fixture::writable();
++        for name in [
++            "../x",
++            "/x",
++            "foo/bar",
++            "foo\\bar",
++            "..",
++            ".",
++            "CON.txt",
++            "com¹.txt",
++            "a:b",
++            "nul",
++            ".p2p-stage-abc",
++            "a.",
++            "a ",
++            "\0",
++        ] {
++            assert!(
++                matches!(f.upload(name, b"").await, Err(ReceiveError::Invalid)),
++                "{name:?}"
++            );
++        }
++        let mut oversized = f.request("huge.txt", b"");
++        oversized.size = MAX_RECEIVE_BYTES + 1;
++        assert!(matches!(
++            f.gate
++                .receive(oversized, Cursor::new(vec![]), DownloadCancellation::new())
++                .await,
++            Err(ReceiveError::Invalid)
++        ));
++        let mut wrong = f.request("wrong.txt", b"");
++        wrong.peer = iroh::SecretKey::from_bytes(&[99; 32]).public();
++        assert!(matches!(
++            f.gate
++                .receive(wrong, Cursor::new(vec![]), DownloadCancellation::new())
++                .await,
++            Err(ReceiveError::Unauthorized)
++        ));
++        let readonly = Fixture::new(DevicePermissions::READ_ONLY);
++        assert!(matches!(
++            readonly.upload("x.txt", b"").await,
++            Err(ReceiveError::Unauthorized)
++        ));
++        assert_eq!(fs::read_dir(f.dir()).unwrap().count(), 0);
++        assert_eq!(fs::read_dir(readonly.dir()).unwrap().count(), 0);
++    }
++
++    #[tokio::test]
++    async fn exact_hash_size_eof_and_interruption_leave_no_stage() {
++        let f = Fixture::writable();
++        // existing file remains even on failed integrity/EOF
++        fs::write(f.dir().join("existing.txt"), b"original").unwrap();
++        for data in [b"ab".as_slice(), b"abcd".as_slice(), b"bad".as_slice()] {
++            assert!(matches!(
++                f.gate
++                    .receive(
++                        f.request("existing.txt", b"abc"),
++                        Cursor::new(data.to_vec()),
++                        DownloadCancellation::new()
++                    )
++                    .await,
++                Err(ReceiveError::Integrity)
++            ));
++        }
++        struct Interrupted;
++        impl Read for Interrupted {
++            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
++                Err(io::Error::new(io::ErrorKind::ConnectionReset, "fixture"))
++            }
++        }
++        assert!(matches!(
++            f.gate
++                .receive(
++                    f.request("interrupted.txt", b"a"),
++                    Interrupted,
++                    DownloadCancellation::new()
++                )
++                .await,
++            Err(ReceiveError::Integrity)
++        ));
++        let control = DownloadCancellation::new();
++        control.request_cancel();
++        assert!(matches!(
++            f.gate
++                .receive(
++                    f.request("cancel.txt", b"a"),
++                    Cursor::new(vec![b'a']),
++                    control
++                )
++                .await,
++            Err(ReceiveError::Cancelled)
++        ));
++        assert_eq!(fs::read_dir(f.dir()).unwrap().count(), 1);
++        assert_eq!(fs::read(f.dir().join("existing.txt")).unwrap(), b"original");
++    }
++
++    #[tokio::test]
++    async fn redirected_dir_target_links_and_unsafe_permissions_refused() {
++        let f = Fixture::writable();
++        let outside = f.other.join("secret");
++        fs::write(&outside, b"outside").unwrap();
++        symlink(&outside, f.dir().join("alias.txt")).unwrap();
++        fs::hard_link(&outside, f.dir().join("hard.txt")).unwrap();
++        for name in ["alias.txt", "hard.txt"] {
++            assert!(matches!(
++                f.upload(name, b"x").await,
++                Err(ReceiveError::Conflict)
++            ));
++        }
++        assert_eq!(fs::read(&outside).unwrap(), b"outside");
++        fs::set_permissions(f.dir(), fs::Permissions::from_mode(0o777)).unwrap();
++        assert!(matches!(
++            f.upload("blocked.txt", b"x").await,
++            Err(ReceiveError::Filesystem)
++        ));
++        let detached = f.root.join("detached");
++        fs::rename(f.dir(), &detached).unwrap();
++        symlink(&f.other, f.dir()).unwrap();
++        assert!(matches!(
++            f.upload("escape.txt", b"x").await,
++            Err(ReceiveError::Filesystem)
++        ));
++        assert!(!f.other.join("escape.txt").exists());
++    }
++
++    // Explicit barrier after complete bytes but before EOF, exercising the
++    // genuine final authorization/publish check rather than mock flags.
++    struct PauseAtEof {
++        bytes: Cursor<Vec<u8>>,
++        started: Option<mpsc::Sender<()>>,
++        resume: mpsc::Receiver<()>,
++    }
++    impl Read for PauseAtEof {
++        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
++            let n = self.bytes.read(out)?;
++            if n == 0 {
++                if let Some(sender) = self.started.take() {
++                    sender.send(()).unwrap();
++                    self.resume.recv_timeout(Duration::from_secs(8)).unwrap();
++                }
++            }
++            Ok(n)
++        }
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn revoke_root_switch_owner_replacement_and_cancel_before_publish() {
++        for mode in ["revoke", "switch", "owner", "cancel", "move"] {
++            let f = Fixture::writable();
++            let (started, signal) = mpsc::channel();
++            let (resume, wait) = mpsc::channel();
++            let reader = PauseAtEof {
++                bytes: Cursor::new(b"secret".to_vec()),
++                started: Some(started),
++                resume: wait,
++            };
++            let gate = f.gate.clone();
++            let request = f.request("target.txt", b"secret");
++            let control = DownloadCancellation::new();
++            let worker_control = control.clone();
++            let worker =
++                tokio::spawn(async move { gate.receive(request, reader, worker_control).await });
++            tokio::task::spawn_blocking(move || {
++                signal.recv_timeout(Duration::from_secs(8)).unwrap()
++            })
++            .await
++            .unwrap();
++            assert_eq!(fs::read_dir(f.dir()).unwrap().count(), 0);
++            match mode {
++                "revoke" => {
++                    assert!(f.gate.owner.lock().await.revoke(f.peer).unwrap());
++                }
++                "switch" => {
++                    *f.gate.sandbox.write().await = Some(SharedSandbox::new(&f.other).unwrap());
++                }
++                "owner" => {
++                    *f.gate.owner.lock().await = OwnerDeviceState::open(&f.registry).unwrap();
++                }
++                "cancel" => {
++                    assert!(control.request_cancel());
++                }
++                "move" => {
++                    fs::rename(f.dir(), f.other.join("moved")).unwrap();
++                    fs::create_dir(f.dir()).unwrap();
++                    fs::set_permissions(f.dir(), fs::Permissions::from_mode(0o700)).unwrap();
++                }
++                _ => unreachable!(),
++            }
++            resume.send(()).unwrap();
++            let outcome = worker.await.unwrap();
++            match mode {
++                "cancel" => assert!(matches!(outcome, Err(ReceiveError::Cancelled))),
++                "move" => assert!(matches!(outcome, Err(ReceiveError::Filesystem))),
++                _ => assert!(matches!(outcome, Err(ReceiveError::Unauthorized))),
++            }
++            assert_eq!(fs::read_dir(f.dir()).unwrap().count(), 0);
++            assert!(!f.other.join("MobileUploads/target.txt").exists());
++            if mode == "move" {
++                assert_eq!(fs::read_dir(f.other.join("moved")).unwrap().count(), 0);
++            }
++        }
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn dropped_worker_keeps_slot_until_owned_reader_drains_and_never_publishes() {
++        let f = Fixture::writable();
++        let mut workers = Vec::new();
++        for name in ["one.txt", "two.txt"] {
++            let (start, signal) = mpsc::channel();
++            let (resume, wait) = mpsc::channel();
++            let reader = PauseAtEof {
++                bytes: Cursor::new(b"body".to_vec()),
++                started: Some(start),
++                resume: wait,
++            };
++            let gate = f.gate.clone();
++            let request = f.request(name, b"body");
++            let control = DownloadCancellation::new();
++            let worker_control = control.clone();
++            let worker =
++                tokio::spawn(async move { gate.receive(request, reader, worker_control).await });
++            tokio::task::spawn_blocking(move || {
++                signal.recv_timeout(Duration::from_secs(8)).unwrap()
++            })
++            .await
++            .unwrap();
++            workers.push((worker, resume, control));
++        }
++        assert_eq!(fs::read_dir(f.dir()).unwrap().count(), 0);
++        assert!(matches!(
++            f.upload("three.txt", b"x").await,
++            Err(ReceiveError::Busy)
++        ));
++        for (worker, _, _) in &workers {
++            worker.abort();
++        }
++        for (worker, resume, control) in workers {
++            assert!(worker.await.unwrap_err().is_cancelled());
++            assert!(control.is_cancelled());
++            // The detached blocking reader is still active, but it cannot
++            // free its own admission slot or publish after cancellation.
++            assert!(f.gate.slots.available_permits() < MAX_ACTIVE);
++            resume.send(()).unwrap();
++        }
++        tokio::time::timeout(Duration::from_secs(2), async {
++            while f.gate.slots.available_permits() != MAX_ACTIVE {
++                tokio::task::yield_now().await;
++            }
++        })
++        .await
++        .unwrap();
++        assert_eq!(fs::read_dir(f.dir()).unwrap().count(), 0);
++        f.upload("three.txt", b"x").await.unwrap();
++    }
++
++    #[tokio::test]
++    async fn competing_no_clobber_and_cancel_after_commit() {
++        let f = Fixture::writable();
++        let first = DownloadCancellation::new();
++        let (a, b) = tokio::join!(
++            f.gate.receive(
++                f.request("same.txt", b"first"),
++                Cursor::new(b"first"),
++                first.clone()
++            ),
++            f.upload("same.txt", b"second")
++        );
++        match (a, b) {
++            (Ok(_), Err(ReceiveError::Conflict)) => {
++                assert_eq!(fs::read(f.dir().join("same.txt")).unwrap(), b"first");
++            }
++            (Err(ReceiveError::Conflict), Ok(_)) => {
++                assert_eq!(fs::read(f.dir().join("same.txt")).unwrap(), b"second");
++            }
++            _ => panic!("exactly one atomic no-clobber link must succeed"),
++        }
++        assert!(!first.request_cancel());
++        assert_eq!(fs::read_dir(f.dir()).unwrap().count(), 1);
++    }
++
++    #[test]
++    fn proposed_automatic_archive_exclusion_not_applied_to_live_policy() {
++        use crate::sandbox::{desktop_share_eligible, proposed_desktop_archive_sync_eligible};
++        for name in [
++            "MobileUploads/新文件.txt",
++            "mobileuploads/x.txt",
++            "MOBILEUPLOADS/x.txt",
++            "MobileUploads",
++        ] {
++            assert!(desktop_share_eligible(name));
++            assert!(!proposed_desktop_archive_sync_eligible(name));
++        }
++        for name in [
++            "docs/文档.txt",
++            "other/MobileUploads/x.txt",
++            "MobileUploads-backup.txt",
++        ] {
++            assert!(proposed_desktop_archive_sync_eligible(name));
++        }
++        assert!(!proposed_desktop_archive_sync_eligible("../x"));
++    }
++}
+diff --git a/crates/shared-core/src/sandbox.rs b/crates/shared-core/src/sandbox.rs
+index f3f9bd6..77f6274 100644
+--- a/crates/shared-core/src/sandbox.rs
++++ b/crates/shared-core/src/sandbox.rs
+@@ -63,6 +63,41 @@ impl SharedSandbox {
+         &self.root
+     }
+ 
++    /// Experimental local receive only: re-open the pre-provisioned private
++    /// fixed directory from the original root descriptor. No path creation,
++    /// redirects or submount crossings. The desktop must not expose upload
++    /// until its Windows equivalent is independently proven.
++    #[cfg(target_os = "linux")]
++    pub(crate) fn open_mobile_receive_dir(&self) -> Result<File, SandboxError> {
++        use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
++        use std::os::unix::fs::MetadataExt;
++        self.verify_root()?;
++        let root = self.root_handle.metadata()?;
++        if root.mode() & 0o022 != 0 {
++            return Err(SandboxError::PathEscape(MOBILE_UPLOAD_DIR.into()));
++        }
++        let dir: File = openat2(
++            &*self.root_handle,
++            MOBILE_UPLOAD_DIR,
++            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
++            Mode::empty(),
++            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
++        )
++        .map_err(std::io::Error::from)?
++        .into();
++        let meta = dir.metadata()?;
++        if meta.uid() != root.uid() || meta.mode() & 0o077 != 0 || meta.dev() != root.dev() {
++            return Err(SandboxError::PathEscape(MOBILE_UPLOAD_DIR.into()));
++        }
++        Ok(dir)
++    }
++
++    #[cfg(target_os = "linux")]
++    pub(crate) fn same_receive_generation(&self, other: &Self) -> bool {
++        std::sync::Arc::ptr_eq(&self.root_handle, &other.root_handle)
++    }
++
++
+     /// All path segments must be portable, literal names. This rejects Windows
+     /// ADS, reserved DOS device names, alternate separators, trailing-dot/space
+     /// aliases, and our private upload staging namespace on every platform.
+@@ -475,6 +510,23 @@ pub fn desktop_share_eligible(relative: &str) -> bool {
+     })
+ }
+ 
++/// Proposed only: ordinary automatic archive sync must not implicitly send
++/// files received from phones. This does NOT change the live sharing/sync
++/// policy; integration must apply it to scans, watcher admission and existing
++/// queued jobs. Manual explicitly confirmed archive upload is separate.
++pub fn proposed_desktop_archive_sync_eligible(relative: &str) -> bool {
++    desktop_share_eligible(relative)
++        && relative.split('/').all(safe_segment)
++        && !relative.split('/').next().is_some_and(|first| {
++            first.eq_ignore_ascii_case(MOBILE_UPLOAD_DIR)
++        })
++}
++
++#[cfg(target_os = "linux")]
++pub(crate) fn valid_mobile_receive_filename(name: &str) -> bool {
++    !name.contains('/') && safe_segment(name) && desktop_share_eligible(name)
++}
++
+ fn safe_segment(name: &str) -> bool {
+     if name.is_empty()
+         || name == "."
+diff --git a/crates/shared-core/src/trusted_p2p.rs b/crates/shared-core/src/trusted_p2p.rs
+index 1d6737d..c5d3162 100644
+--- a/crates/shared-core/src/trusted_p2p.rs
++++ b/crates/shared-core/src/trusted_p2p.rs
+@@ -145,6 +145,8 @@ impl Drop for ActivityGuard {
+ 
+ /// Local owner UI only. These controls are never exposed in the wire protocol.
+ pub struct OwnerDeviceState {
++    #[cfg(target_os = "linux")]
++    experimental_upload_generation: Arc<()>,
+     pairing: PairingManager,
+     registry: DeviceRegistryStore,
+     pairing_failures: FailureBudget<NodeId>,
+@@ -156,6 +158,8 @@ pub struct OwnerDeviceState {
+ impl OwnerDeviceState {
+     pub fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
+         Ok(Self {
++            #[cfg(target_os = "linux")]
++            experimental_upload_generation: Arc::new(()),
+             pairing: PairingManager::default(),
+             registry: DeviceRegistryStore::open(path)?,
+             pairing_failures: FailureBudget::new(256, 8, 128, Duration::from_secs(60)),
+@@ -164,6 +168,18 @@ impl OwnerDeviceState {
+             activities: Arc::new(std::sync::Mutex::new(HashMap::new())),
+         })
+     }
++    // Experimental local receive primitive only; no wire operation calls
++    // this. Caller must hold the real owner mutex through final publication.
++    #[cfg(target_os = "linux")]
++    pub(crate) fn experimental_upload_generation(
++        &self,
++        peer: NodeId,
++        token: &str,
++    ) -> Option<Arc<()>> {
++        self.registry
++            .authorize(peer, token, FileOperation::Upload)
++            .then(|| self.experimental_upload_generation.clone())
++    }
+     pub fn issue_invite(&mut self) -> Result<PairInvite, StoreError> {
+         if !self.registry.is_healthy() {
+             return Err(StoreError::Unavailable);
+@@ -235,6 +251,10 @@ impl OwnerDeviceState {
+             .filter(|p| p.node_id == node_id)
+             .is_some_and(|p| self.pairing.deny(&p.request_id));
+         if revoked || pending {
++            #[cfg(target_os = "linux")]
++            {
++                self.experimental_upload_generation = Arc::new(());
++            }
+             if let Ok(mut values) = self.activities.lock() {
+                 values.remove(&node_id);
+             }

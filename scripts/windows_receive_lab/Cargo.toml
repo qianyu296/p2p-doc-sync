@@ -1,0 +1,20 @@
+[package]
+name = "windows-receive-native-lab"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Independent test-only fixture; does not add a production workspace member,
+# feature, dependency, network protocol, or receiver to the shipped app.
+[workspace]
+
+[target.'cfg(windows)'.dev-dependencies]
+rand = "=0.8.8"
+sha2 = "=0.10.9"
+tempfile = "=3.27.0"
+windows-sys = { version = "=0.59.0", features = [
+  "Wdk_Foundation", "Wdk_Storage_FileSystem",
+  "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem",
+  "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Kernel",
+  "Win32_System_WindowsProgramming", "Win32_System_Threading"
+] }
