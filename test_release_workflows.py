@@ -46,6 +46,37 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(steps[0]["uses"],"actions/checkout@v4")
             self.assertEqual(steps[0]["with"]["ref"], "${{ inputs.expected_sha }}")
 
+    def test_android_export_lab_uses_real_granted_recipient_and_nested_paths(self):
+        steps = self.lab["jobs"]["android-ui-smoke"]["steps"]
+        run = next(step["run"] for step in steps if step.get("name") == "Start AVD and test the already built APK")
+        script = re.search(r"cat > android_smoke.py <<'PYTHON'\n(.*?)\nPYTHON", run, re.S).group(1)
+        ast.parse(script)
+        for required in (
+            "lab-folder/nested-folder/", "合同 中文.txt",
+            "nested file operation", "list save action", "preview save action",
+            "/sdcard/Download/DocSync/", "verify_public_download",
+            "recipient bytes differ", "saved_offline_after_revocation",
+            "P2P_SAVE_OK", "P2P_PICK_OK", "打开文件",
+            "('exec-out','cat',path)", "('shell','-T','cat -- '+shlex.quote(path))",
+            "'physical_wechat_tested':False", "'legacy_saf_tested':False",
+        ):
+            self.assertIn(required, script)
+        self.assertNotIn("text_is('已配对设备')", script)
+        self.assertIn("text_contains('P2P 可信设备')", script)
+        source = re.search(r'cat > "\$probe/ShareReceiver.java" <<\'JAVA\'\n(.*?)\nJAVA', run, re.S).group(1)
+        for required in (
+            "Intent.EXTRA_STREAM", "getClipData()", "FLAG_GRANT_READ_URI_PERMISSION",
+            "com.local.p2p_doc_sync_mobile.shared-documents", "openInputStream(uri)",
+            "OpenableColumns.DISPLAY_NAME", "MessageDigest.getInstance(\"SHA-256\")",
+            "Intent.ACTION_VIEW", "Intent.ACTION_OPEN_DOCUMENT",
+            "MediaStore.MediaColumns.RELATIVE_PATH", "MediaStore.MediaColumns.IS_PENDING",
+            "listedSize == actualSize", "Download/DocSync/",
+        ):
+            self.assertIn(required, source)
+        self.assertNotIn("flutter build", run)
+        self.assertNotIn("P2P_ANDROID_KEYSTORE", run)
+        self.assertIn("DocSync Lab Receiver", run)
+
     def test_build_inventory_before_upload_and_no_feature_autobuild(self):
         self.assertEqual(self.build["on"]["push"]["branches"], ["main","master"])
         for name, count in (("windows-build",1),("linux-server",1),("android-apk",2)):
@@ -149,7 +180,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("text_is('服务器存档')",self.lab_text)
         self.assertIn("text_is('连接存档服务')",self.lab_text)
         self.assertNotIn("text_contains('连接存档服务')",self.lab_text)
-        self.assertIn("text_is('已配对设备')",self.lab_text)
+        self.assertIn("text_contains('P2P 可信设备')",self.lab_text)
         self.assertIn("text_is('我的')",self.lab_text)
         self.assertIn("设备授权无效或已撤销",self.lab_text)
         self.assertNotIn("text_is('文档库')",self.lab_text)
