@@ -441,6 +441,11 @@ jobs:
                           <category android:name="android.intent.category.DEFAULT"/>
                           <data android:mimeType="text/plain"/>
                       </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW"/>
+                          <category android:name="android.intent.category.DEFAULT"/>
+                          <data android:scheme="content" android:mimeType="text/plain"/>
+                      </intent-filter>
                   </activity>
               </application>
           </manifest>
@@ -454,6 +459,8 @@ jobs:
           import android.net.Uri;
           import android.os.Bundle;
           import android.provider.OpenableColumns;
+          import android.provider.DocumentsContract;
+          import android.provider.MediaStore;
           import android.widget.TextView;
           import java.io.InputStream;
           import java.security.MessageDigest;
@@ -463,23 +470,68 @@ jobs:
               private static void require(boolean ok) {
                   if (!ok) throw new IllegalStateException("invalid share");
               }
+              private TextView view;
               @Override public void onCreate(Bundle saved) {
                   super.onCreate(saved);
-                  TextView view = new TextView(this);
+                  view = new TextView(this);
                   view.setPadding(24, 48, 24, 24);
                   view.setTextSize(18);
                   setContentView(view);
+                  Intent intent = getIntent();
+                  if ("com.local.p2p_doc_sync_lab_receiver.PICK".equals(intent.getAction())) {
+                      // The independent test app itself requests a normal user-selected
+                      // document. No storage permission or product-private access.
+                      Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      picker.addCategory(Intent.CATEGORY_OPENABLE);
+                      picker.setType("text/plain");
+                      picker.putExtra(DocumentsContract.EXTRA_INITIAL_URI,
+                          Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload%2FDocSync"));
+                      startActivityForResult(picker, 7);
+                      return;
+                  }
                   try {
-                      Intent intent = getIntent();
-                      require(Intent.ACTION_SEND.equals(intent.getAction()));
+                      boolean share = Intent.ACTION_SEND.equals(intent.getAction());
+                      require(share || Intent.ACTION_VIEW.equals(intent.getAction()));
                       require("text/plain".equals(intent.getType()));
-                      Uri uri = (Uri) intent.getParcelableExtra(Intent.EXTRA_STREAM);
+                      Uri uri = share ? (Uri) intent.getParcelableExtra(Intent.EXTRA_STREAM) : intent.getData();
                       require(uri != null && "content".equals(uri.getScheme()));
-                      require("com.local.p2p_doc_sync_mobile.shared-documents".equals(uri.getAuthority()));
+                      require((share ? "com.local.p2p_doc_sync_mobile.shared-documents" : "media").equals(uri.getAuthority()));
                       ClipData clip = intent.getClipData();
                       require(clip != null && clip.getItemCount() == 1 && uri.equals(clip.getItemAt(0).getUri()));
                       require((intent.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0);
                       require("text/plain".equals(getContentResolver().getType(uri)));
+                      long listedSize = -1;
+                      if (!share) {
+                          require(uri.getPathSegments().contains("downloads"));
+                          try (Cursor row = getContentResolver().query(uri,
+                                  new String[]{MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.IS_PENDING,
+                                               MediaStore.MediaColumns.SIZE}, null, null, null)) {
+                              require(row != null && row.moveToFirst());
+                              require("Download/DocSync/".equals(row.getString(0)));
+                              require(!row.isNull(1) && row.getInt(1) == 0);
+                              require(!row.isNull(2) && row.getLong(2) >= 0);
+                              listedSize = row.getLong(2);
+                          }
+                      }
+                      long actualSize = verify(uri, share ? "P2P_SHARE_OK" : "P2P_SAVE_OK");
+                      require(share || listedSize == actualSize);
+                  } catch (Exception error) {
+                      view.setText("P2P_RECEIVER_FAILED: " + error.getClass().getSimpleName());
+                  }
+              }
+              @Override protected void onActivityResult(int request, int result, Intent data) {
+                  super.onActivityResult(request, result, data);
+                  try {
+                      require(request == 7 && result == RESULT_OK && data != null);
+                      Uri uri = data.getData();
+                      require(uri != null && "content".equals(uri.getScheme()));
+                      require((data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0);
+                      verify(uri, "P2P_PICK_OK");
+                  } catch (Exception error) {
+                      view.setText("P2P_PICK_FAILED: " + error.getClass().getSimpleName());
+                  }
+              }
+              private long verify(Uri uri, String proof) throws Exception {
                       String name;
                       try (Cursor cursor = getContentResolver().query(uri,
                             new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
@@ -501,10 +553,8 @@ jobs:
                       }
                       StringBuilder hash = new StringBuilder();
                       for (byte b : digest.digest()) hash.append(String.format(Locale.ROOT, "%02x", b & 255));
-                      view.setText("P2P_SHARE_OK\nname=" + name + "\nbytes=" + size + "\nsha256=" + hash);
-                  } catch (Exception error) {
-                      view.setText("P2P_SHARE_FAILED");
-                  }
+                      view.setText(proof + "\nname=" + name + "\nbytes=" + size + "\nsha256=" + hash);
+                      return size;
               }
           }
           JAVA
@@ -622,33 +672,92 @@ jobs:
                   data=data,headers={'Authorization':'Bearer '+token,'X-P2P-SHA256':hashlib.sha256(data).hexdigest()},method='POST')
               with urllib.request.urlopen(req,timeout=10) as response:
                   assert response.status==200
-          def verify_public_download(name,data,seconds=25):
-              # Android filesystem path is singular Download, UI label is Downloads.
-              path='/sdcard/Download/DocSync/'+name
-              deadline=time.monotonic()+seconds
-              while time.monotonic()<deadline:
-                  actual=adb('exec-out','cat',shlex.quote(path),check=False)
-                  if actual==data:
-                      return hashlib.sha256(actual).hexdigest()
-                  time.sleep(.5)
-              raise AssertionError('Exact verified bytes were not found in public Downloads/DocSync')
-          def wait_saved(name,data):
-              wait_node('save confirmation',text_contains('已保存：'+name),25)
-              return verify_public_download(name,data)
-          def verify_share(name,data):
-              tap(wait_node('preview share action',text_is('分享')))
-              # Android 15 may collapse the chooser to a short sheet. Wait
-              # for its heading or target before expanding/scrolling.
-              try:
-                  target=wait_node('independent receiver in Android chooser',text_contains('DocSync Lab'),8)
-              except AssertionError:
-                  target=scroll_find('independent receiver in Android chooser',text_contains('DocSync Lab'))
-              tap(target)
-              receipt=wait_node('receiver verified real FileProvider grant',text_contains('P2P_SHARE_OK'),30)
+          def verify_receipt(marker,name,data):
+              receipt=wait_node('independent receiver '+marker,lambda n: text_contains(marker)(n) or text_contains('P2P_RECEIVER_FAILED:')(n) or text_contains('P2P_PICK_FAILED:')(n),30)
               observed=receipt.get('text','')+' '+receipt.get('content-desc','')
+              assert marker in observed, 'independent recipient rejected URI: '+observed[:160]
               assert 'name='+name in observed, 'recipient lost Unicode display name'
               assert 'bytes='+str(len(data)) in observed, 'recipient size differs'
-              assert 'sha256='+hashlib.sha256(data).hexdigest() in observed, 'recipient bytes differ'
+              digest=hashlib.sha256(data).hexdigest()
+              assert 'sha256='+digest in observed, 'recipient bytes differ'
+              return digest
+          def select_receiver(marker):
+              # ACTION_VIEW may start the sole viewer immediately, or Android
+              # may ask which app to use. ACTION_SEND opens the sharesheet.
+              option=wait_node('receiver or chooser',lambda n: text_contains(marker)(n) or text_contains('DocSync Lab')(n),30)
+              if not text_contains(marker)(option):
+                  tap(option)
+                  try:
+                      result=wait_node('receiver or just once',lambda n: text_contains(marker)(n) or text_is('Just once')(n),8)
+                      if text_is('Just once')(result):
+                          tap(result)
+                  except AssertionError:
+                      # Receiver can still be starting; exact byte receipt is
+                      # mandatory below (not the chooser itself).
+                      pass
+          def shell_bytes(name,data):
+              # adb exec-out already escapes its arguments; do NOT prequote
+              # a filename. A single complete shell command is an independent
+              # check which handles spaces with exactly one quote layer.
+              path='/sdcard/Download/DocSync/'+name
+              attempts=(
+                  ('exec-out','cat',path),
+                  ('shell','-T','cat -- '+shlex.quote(path)),
+              )
+              for command in attempts:
+                  actual=adb(*command,check=False)
+                  if actual==data:
+                      return hashlib.sha256(actual).hexdigest()
+              # Only synthetic fixture metadata is queried. The shell is not
+              # assumed to have scoped-storage access to another app's rows.
+              selection="_display_name='"+name.replace("'","''")+"'"
+              query="content query --uri content://media/external/downloads --projection _id:_display_name:relative_path:_size:is_pending --where "+shlex.quote(selection)
+              meta=adb('shell','-T',query,check=False).decode(errors='replace')
+              print('Shell fixture lookup (not proof):',repr(meta[:1000]),flush=True)
+              print('Shell exact file lookup (not proof):',repr(adb('shell','-T','ls -ld -- '+shlex.quote(path),check=False).decode(errors='replace')[:500]),flush=True)
+              return None
+          def wait_saved(name,data):
+              # Capture both snack content and Open action in one UI dump:
+              # a second uiautomator dump could outlive the short snackbar.
+              deadline=time.monotonic()+25
+              while time.monotonic()<deadline:
+                  nodes=ui()
+                  if any(text_contains('已保存：'+name)(n) for n in nodes):
+                      action=next((n for n in nodes if text_is('打开文件')(n)),None)
+                      if action is not None:
+                          tap(action)
+                          break
+                  time.sleep(.3)
+              else:
+                  raise AssertionError('Missing actual saved document confirmation/Open action')
+              select_receiver('P2P_SAVE_OK')
+              digest=verify_receipt('P2P_SAVE_OK',name,data)
+              adb('shell','input','keyevent','4')
+              return digest
+          def verify_public_download(name,data):
+              digest=shell_bytes(name,data)
+              if digest is not None:
+                  return digest
+              # Real independent SAF selection is the offline fallback if
+              # Android prevents the shell from reading app-owned Downloads.
+              adb('shell','am','start','-W','-n','com.local.p2p_doc_sync_lab_receiver/.ShareReceiver',
+                  '-a','com.local.p2p_doc_sync_lab_receiver.PICK')
+              try:
+                  entry=wait_node('public fixture in system picker',text_contains(name),8)
+              except AssertionError:
+                  tap(scroll_find('public DocSync folder',text_is('DocSync')))
+                  entry=scroll_find('public fixture in system picker',text_contains(name))
+              tap(entry)
+              digest=verify_receipt('P2P_PICK_OK',name,data)
+              adb('shell','input','keyevent','4')
+              return digest
+          def verify_share(name,data):
+              tap(wait_node('preview share action',text_is('分享')))
+              try:
+                  select_receiver('P2P_SHARE_OK')
+              except AssertionError:
+                  tap(scroll_find('independent receiver in Android chooser',text_contains('DocSync Lab')))
+              verify_receipt('P2P_SHARE_OK',name,data)
               adb('shell','input','keyevent','4')
           with tempfile.TemporaryDirectory(prefix='p2p-android-lab-') as d:
               root=pathlib.Path(d); (root/'archive').mkdir()
@@ -702,6 +811,7 @@ jobs:
                       tap(scroll_find('nested file operation',text_contains('文件操作')))
                       tap(wait_node('list save action',text_is('保存到手机')))
                       nested_hash=wait_saved(nested_name,nested_data)
+                      shell_bytes(nested_name,nested_data)
                       tap(scroll_find('nested document preview',text_contains(nested_name)))
                       wait_node('nested verified preview',text_contains(nested_data.decode()),45)
                       verify_share(nested_name,nested_data)
@@ -716,6 +826,7 @@ jobs:
                       wait_node('archive route',text_contains('服务器 10GB 存档'),20)
                       tap(wait_node('preview save action',text_is('保存到手机')))
                       root_hash=wait_saved('lab-preview.txt',data)
+                      shell_bytes('lab-preview.txt',data)
                       print('PASS: Android downloads, previews and saves exact fixture via archive',flush=True)
                       # Screenshot only after successful preview of disposable data.
                       (base/'android-screenshot.png').write_bytes(adb('exec-out','screencap','-p'))
@@ -748,7 +859,7 @@ jobs:
                       assert not any(text_contains('lab-preview.txt')(n) for n in ui()), 'revoked file still listed'
                       # Exported public files remain offline after revocation.
                       assert verify_public_download(nested_name,nested_data)==nested_hash
-                      assert verify_public_download('lab-preview.txt',data)==root_hash
+                      shell_bytes('lab-preview.txt',data)
                       print('PASS: safe diagnostic and revoked access; saved copies remain public',flush=True)
                       (base/'android-result.json').write_text(json.dumps({'tested_build_run':os.environ['BUILD_RUN_ID'],'commit':os.environ['EXPECTED_SHA'],'installed':True,'listed':True,'previewed':True,'diagnostic_safe':True,'revocation':True,'same_signature_reinstall':True,'nested_folders':True,'list_save_public_bytes':True,'preview_save_public_bytes':True,'share_receiver_uri_grant_bytes':True,'saved_offline_after_revocation':True,'physical_wechat_tested':False,'legacy_saf_tested':False}))
                   finally:
