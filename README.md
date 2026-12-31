@@ -1,5 +1,64 @@
 # P2P Doc Sync
 
+## 服务端 Docker Compose 部署（推荐容器方式）
+
+与下文源码/systemd 方式二选一，客户端仍不需要下载服务器安装包。Docker 方式在首次构建镜像时编译源码，宿主机不必安装 Rust；之后使用已有镜像启动/重启，不会重复编译。升级源码时才需要重新构建。当前未发布官方镜像仓库，不能直接 `docker pull` 本项目镜像。
+
+### 首次启动
+
+适用于常规 rootful Linux Docker Engine + Compose V2（宿主网络），以及已安装 Python 3、Nginx 的服务器。先检查 8080 是否已被原生归档服务占用；已有归档数据请先看下方迁移说明，不要新建一套凭据后误以为旧数据被迁移。
+
+从当前包含 Docker 配置的源码 checkout 根目录执行：
+
+```sh
+sudo python3 docker-archive-init.py
+sudo docker compose config --quiet
+sudo docker compose up -d --build --wait --wait-timeout 120
+sudo docker compose ps
+```
+
+初始化脚本只允许对全新目录执行，生成随机管理员凭据，不打印、不覆盖已存在的配置。管理员凭据通过本机受保护方式读取 `/etc/p2p-doc-sync/docker-archive.env`，只给 Windows 管理员端；手机仍使用独立设备凭据。切勿把原始配置、`docker inspect` 的环境变量或未脱敏的 `docker compose config` 输出发给其他人。
+
+| 项目 | 默认值 |
+| --- | --- |
+| 工作数据（文件） | `/var/lib/p2p-doc-sync-docker/archive` |
+| 私有状态（设备授权、历史、断点等） | `/var/lib/p2p-doc-sync-docker/private-state` |
+| 令牌配置 | `/etc/p2p-doc-sync/docker-archive.env`（root 0600） |
+| 归档 HTTP | `127.0.0.1:8080`（只允许本机） |
+| 外网入口 | 宿主 Nginx HTTPS 443 或可信 IP HTTPS 端口 |
+
+容器以 UID/GID 10001 运行、只读根文件系统、没有额外权限，数据和私有状态用独立持久挂载。默认不自动清理；不要把它们放到 Git 目录中。默认需 rootful Docker（无 user namespace remap）；rootless/其他平台不在本方案支持范围。
+
+### 日常操作（不重新编译）
+
+```sh
+sudo docker compose up -d --no-build --pull never
+sudo docker compose restart archive
+sudo docker compose logs --tail=50 archive
+sudo docker compose stop archive
+```
+
+不必每次执行所有命令，按需使用启动、重启、查看日志或停止。请先暂停客户端写入再停止/重启。开机自动恢复由 `restart: unless-stopped` 负责（前提是 Docker 服务启用）。`docker compose down` 可删除容器而保留两份宿主机数据；不要自行删除目录、凭据或执行清理卷命令。
+
+### Nginx 与客户端
+
+容器使用 Linux 宿主网络，服务仍严格绑定回环（不映射公网 8080）。沿用下文第 4 节 Nginx HTTPS 配置，代理目标保持 `127.0.0.1:8080`。有域名使用可信域名证书，无域名使用可信且包含 IP SAN 的证书。仅开放 Nginx HTTPS 入口；不允许跳过客户端 TLS 验证。可通过以下命令验证本机健康和未授权拒绝：
+
+```sh
+python3 deploy/archive/preflight.py --probe http://127.0.0.1:8080
+```
+
+然后按下文第 5 节配置 Windows 与手机、验证归档。不要把明文 API 直接暴露到公网。
+
+### 更新、备份、迁移与回滚
+
+1. 升级前在已有 checkout 中记录已运行镜像 ID，保留旧镜像标签（例如 `sudo docker image tag p2p-doc-sync-archive:local p2p-doc-sync-archive:rollback`，若已有该标签，先选择一个新的非冲突名称）。在新 checkout 中拉取明确的版本，核对提交后执行 `sudo docker compose build archive`；构建前不得把管理员凭据导出成构建参数。
+2. 暂停客户端写入，停止旧容器。按[运维手册](OPERATIONS_RUNBOOK.md)取得一致备份：管理员配置、两个数据目录缺一不可。确认备份可恢复后，在新 checkout 中运行 `sudo docker compose up -d --no-build --pull never --wait --wait-timeout 120`。默认 Compose 项目名固定，不能同时运行两个服务指向同一数据目录。
+3. 验收失败时先停止新服务、保留现场和新数据。只有确定数据格式兼容，或恢复了升级前的一致备份，才可使用旧 checkout 和旧镜像，例如 `sudo env ARCHIVE_IMAGE=p2p-doc-sync-archive:rollback docker compose up -d --no-build --pull never`。不得让旧版直接读取可能升级后的状态。
+4. 从之前 systemd 方式迁移时，停止旧归档服务，并禁止其自启；备份旧文件目录、私有状态与管理员配置。不要执行首次初始化再把手机记录忽略掉。将两个数据目录及原随机令牌安全迁移到上述 Docker 路径（数据两子目录 UID/GID 10001、0700；配置 root 0600，保持原配置的清理策略与配额），核对完整性与实际权限后才启动。不可同时运行两种方式。迁移遇到未知旧格式或路径时先在隔离目录测试。
+
+Docker 方式与原生服务共用同一业务代码、同一 HTTPS 和身份验证规则；真实公网部署仍需自行验证。原生部署继续按以下步骤操作。
+
 ## 服务端快速开始（Linux 源码部署）
 
 归档服务端不需要下载 EXE、APK 或服务器安装包，也不需要安装 Windows/Android 的构建工具。首次拉取源码，在 Linux 上编译 `archive-server`，之后由 systemd 常驻运行；客户端安装包仅用于 Windows/Android。局域网扫码配对无需归档服务。

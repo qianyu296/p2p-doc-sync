@@ -1,0 +1,51 @@
+name: p2p-doc-sync-archive
+services:
+  archive:
+    image: "${ARCHIVE_IMAGE:-p2p-doc-sync-archive:local}"
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        CARGO_BUILD_JOBS: "${CARGO_BUILD_JOBS:-1}"
+    # Linux Docker Engine: native server must stay on host loopback so host Nginx can proxy it.
+    # Do NOT add ports: or change the server to 0.0.0.0.
+    network_mode: host
+    env_file:
+      - "${ARCHIVE_ENV_FILE:-/etc/p2p-doc-sync/docker-archive.env}"
+    environment:
+      ARCHIVE_LISTEN_ADDR: "127.0.0.1:${ARCHIVE_PORT:-8080}"
+      ARCHIVE_STORAGE_DIR: /data/archive
+      ARCHIVE_STATE_DIR: /data/private-state
+    user: "10001:10001"
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - type: bind
+        source: "${ARCHIVE_DATA_ROOT:-/var/lib/p2p-doc-sync-docker}/archive"
+        target: /data/archive
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${ARCHIVE_DATA_ROOT:-/var/lib/p2p-doc-sync-docker}/private-state"
+        target: /data/private-state
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD-SHELL", "python3 /app/deploy/archive/preflight.py --probe http://$${ARCHIVE_LISTEN_ADDR}"]
+      interval: 30s
+      timeout: 25s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    stop_grace_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
